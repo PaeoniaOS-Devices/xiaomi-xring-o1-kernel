@@ -1,0 +1,170 @@
+diff --git a/fs/proc/base.c b/fs/proc/base.c
+index b81d122..6aac8f2 100644
+--- a/fs/proc/base.c
++++ b/fs/proc/base.c
+@@ -94,6 +94,7 @@
+ #include <linux/sched/debug.h>
+ #include <linux/sched/stat.h>
+ #include <linux/posix-timers.h>
++#include <linux/dijun_proc_sched.h>
+ #include <linux/time_namespace.h>
+ #include <linux/resctrl.h>
+ #include <linux/cn_proc.h>
+@@ -3474,6 +3475,122 @@ static int proc_dmabuf_pss_show(struct seq_file *m, struct pid_namespace *ns,
+ static const struct file_operations proc_task_operations;
+ static const struct inode_operations proc_task_inode_operations;
+ 
++
++static DEFINE_MUTEX(g_dijun_proc_sched_lock);
++static const struct file_operations __rcu *g_dijun_proc_qos_fops;
++static const struct file_operations __rcu *g_dijun_proc_rtg_fops;
++
++int dijun_register_proc_sched_fops(const struct file_operations *qos_fops,
++				   const struct file_operations *rtg_fops)
++{
++	mutex_lock(&g_dijun_proc_sched_lock);
++	rcu_assign_pointer(g_dijun_proc_qos_fops, qos_fops);
++	rcu_assign_pointer(g_dijun_proc_rtg_fops, rtg_fops);
++	mutex_unlock(&g_dijun_proc_sched_lock);
++	synchronize_rcu();
++	return 0;
++}
++EXPORT_SYMBOL_GPL(dijun_register_proc_sched_fops);
++
++void dijun_unregister_proc_sched_fops(void)
++{
++	mutex_lock(&g_dijun_proc_sched_lock);
++	rcu_assign_pointer(g_dijun_proc_qos_fops, NULL);
++	rcu_assign_pointer(g_dijun_proc_rtg_fops, NULL);
++	mutex_unlock(&g_dijun_proc_sched_lock);
++	synchronize_rcu();
++}
++EXPORT_SYMBOL_GPL(dijun_unregister_proc_sched_fops);
++
++static int proc_dijun_sched_open_common(struct inode *inode, struct file *file, bool is_rtg)
++{
++	const struct file_operations *ops;
++	int rc = 0;
++
++	rcu_read_lock();
++	ops = is_rtg ? rcu_dereference(g_dijun_proc_rtg_fops)
++		     : rcu_dereference(g_dijun_proc_qos_fops);
++	if (!ops || !try_module_get(ops->owner))
++		ops = NULL;
++	rcu_read_unlock();
++
++	if (!ops)
++		return -ENODEV;
++
++	file->private_data = (void *)ops;
++	if (ops->open) {
++		rc = ops->open(inode, file);
++		if (rc) {
++			file->private_data = NULL;
++			module_put(ops->owner);
++			return rc;
++		}
++	}
++	return 0;
++}
++
++static int proc_dijun_qos_open(struct inode *inode, struct file *file)
++{
++	return proc_dijun_sched_open_common(inode, file, false);
++}
++
++static int proc_dijun_rtg_open(struct inode *inode, struct file *file)
++{
++	return proc_dijun_sched_open_common(inode, file, true);
++}
++
++static long proc_dijun_sched_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
++{
++	const struct file_operations *ops = file->private_data;
++
++	if (!ops || !ops->unlocked_ioctl)
++		return -ENOTTY;
++	return ops->unlocked_ioctl(file, cmd, arg);
++}
++
++#ifdef CONFIG_COMPAT
++static long proc_dijun_sched_compat_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
++{
++	const struct file_operations *ops = file->private_data;
++
++	if (!ops || !ops->compat_ioctl)
++		return -ENOTTY;
++	return ops->compat_ioctl(file, cmd, arg);
++}
++#endif
++
++static int proc_dijun_sched_release(struct inode *inode, struct file *file)
++{
++	const struct file_operations *ops = file->private_data;
++	int rc = 0;
++
++	if (ops) {
++		if (ops->release)
++			rc = ops->release(inode, file);
++		file->private_data = NULL;
++		module_put(ops->owner);
++	}
++	return rc;
++}
++
++static const struct file_operations proc_dijun_qos_ops = {
++	.open		= proc_dijun_qos_open,
++	.unlocked_ioctl	= proc_dijun_sched_ioctl,
++#ifdef CONFIG_COMPAT
++	.compat_ioctl	= proc_dijun_sched_compat_ioctl,
++#endif
++	.release	= proc_dijun_sched_release,
++};
++
++static const struct file_operations proc_dijun_rtg_ops = {
++	.open		= proc_dijun_rtg_open,
++	.unlocked_ioctl	= proc_dijun_sched_ioctl,
++#ifdef CONFIG_COMPAT
++	.compat_ioctl	= proc_dijun_sched_compat_ioctl,
++#endif
++	.release	= proc_dijun_sched_release,
++};
++
+ static const struct pid_entry tgid_base_stuff[] = {
+ 	DIR("task",       S_IRUGO|S_IXUGO, proc_task_inode_operations, proc_task_operations),
+ 	DIR("fd",         S_IRUSR|S_IXUSR, proc_fd_inode_operations, proc_fd_operations),
+@@ -3594,6 +3711,8 @@ static const struct pid_entry tgid_base_stuff[] = {
+ 	REG("dmabuf_rss_hwm", 0644, proc_dmabuf_rss_hwm_operations),
+ 	ONE("dmabuf_pss", 0444, proc_dmabuf_pss_show),
+ #endif
++	REG("sched_rtg_ctrl", S_IRUGO|S_IWUGO, proc_dijun_rtg_ops),
++	REG("sched_qos_ctrl", S_IRUGO|S_IWUGO, proc_dijun_qos_ops),
+ };
+ 
+ static int proc_tgid_base_readdir(struct file *file, struct dir_context *ctx)
+@@ -3933,6 +4052,8 @@ static const struct pid_entry tid_base_stuff[] = {
+ #ifdef CONFIG_CPU_FREQ_TIMES
+ 	ONE("time_in_state", 0444, proc_time_in_state_show),
+ #endif
++	REG("sched_qos_ctrl", S_IRUGO|S_IWUGO, proc_dijun_qos_ops),
++	REG("sched_rtg_ctrl", S_IRUGO|S_IWUGO, proc_dijun_rtg_ops),
+ };
+ 
+ static int proc_tid_base_readdir(struct file *file, struct dir_context *ctx)
+diff --git a/include/linux/dijun_proc_sched.h b/include/linux/dijun_proc_sched.h
+new file mode 100644
+index 0000000..0c25509
+--- /dev/null
++++ b/include/linux/dijun_proc_sched.h
+@@ -0,0 +1,11 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _LINUX_DIJUN_PROC_SCHED_H
++#define _LINUX_DIJUN_PROC_SCHED_H
++
++#include <linux/fs.h>
++
++int dijun_register_proc_sched_fops(const struct file_operations *qos_fops,
++				   const struct file_operations *rtg_fops);
++void dijun_unregister_proc_sched_fops(void);
++
++#endif /* _LINUX_DIJUN_PROC_SCHED_H */

@@ -40,6 +40,55 @@ def extract_usb_overlay_props(overlay_dts_path):
     return props
 
 
+def strip_preexisting_fixup_nodes(entry_dts_txt):
+    """剥离反编译 DTS 中残留的顶层 __fixups__ / __local_fixups__ 节点。
+
+    dtc 1.7.x 在编译 /plugin/ 源码时不会覆盖已有 fixup 节点，而是追加重复偏移，
+    导致 fdtoverlay/引导阶段对本地 phandle 施加双倍偏移。剥离后交由 dtc -@
+    从 <&label> 与 <&{/fragment@...}> 重新生成，兼容 dtc 1.7.x 且与 dtc 1.8+ 逐字节等价。
+    """
+    mask_re = re.compile(r'/\*.*?\*/|//[^\n]*|"(?:\\.|[^"\\])*"|&\{[^}]*\}')
+    node_re = re.compile(r"^\s*(?:__fixups__|__local_fixups__)\s*\{\s*$")
+    out = []
+    depth = 0
+    skipping = False
+    skip_target_depth = 0
+    in_block_comment = False
+    for ln in entry_dts_txt.splitlines(keepends=True):
+        scan = ln
+        if in_block_comment:
+            end_c = scan.find("*/")
+            if end_c < 0:
+                if not skipping:
+                    out.append(ln)
+                continue
+            scan = scan[end_c + 2:]
+            in_block_comment = False
+        scan = mask_re.sub("", scan)
+        start_c = scan.find("/*")
+        if start_c >= 0:
+            scan = scan[:start_c]
+            in_block_comment = True
+        opens = scan.count("{")
+        closes = scan.count("}")
+        if not skipping and depth == 1 and node_re.match(scan):
+            skipping = True
+            skip_target_depth = depth
+            depth += opens - closes
+            if depth <= skip_target_depth:
+                skipping = False
+            continue
+        depth += opens - closes
+        if skipping:
+            if depth <= skip_target_depth:
+                skipping = False
+            continue
+        out.append(ln)
+    if skipping or depth != 0:
+        raise SystemExit(f"DTBO entry DTS 花括号层级异常 (depth={depth}, skipping={skipping})")
+    return "".join(out)
+
+
 def inject_usb_props_into_entry_dts(entry_dts_txt, props):
     marker = "u3-eye-param-device ="
     pos = entry_dts_txt.find(marker)
@@ -81,7 +130,8 @@ def main(argv):
     built_dtbos = []
     for fn in dts_files:
         src_p = os.path.join(a.dts_dir, fn)
-        patched_txt = inject_usb_props_into_entry_dts(open(src_p, "r", encoding="utf-8").read(), props)
+        clean_txt = strip_preexisting_fixup_nodes(open(src_p, "r", encoding="utf-8").read())
+        patched_txt = inject_usb_props_into_entry_dts(clean_txt, props)
         work_dts = os.path.join(a.work, fn)
         work_dtbo = os.path.join(a.work, fn[:-4] + ".dtbo")
         with open(work_dts, "w", encoding="utf-8") as f:

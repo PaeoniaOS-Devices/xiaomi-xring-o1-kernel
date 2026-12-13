@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: GPL-2.0
+ccflags-y += -I$(src) -g0 -ffile-prefix-map=$(src)=. -fno-ident -DCONFIG_EPFS_MODULE=1
+
+obj-m += epfs.o
+epfs-y := main.o super.o dentry.o inode.o file.o dir.o

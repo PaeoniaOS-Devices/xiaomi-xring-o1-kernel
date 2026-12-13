@@ -12,7 +12,7 @@
 #      .gnu.linkonce.this_module==0x680、ARM64 GOT 重定位==0、abi-gate.py 0 漂移）。
 #
 # 用法：
-#   CLANG_BIN=<llvmc/bin> scripts/build-extmod.sh \
+#   CLANG_BIN=<llvm/bin> scripts/build-extmod.sh \
 #     --kernel-src <6.18.32 源码树> --mod-src <模块源码目录> --out <输出目录> \
 #     [--baseline os4.0.5.0|os4.0.4.0] [--profile pure|os4-ultra|hmos-opt4] \
 #     [--vendor-symvers] [--extra-symvers <file>]... \
@@ -37,6 +37,7 @@ if [ -r "$ROOT/symvers/vmlinux-hmos-opt4-v331.symvers" ]; then
     PROFILE="hmos-opt4"
 fi
 USE_VENDOR_SYMVERS=0
+VMLINUX_SYMVERS_OVERRIDE=""
 EXTRA_SYMVERS=()
 EXTRA_MAKE_ARGS=()
 PREP_CACHE=""
@@ -56,6 +57,7 @@ while [ $# -gt 0 ]; do
         --baseline) BASELINE=${2:?}; shift 2;;
         --profile) PROFILE=${2:?}; shift 2;;
         --vendor-symvers) USE_VENDOR_SYMVERS=1; shift;;
+        --vmlinux-symvers) VMLINUX_SYMVERS_OVERRIDE=${2:?}; shift 2;;
         --extra-symvers) EXTRA_SYMVERS+=("${2:?}"); shift 2;;
         --make-arg) EXTRA_MAKE_ARGS+=("${2:?}"); shift 2;;
         --prep-cache) PREP_CACHE=${2:?}; shift 2;;
@@ -70,7 +72,7 @@ done
 [ -n "$KERNEL_SRC" ] && [ -d "$KERNEL_SRC" ] || { echo "需要有效 --kernel-src <目录>" >&2; exit 2; }
 [ -n "$MOD_SRC" ] && [ -d "$MOD_SRC" ] || { echo "需要有效 --mod-src <目录>" >&2; exit 2; }
 [ -n "$OUT" ] || { echo "需要 --out <输出目录>" >&2; exit 2; }
-[ -n "${CLANG_BIN:-}" ] && [ -x "$CLANG_BIN/clang" ] || { echo "需要环境变量 CLANG_BIN=<llvmc/bin>" >&2; exit 2; }
+[ -n "${CLANG_BIN:-}" ] && [ -x "$CLANG_BIN/clang" ] || { echo "需要环境变量 CLANG_BIN=<llvm/bin>" >&2; exit 2; }
 if [ -n "$SIGN_KEY" ] || [ -n "$SIGN_CERT" ]; then
     [ -r "$SIGN_KEY" ] && [ -r "$SIGN_CERT" ] || { echo "--sign-key 与 --sign-cert 必须同时有效" >&2; exit 2; }
 fi
@@ -99,6 +101,9 @@ case "$PROFILE" in
         ;;
     *) echo "未知 --profile: $PROFILE（可选 pure / os4-ultra / hmos-opt4）" >&2; exit 2;;
 esac
+if [ -n "$VMLINUX_SYMVERS_OVERRIDE" ]; then
+    VMLINUX_SYMVERS="$VMLINUX_SYMVERS_OVERRIDE"
+fi
 
 BASE_CONFIG="$ROOT/configs/6.18/dijun-$BASELINE.config"
 VENDOR_SYMVERS="$ROOT/symvers/6.18.32-$BASELINE/vendor-modules.symvers"

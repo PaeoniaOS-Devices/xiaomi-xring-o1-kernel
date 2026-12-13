@@ -1,0 +1,592 @@
+diff --git a/include/linux/netfilter.h b/include/linux/netfilter.h
+index 3b5c9bb..94d35ba 100644
+--- a/include/linux/netfilter.h
++++ b/include/linux/netfilter.h
+@@ -259,7 +259,11 @@ static inline int nf_hook(u_int8_t pf, unsigned int hook, struct net *net,
+ 		break;
+ 	case NFPROTO_BRIDGE:
+ #ifdef CONFIG_NETFILTER_FAMILY_BRIDGE
+-		hook_head = rcu_dereference(net->nf.hooks_bridge[hook]);
++		{
++			struct nf_hook_entries __rcu **hb = nf_hooks_bridge_array(&net->nf);
++
++			hook_head = hb ? rcu_dereference(hb[hook]) : NULL;
++		}
+ #endif
+ 		break;
+ 	default:
+diff --git a/include/linux/sched.h b/include/linux/sched.h
+index 00d19ba..a44864b 100644
+--- a/include/linux/sched.h
++++ b/include/linux/sched.h
+@@ -1207,7 +1207,7 @@ struct task_struct {
+ 
+ 	struct nameidata		*nameidata;
+ 
+-#ifdef CONFIG_SYSVIPC
++#if defined(CONFIG_SYSVIPC) && !defined(CONFIG_ANDROID_KABI_RESERVE)
+ 	struct sysv_sem			sysvsem;
+ 	struct sysv_shm			sysvshm;
+ #endif
+@@ -1695,8 +1695,13 @@ struct task_struct {
+ 	ANDROID_KABI_RESERVE(3);
+ 	ANDROID_KABI_RESERVE(4);
+ 	ANDROID_KABI_RESERVE(5);
++#if defined(CONFIG_SYSVIPC) && defined(CONFIG_ANDROID_KABI_RESERVE) && !defined(__BINDGEN__)
++	ANDROID_KABI_USE(6, struct sysv_sem sysvsem);
++	ANDROID_KABI_USE(7, struct sysv_shm *sysvshm);
++#else
+ 	ANDROID_KABI_RESERVE(6);
+ 	ANDROID_KABI_RESERVE(7);
++#endif
+ 	ANDROID_KABI_RESERVE(8);
+ 
+ #ifdef CONFIG_RV
+diff --git a/include/linux/shm.h b/include/linux/shm.h
+index 1d3d3ae..f73209a 100644
+--- a/include/linux/shm.h
++++ b/include/linux/shm.h
+@@ -17,7 +17,11 @@ struct sysv_shm {
+ long do_shmat(int shmid, char __user *shmaddr, int shmflg, unsigned long *addr,
+ 	      unsigned long shmlba);
+ void exit_shm(struct task_struct *task);
++#ifdef CONFIG_ANDROID_KABI_RESERVE
++#define shm_init_task(task) do { (task)->sysvshm = NULL; } while (0)
++#else
+ #define shm_init_task(task) INIT_LIST_HEAD(&(task)->sysvshm.shm_clist)
++#endif
+ #else
+ struct sysv_shm {
+ 	/* empty */
+diff --git a/include/linux/skbuff.h b/include/linux/skbuff.h
+index b436019..67e00a7 100644
+--- a/include/linux/skbuff.h
++++ b/include/linux/skbuff.h
+@@ -4992,28 +4992,34 @@ static inline void skb_set_nfct(struct sk_buff *skb, unsigned long nfct)
+ 
+ #ifdef CONFIG_SKB_EXTENSIONS
+ enum skb_ext_id {
+-#if IS_ENABLED(CONFIG_BRIDGE_NETFILTER)
+-	SKB_EXT_BRIDGE_NF,
+-#endif
+ #ifdef CONFIG_XFRM
+ 	SKB_EXT_SEC_PATH,
+ #endif
+ #if IS_ENABLED(CONFIG_NET_TC_SKB_EXT)
+ 	TC_SKB_EXT,
+ #endif
+-#if IS_ENABLED(CONFIG_MPTCP)
+-	SKB_EXT_MPTCP,
+-#endif
+ #if IS_ENABLED(CONFIG_MCTP_FLOWS)
+ 	SKB_EXT_MCTP,
+ #endif
+ #if IS_ENABLED(CONFIG_INET_PSP)
+ 	SKB_EXT_PSP,
++#endif
++#if IS_ENABLED(CONFIG_MPTCP)
++	SKB_EXT_MPTCP,
++#endif
++#if IS_ENABLED(CONFIG_BRIDGE_NETFILTER)
++	SKB_EXT_BRIDGE_NF,
+ #endif
+ 	SKB_EXT_NUM, /* must be last */
+ };
+-#if IS_ENABLED(CONFIG_MPTCP) && defined(CONFIG_ANDROID_KABI_RESERVE)
++#if (IS_ENABLED(CONFIG_MPTCP) || IS_ENABLED(CONFIG_BRIDGE_NETFILTER)) && \
++    defined(CONFIG_ANDROID_KABI_RESERVE)
++#if IS_ENABLED(CONFIG_MPTCP)
+ ANDROID_KABI_ENUMERATOR_IGNORE(skb_ext_id, SKB_EXT_MPTCP);
++#endif
++#if IS_ENABLED(CONFIG_BRIDGE_NETFILTER)
++ANDROID_KABI_ENUMERATOR_IGNORE(skb_ext_id, SKB_EXT_BRIDGE_NF);
++#endif
+ ANDROID_KABI_ENUMERATOR_VALUE(skb_ext_id, SKB_EXT_NUM, 1);
+ #endif
+ 
+@@ -5029,11 +5035,18 @@ ANDROID_KABI_ENUMERATOR_VALUE(skb_ext_id, SKB_EXT_NUM, 1);
+  */
+ struct skb_ext {
+ 	refcount_t refcnt;
+-#if IS_ENABLED(CONFIG_MPTCP) && defined(CONFIG_ANDROID_KABI_RESERVE)
+-	u8 offset[SKB_EXT_NUM - 1]; /* KABI-locked at [1] (byte 4) */
++#if (IS_ENABLED(CONFIG_MPTCP) || IS_ENABLED(CONFIG_BRIDGE_NETFILTER)) && \
++    defined(CONFIG_ANDROID_KABI_RESERVE)
++	u8 offset[SKB_EXT_NUM - IS_ENABLED(CONFIG_MPTCP) -
++		  IS_ENABLED(CONFIG_BRIDGE_NETFILTER)]; /* KABI-locked at [1] (byte 4) */
+ 	u8 chunks;		/* KABI-locked at byte 5 */
+ #ifndef __BINDGEN__
+-	ANDROID_KABI_IGNORE(1, u8 offset_mptcp); /* natural 2B hole at byte 6 */
++#if IS_ENABLED(CONFIG_MPTCP)
++	ANDROID_KABI_IGNORE(1, u8 offset_mptcp); /* natural 2B hole byte 6 */
++#endif
++#if IS_ENABLED(CONFIG_BRIDGE_NETFILTER)
++	ANDROID_KABI_IGNORE(2, u8 offset_bridge_nf); /* natural 2B hole byte 7 */
++#endif
+ #endif
+ #else
+ 	u8 offset[SKB_EXT_NUM]; /* in chunks of 8 bytes */
+@@ -5048,6 +5061,10 @@ static inline u8 skb_ext_get_offset(const struct skb_ext *ext, enum skb_ext_id i
+ #if IS_ENABLED(CONFIG_MPTCP) && defined(CONFIG_ANDROID_KABI_RESERVE)
+ 	if (id == SKB_EXT_MPTCP)
+ 		return ext->offset_mptcp;
++#endif
++#if IS_ENABLED(CONFIG_BRIDGE_NETFILTER) && defined(CONFIG_ANDROID_KABI_RESERVE)
++	if (id == SKB_EXT_BRIDGE_NF)
++		return ext->offset_bridge_nf;
+ #endif
+ 	return ext->offset[id];
+ }
+@@ -5059,6 +5076,12 @@ static inline void skb_ext_set_offset(struct skb_ext *ext, enum skb_ext_id id, u
+ 		ext->offset_mptcp = off;
+ 		return;
+ 	}
++#endif
++#if IS_ENABLED(CONFIG_BRIDGE_NETFILTER) && defined(CONFIG_ANDROID_KABI_RESERVE)
++	if (id == SKB_EXT_BRIDGE_NF) {
++		ext->offset_bridge_nf = off;
++		return;
++	}
+ #endif
+ 	ext->offset[id] = off;
+ }
+diff --git a/include/net/net_namespace.h b/include/net/net_namespace.h
+index cb664f6..fc6aa06 100644
+--- a/include/net/net_namespace.h
++++ b/include/net/net_namespace.h
+@@ -148,7 +148,7 @@ struct net {
+ #if defined(CONFIG_NF_CONNTRACK) || defined(CONFIG_NF_CONNTRACK_MODULE)
+ 	struct netns_ct		ct;
+ #endif
+-#if defined(CONFIG_NF_TABLES) || defined(CONFIG_NF_TABLES_MODULE)
++#if (defined(CONFIG_NF_TABLES) || defined(CONFIG_NF_TABLES_MODULE)) && !defined(CONFIG_ANDROID_KABI_RESERVE)
+ 	struct netns_nftables	nft;
+ #endif
+ #if IS_ENABLED(CONFIG_NF_FLOW_TABLE)
+diff --git a/include/net/netfilter/nf_tables.h b/include/net/netfilter/nf_tables.h
+index 4dc080f..3d1413f 100644
+--- a/include/net/netfilter/nf_tables.h
++++ b/include/net/netfilter/nf_tables.h
+@@ -1562,9 +1562,20 @@ void nft_trace_notify(const struct nft_pktinfo *pkt,
+  * it is set inactive in the next generation. After committing the ruleset,
+  * the objects are removed.
+  */
++static inline struct netns_nftables *nft_netns(const struct net *net)
++{
++#if defined(CONFIG_ANDROID_KABI_RESERVE) && !defined(__BINDGEN__)
++	return &net->nf.kabi_ext->nft;
++#elif defined(CONFIG_ANDROID_KABI_RESERVE)
++	return NULL;
++#else
++	return (struct netns_nftables *)&net->nft;
++#endif
++}
++
+ static inline unsigned int nft_gencursor_next(const struct net *net)
+ {
+-	return net->nft.gencursor + 1 == 1 ? 1 : 0;
++	return nft_netns(net)->gencursor + 1 == 1 ? 1 : 0;
+ }
+ 
+ static inline u8 nft_genmask_next(const struct net *net)
+@@ -1575,7 +1586,7 @@ static inline u8 nft_genmask_next(const struct net *net)
+ static inline u8 nft_genmask_cur(const struct net *net)
+ {
+ 	/* Use READ_ONCE() to prevent refetching the value for atomicity */
+-	return 1 << READ_ONCE(net->nft.gencursor);
++	return 1 << READ_ONCE(nft_netns(net)->gencursor);
+ }
+ 
+ #define NFT_GENMASK_ANY		((1 << 0) | (1 << 1))
+diff --git a/include/net/netns/netfilter.h b/include/net/netns/netfilter.h
+index b5caeda..cf26a26 100644
+--- a/include/net/netns/netfilter.h
++++ b/include/net/netns/netfilter.h
+@@ -4,11 +4,24 @@
+ 
+ #include <linux/netfilter_defs.h>
+ #include <linux/android_kabi.h>
++#include <net/netns/nftables.h>
+ 
+ struct proc_dir_entry;
+ struct nf_logger;
+ struct nf_queue_handler;
+ 
++#if (defined(CONFIG_NETFILTER_FAMILY_BRIDGE) || IS_ENABLED(CONFIG_NF_TABLES)) && \
++    defined(CONFIG_ANDROID_KABI_RESERVE)
++struct netns_nf_kabi_ext {
++#ifdef CONFIG_NETFILTER_FAMILY_BRIDGE
++	struct nf_hook_entries __rcu *hooks_bridge[NF_INET_NUMHOOKS];
++#endif
++#if IS_ENABLED(CONFIG_NF_TABLES)
++	struct netns_nftables nft;
++#endif
++};
++#endif
++
+ struct netns_nf {
+ #if defined CONFIG_PROC_FS
+ 	struct proc_dir_entry *proc_netfilter;
+@@ -25,7 +38,7 @@ struct netns_nf {
+ #ifdef CONFIG_NETFILTER_FAMILY_ARP
+ 	struct nf_hook_entries __rcu *hooks_arp[NF_ARP_NUMHOOKS];
+ #endif
+-#ifdef CONFIG_NETFILTER_FAMILY_BRIDGE
++#if defined(CONFIG_NETFILTER_FAMILY_BRIDGE) && !defined(CONFIG_ANDROID_KABI_RESERVE)
+ 	struct nf_hook_entries __rcu *hooks_bridge[NF_INET_NUMHOOKS];
+ #endif
+ #if IS_ENABLED(CONFIG_NF_DEFRAG_IPV4)
+@@ -35,6 +48,25 @@ struct netns_nf {
+ 	unsigned int defrag_ipv6_users;
+ #endif
+ 
++#if (defined(CONFIG_NETFILTER_FAMILY_BRIDGE) || IS_ENABLED(CONFIG_NF_TABLES)) && \
++    defined(CONFIG_ANDROID_KABI_RESERVE) && !defined(__BINDGEN__)
++	ANDROID_KABI_USE(1, struct netns_nf_kabi_ext *kabi_ext);
++#else
+ 	ANDROID_KABI_RESERVE(1);
++#endif
+ };
++
++#ifdef CONFIG_NETFILTER_FAMILY_BRIDGE
++static inline struct nf_hook_entries __rcu **
++nf_hooks_bridge_array(const struct netns_nf *nf)
++{
++#if defined(CONFIG_ANDROID_KABI_RESERVE) && !defined(__BINDGEN__)
++	return nf->kabi_ext ? nf->kabi_ext->hooks_bridge : NULL;
++#elif defined(CONFIG_ANDROID_KABI_RESERVE)
++	return NULL;
++#else
++	return (struct nf_hook_entries __rcu **)nf->hooks_bridge;
++#endif
++}
++#endif
+ #endif
+diff --git a/ipc/msgutil.c b/ipc/msgutil.c
+index 7a03f6d..acd49d2 100644
+--- a/ipc/msgutil.c
++++ b/ipc/msgutil.c
+@@ -16,6 +16,7 @@
+ #include <linux/uaccess.h>
+ #include <linux/sched.h>
+ #include <linux/nstree.h>
++#include <linux/export.h>
+ 
+ #include "util.h"
+ 
+@@ -35,6 +36,7 @@ struct ipc_namespace init_ipc_ns = {
+ #endif
+ 	.ns.ns_type = ns_common_type(&init_ipc_ns),
+ };
++EXPORT_SYMBOL_GPL(init_ipc_ns);
+ 
+ struct msg_msgseg {
+ 	struct msg_msgseg *next;
+diff --git a/ipc/namespace.c b/ipc/namespace.c
+index 59b12fc..36fbd0f 100644
+--- a/ipc/namespace.c
++++ b/ipc/namespace.c
+@@ -17,6 +17,7 @@
+ #include <linux/proc_ns.h>
+ #include <linux/nstree.h>
+ #include <linux/sched/task.h>
++#include <linux/export.h>
+ 
+ #include "util.h"
+ 
+@@ -208,6 +209,7 @@ void put_ipc_ns(struct ipc_namespace *ns)
+ 			schedule_work(&free_ipc_work);
+ 	}
+ }
++EXPORT_SYMBOL_GPL(put_ipc_ns);
+ 
+ static struct ns_common *ipcns_get(struct task_struct *task)
+ {
+diff --git a/ipc/shm.c b/ipc/shm.c
+index 3db3677..852f104 100644
+--- a/ipc/shm.c
++++ b/ipc/shm.c
+@@ -450,6 +450,23 @@ void exit_shm(struct task_struct *task)
+ 
+ 		task_lock(task);
+ 
++#ifdef CONFIG_ANDROID_KABI_RESERVE
++		if (!task->sysvshm) {
++			task_unlock(task);
++			break;
++		}
++		if (list_empty(&task->sysvshm->shm_clist)) {
++			struct sysv_shm *old = task->sysvshm;
++
++			task->sysvshm = NULL;
++			task_unlock(task);
++			kfree(old);
++			break;
++		}
++
++		shp = list_first_entry(&task->sysvshm->shm_clist, struct shmid_kernel,
++				shm_clist);
++#else
+ 		if (list_empty(&task->sysvshm.shm_clist)) {
+ 			task_unlock(task);
+ 			break;
+@@ -457,6 +474,7 @@ void exit_shm(struct task_struct *task)
+ 
+ 		shp = list_first_entry(&task->sysvshm.shm_clist, struct shmid_kernel,
+ 				shm_clist);
++#endif
+ 
+ 		/*
+ 		 * 1) Get pointer to the ipc namespace. It is worth to say
+@@ -721,6 +739,23 @@ static int newseg(struct ipc_namespace *ns, struct ipc_params *params)
+ 			ns->shm_tot + numpages > ns->shm_ctlall)
+ 		return -ENOSPC;
+ 
++#ifdef CONFIG_ANDROID_KABI_RESERVE
++	if (unlikely(!current->sysvshm)) {
++		struct sysv_shm *s = kmalloc(sizeof(*s), GFP_KERNEL_ACCOUNT);
++
++		if (!s)
++			return -ENOMEM;
++		INIT_LIST_HEAD(&s->shm_clist);
++		task_lock(current);
++		if (!current->sysvshm) {
++			current->sysvshm = s;
++			s = NULL;
++		}
++		task_unlock(current);
++		kfree(s);
++	}
++#endif
++
+ 	shp = kmalloc(sizeof(*shp), GFP_KERNEL_ACCOUNT);
+ 	if (unlikely(!shp))
+ 		return -ENOMEM;
+@@ -784,7 +819,11 @@ static int newseg(struct ipc_namespace *ns, struct ipc_params *params)
+ 	shp->ns = ns;
+ 
+ 	task_lock(current);
++#ifdef CONFIG_ANDROID_KABI_RESERVE
++	list_add(&shp->shm_clist, &current->sysvshm->shm_clist);
++#else
+ 	list_add(&shp->shm_clist, &current->sysvshm.shm_clist);
++#endif
+ 	task_unlock(current);
+ 
+ 	/*
+diff --git a/net/bridge/br_input.c b/net/bridge/br_input.c
+index 2cbae0f..bc6aaa1 100644
+--- a/net/bridge/br_input.c
++++ b/net/bridge/br_input.c
+@@ -279,7 +279,11 @@ static int nf_hook_bridge_pre(struct sk_buff *skb, struct sk_buff **pskb)
+ 		goto frame_finish;
+ #endif
+ 
+-	e = rcu_dereference(net->nf.hooks_bridge[NF_BR_PRE_ROUTING]);
++	{
++		struct nf_hook_entries __rcu **hb = nf_hooks_bridge_array(&net->nf);
++
++		e = hb ? rcu_dereference(hb[NF_BR_PRE_ROUTING]) : NULL;
++	}
+ 	if (!e)
+ 		goto frame_finish;
+ 
+diff --git a/net/bridge/br_netfilter_hooks.c b/net/bridge/br_netfilter_hooks.c
+index 083e2fe..955cf21 100644
+--- a/net/bridge/br_netfilter_hooks.c
++++ b/net/bridge/br_netfilter_hooks.c
+@@ -1135,7 +1135,11 @@ int br_nf_hook_thresh(unsigned int hook, struct net *net,
+ 	unsigned int i;
+ 	int ret;
+ 
+-	e = rcu_dereference(net->nf.hooks_bridge[hook]);
++	{
++		struct nf_hook_entries __rcu **hb = nf_hooks_bridge_array(&net->nf);
++
++		e = hb ? rcu_dereference(hb[hook]) : NULL;
++	}
+ 	if (!e)
+ 		return okfn(net, sk, skb);
+ 
+diff --git a/net/core/skbuff.c b/net/core/skbuff.c
+index 130bb53..cfc8a29 100644
+--- a/net/core/skbuff.c
++++ b/net/core/skbuff.c
+@@ -7015,6 +7015,9 @@ struct skb_ext *__skb_ext_alloc(gfp_t flags)
+ 		memset(new->offset, 0, sizeof(new->offset));
+ #if IS_ENABLED(CONFIG_MPTCP) && defined(CONFIG_ANDROID_KABI_RESERVE)
+ 		new->offset_mptcp = 0;
++#endif
++#if IS_ENABLED(CONFIG_BRIDGE_NETFILTER) && defined(CONFIG_ANDROID_KABI_RESERVE)
++		new->offset_bridge_nf = 0;
+ #endif
+ 		refcount_set(&new->refcnt, 1);
+ 	}
+diff --git a/net/netfilter/core.c b/net/netfilter/core.c
+index 11a7020..06d6915 100644
+--- a/net/netfilter/core.c
++++ b/net/netfilter/core.c
+@@ -286,10 +286,13 @@ nf_hook_entry_head(struct net *net, int pf, unsigned int hooknum,
+ 		return net->nf.hooks_arp + hooknum;
+ #endif
+ #ifdef CONFIG_NETFILTER_FAMILY_BRIDGE
+-	case NFPROTO_BRIDGE:
+-		if (WARN_ON_ONCE(ARRAY_SIZE(net->nf.hooks_bridge) <= hooknum))
++	case NFPROTO_BRIDGE: {
++		struct nf_hook_entries __rcu **hb = nf_hooks_bridge_array(&net->nf);
++
++		if (WARN_ON_ONCE(!hb || NF_INET_NUMHOOKS <= hooknum))
+ 			return NULL;
+-		return net->nf.hooks_bridge + hooknum;
++		return hb + hooknum;
++	}
+ #endif
+ #ifdef CONFIG_NETFILTER_INGRESS
+ 	case NFPROTO_INET:
+@@ -770,13 +773,19 @@ __netfilter_net_init(struct nf_hook_entries __rcu **e, int max)
+ 
+ static int __net_init netfilter_net_init(struct net *net)
+ {
++#if (defined(CONFIG_NETFILTER_FAMILY_BRIDGE) || IS_ENABLED(CONFIG_NF_TABLES)) && \
++    defined(CONFIG_ANDROID_KABI_RESERVE)
++	net->nf.kabi_ext = kzalloc(sizeof(*net->nf.kabi_ext), GFP_KERNEL);
++	if (!net->nf.kabi_ext)
++		return -ENOMEM;
++#endif
+ 	__netfilter_net_init(net->nf.hooks_ipv4, ARRAY_SIZE(net->nf.hooks_ipv4));
+ 	__netfilter_net_init(net->nf.hooks_ipv6, ARRAY_SIZE(net->nf.hooks_ipv6));
+ #ifdef CONFIG_NETFILTER_FAMILY_ARP
+ 	__netfilter_net_init(net->nf.hooks_arp, ARRAY_SIZE(net->nf.hooks_arp));
+ #endif
+ #ifdef CONFIG_NETFILTER_FAMILY_BRIDGE
+-	__netfilter_net_init(net->nf.hooks_bridge, ARRAY_SIZE(net->nf.hooks_bridge));
++	__netfilter_net_init(nf_hooks_bridge_array(&net->nf), NF_INET_NUMHOOKS);
+ #endif
+ #ifdef CONFIG_PROC_FS
+ 	net->nf.proc_netfilter = proc_net_mkdir(net, "netfilter",
+@@ -784,7 +793,11 @@ static int __net_init netfilter_net_init(struct net *net)
+ 	if (!net->nf.proc_netfilter) {
+ 		if (!net_eq(net, &init_net))
+ 			pr_err("cannot create netfilter proc entry");
+-
++#if (defined(CONFIG_NETFILTER_FAMILY_BRIDGE) || IS_ENABLED(CONFIG_NF_TABLES)) && \
++    defined(CONFIG_ANDROID_KABI_RESERVE)
++		kfree(net->nf.kabi_ext);
++		net->nf.kabi_ext = NULL;
++#endif
+ 		return -ENOMEM;
+ 	}
+ #endif
+@@ -795,6 +808,11 @@ static int __net_init netfilter_net_init(struct net *net)
+ static void __net_exit netfilter_net_exit(struct net *net)
+ {
+ 	remove_proc_entry("netfilter", net->proc_net);
++#if (defined(CONFIG_NETFILTER_FAMILY_BRIDGE) || IS_ENABLED(CONFIG_NF_TABLES)) && \
++    defined(CONFIG_ANDROID_KABI_RESERVE)
++	kfree(net->nf.kabi_ext);
++	net->nf.kabi_ext = NULL;
++#endif
+ }
+ 
+ static struct pernet_operations netfilter_net_ops = {
+diff --git a/net/netfilter/nf_tables_api.c b/net/netfilter/nf_tables_api.c
+index 5b25b03..232c051 100644
+--- a/net/netfilter/nf_tables_api.c
++++ b/net/netfilter/nf_tables_api.c
+@@ -1152,7 +1152,7 @@ nf_tables_chain_type_lookup(struct net *net, const struct nlattr *nla,
+ 
+ static unsigned int nft_base_seq(const struct net *net)
+ {
+-	return READ_ONCE(net->nft.base_seq);
++	return READ_ONCE(nft_netns(net)->base_seq);
+ }
+ 
+ static __be16 nft_base_seq_be16(const struct net *net)
+@@ -11038,12 +11038,12 @@ static int nf_tables_commit(struct net *net, struct sk_buff *skb)
+ 		;
+ 
+ 	/* pairs with smp_load_acquire in nft_lookup_eval */
+-	smp_store_release(&net->nft.base_seq, base_seq);
++	smp_store_release(&nft_netns(net)->base_seq, base_seq);
+ 
+ 	gc_seq = nft_gc_seq_begin(nft_net);
+ 
+ 	/* step 3. Start new generation, rules_gen_X now in use. */
+-	net->nft.gencursor = nft_gencursor_next(net);
++	nft_netns(net)->gencursor = nft_gencursor_next(net);
+ 
+ 	list_for_each_entry_safe(trans, next, &nft_net->commit_list, list) {
+ 		struct nft_table *table = trans->table;
+@@ -12208,7 +12208,7 @@ static int __net_init nf_tables_init_net(struct net *net)
+ 	INIT_LIST_HEAD(&nft_net->module_list);
+ 	INIT_LIST_HEAD(&nft_net->notify_list);
+ 	mutex_init(&nft_net->commit_mutex);
+-	net->nft.base_seq = 1;
++	nft_netns(net)->base_seq = 1;
+ 	nft_net->gc_seq = 0;
+ 	nft_net->validate_state = NFT_VALIDATE_SKIP;
+ 	INIT_WORK(&nft_net->destroy_work, nf_tables_trans_destroy_work);
+diff --git a/net/netfilter/nf_tables_core.c b/net/netfilter/nf_tables_core.c
+index 6557a40..532e193 100644
+--- a/net/netfilter/nf_tables_core.c
++++ b/net/netfilter/nf_tables_core.c
+@@ -256,7 +256,7 @@ nft_do_chain(struct nft_pktinfo *pkt, void *priv)
+ 	struct nft_regs regs;
+ 	unsigned int stackptr = 0;
+ 	struct nft_jumpstack jumpstack[NFT_JUMP_STACK_SIZE];
+-	bool genbit = READ_ONCE(net->nft.gencursor);
++	bool genbit = READ_ONCE(nft_netns(net)->gencursor);
+ 	struct nft_rule_blob *blob;
+ 	struct nft_traceinfo info;
+ 
+diff --git a/net/netfilter/nfnetlink_hook.c b/net/netfilter/nfnetlink_hook.c
+index 92d8693..d761045 100644
+--- a/net/netfilter/nfnetlink_hook.c
++++ b/net/netfilter/nfnetlink_hook.c
+@@ -303,9 +303,13 @@ nfnl_hook_entries_head(u8 pf, unsigned int hook, struct net *net, const char *de
+ 		break;
+ 	case NFPROTO_BRIDGE:
+ #ifdef CONFIG_NETFILTER_FAMILY_BRIDGE
+-		if (hook >= ARRAY_SIZE(net->nf.hooks_bridge))
++		if (hook >= NF_INET_NUMHOOKS)
+ 			return ERR_PTR(-EINVAL);
+-		hook_head = rcu_dereference(net->nf.hooks_bridge[hook]);
++		{
++			struct nf_hook_entries __rcu **hb = nf_hooks_bridge_array(&net->nf);
++
++			hook_head = hb ? rcu_dereference(hb[hook]) : NULL;
++		}
+ #endif
+ 		break;
+ #if defined(CONFIG_NETFILTER_INGRESS) || defined(CONFIG_NETFILTER_EGRESS)
+diff --git a/net/netfilter/nfnetlink_queue.c b/net/netfilter/nfnetlink_queue.c
+index 46df9fe..be8bf61 100644
+--- a/net/netfilter/nfnetlink_queue.c
++++ b/net/netfilter/nfnetlink_queue.c
+@@ -286,8 +286,11 @@ static struct nf_hook_entries *nf_hook_entries_head(const struct net *net, u8 pf
+ {
+ 	switch (pf) {
+ #ifdef CONFIG_NETFILTER_FAMILY_BRIDGE
+-	case NFPROTO_BRIDGE:
+-		return rcu_dereference(net->nf.hooks_bridge[hooknum]);
++	case NFPROTO_BRIDGE: {
++		struct nf_hook_entries __rcu **hb = nf_hooks_bridge_array(&net->nf);
++
++		return hb ? rcu_dereference(hb[hooknum]) : NULL;
++	}
+ #endif
+ 	case NFPROTO_IPV4:
+ 		return rcu_dereference(net->nf.hooks_ipv4[hooknum]);
+diff --git a/net/netfilter/nft_lookup.c b/net/netfilter/nft_lookup.c
+index 58c5b14..2d8206a 100644
+--- a/net/netfilter/nft_lookup.c
++++ b/net/netfilter/nft_lookup.c
+@@ -58,7 +58,7 @@ __nft_set_do_lookup(const struct net *net, const struct nft_set *set,
+ static unsigned int nft_base_seq(const struct net *net)
+ {
+ 	/* pairs with smp_store_release() in nf_tables_commit() */
+-	return smp_load_acquire(&net->nft.base_seq);
++	return smp_load_acquire(&nft_netns(net)->base_seq);
+ }
+ 
+ static bool nft_lookup_should_retry(const struct net *net, unsigned int seq)

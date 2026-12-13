@@ -1,0 +1,563 @@
+diff --git a/fs/timerfd.c b/fs/timerfd.c
+index 79122fb..54a2c40 100644
+--- a/fs/timerfd.c
++++ b/fs/timerfd.c
+@@ -10,16 +10,22 @@
+  */
+ 
+ #include <linux/alarmtimer.h>
++#include <linux/atomic.h>
++#include <linux/device.h>
+ #include <linux/file.h>
+ #include <linux/poll.h>
+ #include <linux/init.h>
+ #include <linux/fs.h>
++#include <linux/mutex.h>
++#include <linux/ratelimit.h>
++#include <linux/rtc.h>
+ #include <linux/sched.h>
+ #include <linux/kernel.h>
+ #include <linux/slab.h>
+ #include <linux/list.h>
+ #include <linux/spinlock.h>
+ #include <linux/time.h>
++#include <linux/timekeeping.h>
+ #include <linux/hrtimer.h>
+ #include <linux/anon_inodes.h>
+ #include <linux/timerfd.h>
+@@ -27,8 +33,10 @@
+ #include <linux/compat.h>
+ #include <linux/rcupdate.h>
+ #include <linux/time_namespace.h>
++#include <linux/workqueue.h>
+ 
+ #include <trace/hooks/fs.h>
++#include "timerfd_poweroff_alarm_core.h"
+ 
+ struct timerfd_ctx {
+ 	union {
+@@ -46,11 +54,224 @@ struct timerfd_ctx {
+ 	struct list_head clist;
+ 	spinlock_t cancel_lock;
+ 	bool might_cancel;
++	bool is_poweroff_alarm;
+ };
+ 
+ static LIST_HEAD(cancel_list);
+ static DEFINE_SPINLOCK(cancel_lock);
+ 
++#if IS_BUILTIN(CONFIG_RTC_CLASS)
++#ifdef CONFIG_RTC_HCTOSYS_DEVICE
++#define HMOS_POWEROFF_RTC_DEV CONFIG_RTC_HCTOSYS_DEVICE
++#else
++#define HMOS_POWEROFF_RTC_DEV "rtc0"
++#endif
++
++static DEFINE_MUTEX(poweroff_alarm_mutex);
++static struct timerfd_poa_state poweroff_alarm_state;
++static atomic_t poweroff_rtc_add_seq = ATOMIC_INIT(0);
++static atomic_t poweroff_rtc_remove_seq = ATOMIC_INIT(0);
++static int poweroff_rtc_seen_remove_seq;
++
++static const char *timerfd_poa_rtc_dev_name(void)
++{
++	return HMOS_POWEROFF_RTC_DEV[0] ? HMOS_POWEROFF_RTC_DEV : "rtc0";
++}
++
++static void *timerfd_poa_rtc_open(void *ctx)
++{
++	(void)ctx;
++	return rtc_class_open(timerfd_poa_rtc_dev_name());
++}
++
++static void timerfd_poa_rtc_close(void *ctx, void *rtc)
++{
++	(void)ctx;
++	rtc_class_close(rtc);
++}
++
++static int timerfd_poa_rtc_read_time_sec(void *ctx, void *rtc, s64 *out_sec)
++{
++	struct rtc_time tm;
++	int err;
++
++	(void)ctx;
++	err = rtc_read_time(rtc, &tm);
++	if (err)
++		return err;
++	*out_sec = rtc_tm_to_time64(&tm);
++	return 0;
++}
++
++static int timerfd_poa_rtc_set_alarm(void *ctx, void *rtc, bool enable,
++				     s64 target_sec)
++{
++	struct rtc_wkalrm alrm;
++
++	(void)ctx;
++	memset(&alrm, 0, sizeof(alrm));
++	rtc_time64_to_tm(target_sec, &alrm.time);
++	alrm.enabled = enable ? 1 : 0;
++	return rtc_set_alarm(rtc, &alrm);
++}
++
++static int timerfd_poa_rtc_alarm_irq_disable(void *ctx, void *rtc)
++{
++	(void)ctx;
++	return rtc_alarm_irq_enable(rtc, 0);
++}
++
++static const struct timerfd_poa_rtc_ops timerfd_poa_kernel_rtc_ops = {
++	.open			= timerfd_poa_rtc_open,
++	.close			= timerfd_poa_rtc_close,
++	.read_time_sec		= timerfd_poa_rtc_read_time_sec,
++	.set_alarm		= timerfd_poa_rtc_set_alarm,
++	.alarm_irq_disable	= timerfd_poa_rtc_alarm_irq_disable,
++};
++
++static void timerfd_poweroff_alarm_sync_workfn(struct work_struct *work)
++{
++	const char *rtc_name = timerfd_poa_rtc_dev_name();
++	int rem_seq, rc;
++
++	(void)work;
++	mutex_lock(&poweroff_alarm_mutex);
++	/* Pairs with atomic_inc_return() in timerfd_poweroff_rtc_remove_dev(). */
++	smp_rmb();
++	rem_seq = atomic_read(&poweroff_rtc_remove_seq);
++	if (rem_seq != poweroff_rtc_seen_remove_seq) {
++		poweroff_rtc_seen_remove_seq = rem_seq;
++		timerfd_poa_on_rtc_removed_locked(&poweroff_alarm_state);
++	}
++	if (!poweroff_alarm_state.pending) {
++		mutex_unlock(&poweroff_alarm_mutex);
++		return;
++	}
++	rc = timerfd_poa_sync_locked(&poweroff_alarm_state,
++				     &timerfd_poa_kernel_rtc_ops, NULL,
++				     ktime_get_real_seconds(), true);
++	if (rc == 0)
++		pr_info_ratelimited("timerfd: CLOCK_POWEROFF_ALARM deferred sync ok (rtc=%s armed=%d target=%lld)\n",
++				    rtc_name,
++				    poweroff_alarm_state.armed ? 1 : 0,
++				    (long long)poweroff_alarm_state.target_sec);
++	else if (rc != -ENODEV)
++		pr_warn_ratelimited("timerfd: CLOCK_POWEROFF_ALARM deferred sync rc=%d (rtc=%s armed=%d target=%lld)\n",
++				    rc, rtc_name,
++				    poweroff_alarm_state.armed ? 1 : 0,
++				    (long long)poweroff_alarm_state.target_sec);
++	mutex_unlock(&poweroff_alarm_mutex);
++}
++
++static DECLARE_WORK(poweroff_alarm_sync_work,
++		    timerfd_poweroff_alarm_sync_workfn);
++
++static void timerfd_poweroff_alarm_apply(int flags,
++					 const struct itimerspec64 *new)
++{
++	bool is_clear;
++	s64 target_sec = 0;
++	s32 target_nsec = 0;
++	int seq_before, rc;
++
++	is_clear = (new->it_value.tv_sec == 0 && new->it_value.tv_nsec == 0);
++	if (!is_clear) {
++		if (flags & TFD_TIMER_ABSTIME) {
++			target_sec = new->it_value.tv_sec;
++			target_nsec = (s32)new->it_value.tv_nsec;
++		} else {
++			struct timespec64 now_ts, abs_ts;
++
++			ktime_get_real_ts64(&now_ts);
++			abs_ts = timespec64_add_safe(now_ts, new->it_value);
++			target_sec = abs_ts.tv_sec;
++			target_nsec = (s32)abs_ts.tv_nsec;
++		}
++	}
++
++	mutex_lock(&poweroff_alarm_mutex);
++	/* Pairs with atomic_inc_return() in timerfd_poweroff_rtc_{add,remove}_dev(). */
++	smp_rmb();
++	seq_before = atomic_read(&poweroff_rtc_add_seq);
++	{
++		int rem_before = atomic_read(&poweroff_rtc_remove_seq);
++
++		rc = timerfd_poa_apply_locked(&poweroff_alarm_state,
++					      &timerfd_poa_kernel_rtc_ops, NULL,
++					      is_clear, target_sec, target_nsec,
++					      ktime_get_real_seconds());
++		/* Pairs with atomic_inc_return() in timerfd_poweroff_rtc_add_dev(). */
++		smp_rmb();
++		if (rc == -ENODEV &&
++		    atomic_read(&poweroff_rtc_add_seq) != seq_before) {
++			rem_before = atomic_read(&poweroff_rtc_remove_seq);
++			rc = timerfd_poa_sync_locked(&poweroff_alarm_state,
++						     &timerfd_poa_kernel_rtc_ops,
++						     NULL,
++						     ktime_get_real_seconds(),
++						     true);
++		}
++		if (rc == 0)
++			poweroff_rtc_seen_remove_seq = rem_before;
++	}
++	mutex_unlock(&poweroff_alarm_mutex);
++
++	if (rc == -EINTR)
++		schedule_work(&poweroff_alarm_sync_work);
++
++	if (rc == 0)
++		pr_info_ratelimited("timerfd: CLOCK_POWEROFF_ALARM %s rtc=%s target=%lld\n",
++				    is_clear ? "cleared" : "armed",
++				    timerfd_poa_rtc_dev_name(),
++				    (long long)target_sec);
++	else if (rc == -ENODEV)
++		pr_info_ratelimited("timerfd: CLOCK_POWEROFF_ALARM deferred (%s unavailable, clear=%d target=%lld)\n",
++				    timerfd_poa_rtc_dev_name(), is_clear ? 1 : 0,
++				    (long long)target_sec);
++	else
++		pr_warn_ratelimited("timerfd: CLOCK_POWEROFF_ALARM sync rc=%d (rtc=%s clear=%d target=%lld)\n",
++				    rc, timerfd_poa_rtc_dev_name(),
++				    is_clear ? 1 : 0, (long long)target_sec);
++}
++
++static int timerfd_poweroff_rtc_add_dev(struct device *dev)
++{
++	if (strcmp(dev_name(dev), timerfd_poa_rtc_dev_name()) == 0) {
++		/* Full memory barrier before scheduling deferred replay work. */
++		atomic_inc_return(&poweroff_rtc_add_seq);
++		schedule_work(&poweroff_alarm_sync_work);
++	}
++	return 0;
++}
++
++static void timerfd_poweroff_rtc_remove_dev(struct device *dev)
++{
++	if (strcmp(dev_name(dev), timerfd_poa_rtc_dev_name()) == 0) {
++		/* Lock-free sequence bump avoids mutex nesting inside class->mutex. */
++		atomic_inc_return(&poweroff_rtc_remove_seq);
++	}
++}
++
++static struct class_interface timerfd_poweroff_rtc_interface = {
++	.add_dev = timerfd_poweroff_rtc_add_dev,
++	.remove_dev = timerfd_poweroff_rtc_remove_dev,
++};
++
++static int __init timerfd_poweroff_alarm_init(void)
++{
++	timerfd_poweroff_rtc_interface.class = &rtc_class;
++	return class_interface_register(&timerfd_poweroff_rtc_interface);
++}
++device_initcall(timerfd_poweroff_alarm_init);
++#else
++static inline void timerfd_poweroff_alarm_apply(int flags,
++						const struct itimerspec64 *new)
++{
++	(void)flags;
++	(void)new;
++}
++#endif
++
+ static inline bool isalarm(struct timerfd_ctx *ctx)
+ {
+ 	return ctx->clockid == CLOCK_REALTIME_ALARM ||
+@@ -337,7 +558,8 @@ static void timerfd_show(struct seq_file *m, struct file *file)
+ 		   "settime flags: 0%o\n"
+ 		   "it_value: (%llu, %llu)\n"
+ 		   "it_interval: (%llu, %llu)\n",
+-		   ctx->clockid,
++		   ctx->is_poweroff_alarm ? HMOS_CLOCK_POWEROFF_ALARM :
++					    ctx->clockid,
+ 		   (unsigned long long)ctx->ticks,
+ 		   ctx->settime_flags,
+ 		   (unsigned long long)value.tv_sec,
+@@ -399,11 +621,18 @@ SYSCALL_DEFINE2(timerfd_create, int, clockid, int, flags)
+ 	struct timerfd_ctx *ctx;
+ 	struct file *file;
+ 	char file_name_buf[32];
++	bool is_poweroff_alarm = false;
+ 
+ 	/* Check the TFD_* constants for consistency.  */
+ 	BUILD_BUG_ON(TFD_CLOEXEC != O_CLOEXEC);
+ 	BUILD_BUG_ON(TFD_NONBLOCK != O_NONBLOCK);
+ 
++	/* HarmonyOS time_service ArmPowerOffTimer uses CLOCK_POWEROFF_ALARM (12). */
++	if (clockid == HMOS_CLOCK_POWEROFF_ALARM) {
++		clockid = CLOCK_REALTIME_ALARM;
++		is_poweroff_alarm = true;
++	}
++
+ 	if ((flags & ~TFD_CREATE_FLAGS) ||
+ 	    (clockid != CLOCK_MONOTONIC &&
+ 	     clockid != CLOCK_REALTIME &&
+@@ -424,6 +653,7 @@ SYSCALL_DEFINE2(timerfd_create, int, clockid, int, flags)
+ 	init_waitqueue_head(&ctx->wqh);
+ 	spin_lock_init(&ctx->cancel_lock);
+ 	ctx->clockid = clockid;
++	ctx->is_poweroff_alarm = is_poweroff_alarm;
+ 
+ 	if (isalarm(ctx))
+ 		alarm_init(&ctx->t.alarm,
+@@ -525,6 +755,8 @@ static int do_timerfd_settime(int ufd, int flags,
+ 	ret = timerfd_setup(ctx, flags, new);
+ 
+ 	spin_unlock_irq(&ctx->wqh.lock);
++	if (!ret && ctx->is_poweroff_alarm)
++		timerfd_poweroff_alarm_apply(flags, new);
+ 	return ret;
+ }
+ 
+diff --git a/fs/timerfd_poweroff_alarm_core.h b/fs/timerfd_poweroff_alarm_core.h
+new file mode 100644
+index 0000000..2dccfa4
+--- /dev/null
++++ b/fs/timerfd_poweroff_alarm_core.h
+@@ -0,0 +1,218 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * timerfd_poweroff_alarm_core.h
++ *
++ * Pure state-machine core for HarmonyOS CLOCK_POWEROFF_ALARM (12) immediate
++ * hardware RTC persistence.
++ *
++ * HarmonyOS libtime_system_ability.z.so::ArmPowerOffTimer opens a timerfd with
++ * clockid=12, calls timerfd_settime(TFD_TIMER_ABSTIME), and immediately closes
++ * the fd (fdsan_close_with_tag -> timerfd_release). Therefore:
++ *   1. timerfd_settime(clockid == 12) must persist the alarm immediately to
++ *      hardware rtc0 (serialized via mutex outside any spinlock);
++ *   2. timerfd_release() must NEVER cancel the persisted hardware rtc0 alarm;
++ *   3. Only an explicit timerfd_settime(tv_sec == 0 && tv_nsec == 0) clears
++ *      both the rtc->aie_timer entry and the PMIC poweroff-alarm IRQ enable;
++ *   4. When rtc0 is not yet probed or temporarily returns -ENODEV / -EINTR,
++ *      degrade safely without panic and replay the latest state when rtc0
++ *      registers (unless superseded by a newer syscall).
++ */
++#ifndef _FS_TIMERFD_POWEROFF_ALARM_CORE_H
++#define _FS_TIMERFD_POWEROFF_ALARM_CORE_H
++
++#ifdef __KERNEL__
++#include <linux/errno.h>
++#include <linux/types.h>
++#else
++#include <errno.h>
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++typedef uint64_t u64;
++typedef int64_t  s64;
++typedef int32_t  s32;
++#endif
++
++#define HMOS_CLOCK_POWEROFF_ALARM	12
++#define TIMERFD_POA_S64_MAX		((s64)((~(u64)0) >> 1))
++
++struct timerfd_poa_state {
++	bool armed;
++	bool pending;
++	s64 target_sec;
++	s32 target_nsec;
++	u64 generation;
++	u64 set_calls;
++	u64 clear_calls;
++	u64 defer_count;
++	u64 replay_count;
++	u64 error_count;
++};
++
++struct timerfd_poa_rtc_ops {
++	void *(*open)(void *ctx);
++	void (*close)(void *ctx, void *rtc);
++	int (*read_time_sec)(void *ctx, void *rtc, s64 *out_sec);
++	int (*set_alarm)(void *ctx, void *rtc, bool enable, s64 target_sec);
++	int (*alarm_irq_disable)(void *ctx, void *rtc);
++};
++
++static inline void timerfd_poa_state_init(struct timerfd_poa_state *st)
++{
++	if (!st)
++		return;
++	st->armed = false;
++	st->pending = false;
++	st->target_sec = 0;
++	st->target_nsec = 0;
++	st->generation = 0;
++	st->set_calls = 0;
++	st->clear_calls = 0;
++	st->defer_count = 0;
++	st->replay_count = 0;
++	st->error_count = 0;
++}
++
++static inline int timerfd_poa_sync_locked(struct timerfd_poa_state *st,
++					  const struct timerfd_poa_rtc_ops *ops,
++					  void *ops_ctx,
++					  s64 fallback_now_sec,
++					  bool is_replay)
++{
++	void *rtc;
++	int err;
++
++	if (!st || !ops || !ops->open || !ops->close || !ops->set_alarm)
++		return -EINVAL;
++
++	if (is_replay && !st->pending)
++		return 0;
++
++	rtc = ops->open(ops_ctx);
++	if (!rtc) {
++		st->pending = true;
++		st->defer_count++;
++		return -ENODEV;
++	}
++
++	if (!st->armed) {
++		s64 dummy_sec = fallback_now_sec;
++		int irq_err = 0;
++
++		if (ops->read_time_sec) {
++			s64 hw_sec = 0;
++
++			if (ops->read_time_sec(ops_ctx, rtc, &hw_sec) == 0)
++				dummy_sec = hw_sec;
++		}
++		err = ops->set_alarm(ops_ctx, rtc, false, dummy_sec);
++		if (ops->alarm_irq_disable)
++			irq_err = ops->alarm_irq_disable(ops_ctx, rtc);
++		ops->close(ops_ctx, rtc);
++
++		if (err == -ENODEV || err == -EINTR) {
++			st->pending = true;
++			st->defer_count++;
++			return err;
++		}
++		if (irq_err == -ENODEV || irq_err == -EINTR) {
++			st->pending = true;
++			st->defer_count++;
++			return irq_err;
++		}
++		{
++			int final_err = err ? err : irq_err;
++
++			if (final_err < 0)
++				st->error_count++;
++			st->pending = false;
++			if (is_replay)
++				st->replay_count++;
++			return final_err;
++		}
++	}
++
++	{
++		s64 prog_sec = st->target_sec;
++
++		if (ops->read_time_sec) {
++			s64 rtc_now = 0;
++
++			if (ops->read_time_sec(ops_ctx, rtc, &rtc_now) == 0 &&
++			    st->target_nsec > 0 && prog_sec == rtc_now &&
++			    prog_sec < TIMERFD_POA_S64_MAX)
++				prog_sec++;
++		}
++		err = ops->set_alarm(ops_ctx, rtc, true, prog_sec);
++		ops->close(ops_ctx, rtc);
++
++		if (err == -ENODEV || err == -EINTR) {
++			st->pending = true;
++			st->defer_count++;
++			return err;
++		}
++		if (err < 0)
++			st->error_count++;
++		st->pending = false;
++		if (is_replay)
++			st->replay_count++;
++		return err;
++	}
++}
++
++static inline void timerfd_poa_on_rtc_removed_locked(struct timerfd_poa_state *st)
++{
++	if (st && st->armed)
++		st->pending = true;
++}
++
++static inline int timerfd_poa_apply_locked(struct timerfd_poa_state *st,
++					   const struct timerfd_poa_rtc_ops *ops,
++					   void *ops_ctx,
++					   bool is_clear,
++					   s64 target_sec,
++					   s32 target_nsec,
++					   s64 fallback_now_sec)
++{
++	bool prev_armed, prev_pending;
++	s64 prev_sec;
++	s32 prev_nsec;
++	int rc;
++
++	if (!st)
++		return -EINVAL;
++
++	prev_armed = st->armed;
++	prev_pending = st->pending;
++	prev_sec = st->target_sec;
++	prev_nsec = st->target_nsec;
++
++	st->generation++;
++	if (is_clear) {
++		st->armed = false;
++		st->target_sec = 0;
++		st->target_nsec = 0;
++		st->clear_calls++;
++	} else {
++		st->armed = true;
++		st->target_sec = target_sec;
++		st->target_nsec = target_nsec;
++		st->set_calls++;
++	}
++
++	rc = timerfd_poa_sync_locked(st, ops, ops_ctx, fallback_now_sec, false);
++	/*
++	 * On a permanent arming rejection (e.g. -ERANGE / -EINVAL from
++	 * rtc_valid_range before rtc_timer_remove), hardware still retains its
++	 * previous alarm state; roll back software target state to stay coherent.
++	 */
++	if (!is_clear && rc < 0 && rc != -ENODEV && rc != -EINTR) {
++		st->armed = prev_armed;
++		st->pending = prev_pending;
++		st->target_sec = prev_sec;
++		st->target_nsec = prev_nsec;
++	}
++	return rc;
++}
++
++#endif /* _FS_TIMERFD_POWEROFF_ALARM_CORE_H */
+diff --git a/kernel/time/alarmtimer.c b/kernel/time/alarmtimer.c
+index b64db40..b3a2268 100644
+--- a/kernel/time/alarmtimer.c
++++ b/kernel/time/alarmtimer.c
+@@ -495,7 +495,7 @@ static void alarmtimer_freezerset(ktime_t absexp, enum alarmtimer_type type)
+  */
+ static enum alarmtimer_type clock2alarm(clockid_t clockid)
+ {
+-	if (clockid == CLOCK_REALTIME_ALARM)
++	if (clockid == CLOCK_REALTIME_ALARM || clockid == 12)
+ 		return ALARM_REALTIME;
+ 
+ 	WARN_ON_ONCE(clockid != CLOCK_BOOTTIME_ALARM);
+diff --git a/kernel/time/posix-timers.c b/kernel/time/posix-timers.c
+index 56e17b6..6c68321 100644
+--- a/kernel/time/posix-timers.c
++++ b/kernel/time/posix-timers.c
+@@ -1539,7 +1539,11 @@ static const struct k_clock *clockid_to_kclock(const clockid_t id)
+ 			&clock_posix_dynamic : &clock_posix_cpu;
+ 	}
+ 
+-	if (id >= ARRAY_SIZE(posix_clocks))
++	/* HarmonyOS CLOCK_POWEROFF_ALARM (12) aliases CLOCK_REALTIME_ALARM. */
++	if (idx == 12)
++		idx = CLOCK_REALTIME_ALARM;
++
++	if (idx >= ARRAY_SIZE(posix_clocks))
+ 		return NULL;
+ 
+ 	return posix_clocks[array_index_nospec(idx, ARRAY_SIZE(posix_clocks))];

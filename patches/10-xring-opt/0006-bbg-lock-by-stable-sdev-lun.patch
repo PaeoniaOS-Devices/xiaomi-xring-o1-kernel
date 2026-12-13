@@ -1,0 +1,524 @@
+diff --git a/drivers/android/dijun_opt4_engine.c b/drivers/android/dijun_opt4_engine.c
+index a3bf436..0876d4a 100644
+--- a/drivers/android/dijun_opt4_engine.c
++++ b/drivers/android/dijun_opt4_engine.c
+@@ -7,16 +7,22 @@
+ #include <linux/bio.h>
+ #include <linux/blk_types.h>
+ #include <linux/blkdev.h>
++#include <linux/device.h>
+ #include <linux/dijun_opt4_engine.h>
+ #include <linux/errno.h>
+ #include <linux/init.h>
+ #include <linux/kobject.h>
++#include <linux/major.h>
+ #include <linux/module.h>
+ #include <linux/rcupdate.h>
+ #include <linux/spinlock.h>
+ #include <linux/string.h>
+ #include <linux/sysfs.h>
+ #include <linux/xarray.h>
++#if IS_BUILTIN(CONFIG_SCSI)
++#include <scsi/scsi_device.h>
++#include <scsi/scsi_host.h>
++#endif
+ 
+ #include "dijun_opt4_security_core.h"
+ 
+@@ -25,6 +31,69 @@ static struct dijun_wakelock_blocker g_wl_st;
+ static atomic64_t g_bbg_denied_count = ATOMIC64_INIT(0);
+ static bool g_boot_completed;
+ 
++#ifdef CONFIG_DIJUN_BBG_HARDLOCK
++static enum dijun_bbg_disk_kind
++dijun_bbg_resolve_disk_lun(struct gendisk *disk, u64 *out_lun)
++{
++	bool is_sd_name;
++#if IS_BUILTIN(CONFIG_SCSI)
++	struct device *ddev, *parent, *host_parent;
++	struct scsi_device *sdev;
++	struct Scsi_Host *shost;
++	const struct scsi_host_template *hostt;
++	const char *host_parent_name = NULL;
++#endif
++
++	*out_lun = DIJUN_BBG_LUN_UNKNOWN;
++	if (unlikely(!disk))
++		return DIJUN_BBG_DISK_UFS_UNRESOLVED;
++
++	is_sd_name = dijun_bbg_is_scsi_sd_name(disk->disk_name);
++	if (!is_sd_name)
++		return DIJUN_BBG_DISK_NON_UFS;
++
++#if IS_BUILTIN(CONFIG_SCSI)
++	/*
++	 * Only genuine sd.c disks pin sdev -> starget -> shost -> host parent
++	 * until disk_release() via scsi_disk_free_disk(); return early before
++	 * touching ddev->parent to avoid hot-unplug UAF on non-sd drivers
++	 * whose free_disk() does not hold an extra parent reference.
++	 */
++	BUILD_BUG_ON(SCSI_DISK0_MAJOR != 8 || SCSI_DISK1_MAJOR != 65 ||
++		     SCSI_DISK7_MAJOR != 71 || SCSI_DISK8_MAJOR != 128 ||
++		     SCSI_DISK15_MAJOR != 135);
++	if (unlikely(!disk->part0 || !dijun_bbg_is_scsi_sd_major(disk->major)))
++		return DIJUN_BBG_DISK_UFS_UNRESOLVED;
++
++	ddev = disk_to_dev(disk);
++	parent = READ_ONCE(ddev->parent);
++	if (!parent || !scsi_is_sdev_device(parent))
++		return DIJUN_BBG_DISK_UFS_UNRESOLVED;
++
++	sdev = to_scsi_device(parent);
++	shost = READ_ONCE(sdev->host);
++	if (unlikely(!shost))
++		return DIJUN_BBG_DISK_UFS_UNRESOLVED;
++
++	hostt = READ_ONCE(shost->hostt);
++	if (unlikely(!hostt))
++		return DIJUN_BBG_DISK_UFS_UNRESOLVED;
++	host_parent = READ_ONCE(shost->shost_gendev.parent);
++	if (host_parent)
++		host_parent_name = dev_name(host_parent);
++
++	if (dijun_bbg_is_usb_mass_storage_host(hostt->name, hostt->proc_name,
++					       host_parent_name))
++		return DIJUN_BBG_DISK_NON_UFS;
++
++	*out_lun = READ_ONCE(sdev->lun);
++	return DIJUN_BBG_DISK_UFS_KNOWN_LUN;
++#else
++	return DIJUN_BBG_DISK_UFS_UNRESOLVED;
++#endif
++}
++#endif
++
+ bool dijun_opt4_bbg_deny_bio(struct bio *bio)
+ {
+ #ifndef CONFIG_DIJUN_BBG_HARDLOCK
+@@ -34,9 +103,11 @@ bool dijun_opt4_bbg_deny_bio(struct bio *bio)
+ 	struct block_device *bdev;
+ 	struct gendisk *disk;
+ 	enum req_op op;
+-	bool is_mutating, is_part;
++	enum dijun_bbg_disk_kind disk_kind;
++	bool is_mutating, is_part, is_anon_part;
+ 	const char *volname = NULL;
+-	u64 bio_sec, bio_nr, disk_nr;
++	u64 sdev_lun = DIJUN_BBG_LUN_UNKNOWN;
++	u64 bio_bytes, bio_sec, check_sec, bio_nr, disk_nr;
+ 	int verdict;
+ 
+ 	if (!bio)
+@@ -51,46 +122,105 @@ bool dijun_opt4_bbg_deny_bio(struct bio *bio)
+ 	if (unlikely(!bdev || !bdev->bd_disk))
+ 		return false;
+ 	disk = bdev->bd_disk;
++
++	disk_kind = dijun_bbg_resolve_disk_lun(disk, &sdev_lun);
++	if (disk_kind == DIJUN_BBG_DISK_NON_UFS)
++		return false;
++
+ 	is_part = bdev_is_partition(bdev);
+ 	if (is_part && bdev->bd_meta_info)
+ 		volname = bdev->bd_meta_info->volname;
++	is_anon_part = is_part && (!volname || !volname[0]);
+ 
++	BUILD_BUG_ON(SECTOR_SIZE != 512 || SECTOR_SHIFT != 9);
++	bio_bytes = (u64)bio->bi_iter.bi_size;
+ 	bio_sec = (u64)bio->bi_iter.bi_sector;
+-	bio_nr = (u64)bio_sectors(bio);
+-	disk_nr = (u64)bdev_nr_sectors(disk->part0);
++	bio_nr = dijun_bbg_bytes_to_sectors_ceil(bio_bytes);
++	disk_nr = disk->part0 ? (u64)READ_ONCE(disk->part0->bd_nr_sectors) :
++				0ULL;
++	check_sec = bio_sec;
++
++	/*
++	 * A zero-byte volatile-cache flush (REQ_OP_WRITE with PREFLUSH/FUA and
++	 * bi_size == 0) translates to SYNCHRONIZE_CACHE (blk_insert_flush) and
++	 * modifies zero LBAs. Allow it on unlocked LUN whole-disk part0 and
++	 * writable named partitions so fsync()/O_SYNC on LUN 2 part0 succeeds,
++	 * while keeping locked LUNs (0/1/3/wlun), unresolved disks, locked
++	 * partitions, and anonymous partitions strictly governed.
++	 */
++	if (unlikely(op == REQ_OP_WRITE && bio_bytes == 0 &&
++		     op_is_flush(bio->bi_opf)) &&
++	    dijun_bbg_allow_empty_flush(disk_kind, sdev_lun, is_part, volname))
++		return false;
+ 
+-	verdict = dijun_bbg_check_write(true, disk->disk_name, is_part, volname,
+-					bio_sec, bio_nr, disk_nr, NULL, 0);
++	/*
++	 * Resolve disk-absolute sector for all partitions (named and anonymous)
++	 * so BLKPG_RESIZE_PARTITION extending a writable named partition (e.g.
++	 * userdata) into the physical primary/backup GPT cannot bypass the GPT
++	 * guard. blk_partition_remap() skips bd_start_sect if bio_sectors == 0.
++	 */
++	if (is_part &&
++	    (!bio_flagged(bio, BIO_REMAPPED) || bio_sectors(bio) == 0)) {
++		u64 part_start = (u64)READ_ONCE(bdev->bd_start_sect);
++
++		if (unlikely(part_start > (~(u64)0) - bio_sec)) {
++			atomic64_inc(&g_bbg_denied_count);
++			pr_warn_ratelimited("dijun_bbg: blocked overflow part write on %s (lun=%llu part=%s sec=%llu)\n",
++					    disk->disk_name, sdev_lun,
++					    volname && volname[0] ? volname : "raw",
++					    bio_sec);
++			return true;
++		}
++		check_sec = part_start + bio_sec;
++	}
++
++	verdict = dijun_bbg_check_write(true, disk_kind, sdev_lun, is_part,
++					volname, check_sec, bio_nr, disk_nr,
++					NULL, 0);
++	if (unlikely(verdict == DIJUN_BBG_ALLOW && is_part && !is_anon_part &&
++		     dijun_bbg_hits_gpt_guard(check_sec, bio_nr, disk_nr)))
++		verdict = DIJUN_BBG_DENY_GPT_TABLE;
+ 	if (unlikely(verdict != DIJUN_BBG_ALLOW)) {
+ 		atomic64_inc(&g_bbg_denied_count);
+-		pr_warn_ratelimited("dijun_bbg: blocked write on %s (part=%s sec=%llu verdict=%d)\n",
+-				    disk->disk_name, volname ? volname : "raw",
+-				    bio_sec, verdict);
++		pr_warn_ratelimited("dijun_bbg: blocked write on %s (lun=%llu kind=%d part=%s sec=%llu verdict=%d)\n",
++				    disk->disk_name, sdev_lun, (int)disk_kind,
++				    volname && volname[0] ? volname : "raw",
++				    check_sec, verdict);
+ 		return true;
+ 	}
+ 
+-	if (unlikely(!is_part && dijun_bbg_is_scsi_ufs_disk(disk->disk_name))) {
++	if (unlikely(!is_part || is_anon_part)) {
+ 		unsigned long idx;
+ 		struct block_device *part;
+-		u64 bio_end = bio_sec + (bio_nr ? bio_nr : 1ULL);
++		u64 bio_end;
++
++		if (unlikely(!dijun_bbg_range_end(check_sec, bio_nr, &bio_end))) {
++			atomic64_inc(&g_bbg_denied_count);
++			pr_warn_ratelimited("dijun_bbg: blocked sector-overflow write on %s (lun=%llu sec=%llu)\n",
++					    disk->disk_name, sdev_lun, check_sec);
++			return true;
++		}
+ 
+ 		rcu_read_lock();
+ 		xa_for_each(&disk->part_tbl, idx, part) {
+ 			const char *pname;
+-			u64 ps, pn;
++			u64 ps, pn, pe;
+ 
+ 			if (!part || !bdev_is_partition(part) || !part->bd_meta_info)
+ 				continue;
+ 			pname = part->bd_meta_info->volname;
+ 			if (dijun_bbg_classify_part_name(pname) == DIJUN_BBG_ALLOW)
+ 				continue;
+-			ps = (u64)part->bd_start_sect;
+-			pn = (u64)bdev_nr_sectors(part);
+-			if (pn > 0 && bio_sec < ps + pn && bio_end > ps) {
++			ps = (u64)READ_ONCE(part->bd_start_sect);
++			pn = (u64)READ_ONCE(part->bd_nr_sectors);
++			if (pn == 0)
++				continue;
++			pe = (ps > (~(u64)0) - pn) ? (~(u64)0) : (ps + pn);
++			if (check_sec < pe && bio_end > ps) {
+ 				rcu_read_unlock();
+ 				atomic64_inc(&g_bbg_denied_count);
+-				pr_warn_ratelimited("dijun_bbg: blocked raw span overlap on %s (%s)\n",
+-						    disk->disk_name, pname);
++				pr_warn_ratelimited("dijun_bbg: blocked raw span overlap on %s (lun=%llu part=%s)\n",
++						    disk->disk_name, sdev_lun, pname);
+ 				return true;
+ 			}
+ 		}
+@@ -131,7 +261,9 @@ static ssize_t status_show(struct kobject *kobj, struct kobj_attribute *attr, ch
+ 	spin_lock_irqsave(&g_opt4_lock, flags);
+ 	n = sysfs_emit(buf,
+ 		       "bbg_ring0_active=1\n"
+-		       "bbg_locked_luns=sda,sdb,sdd\n"
++		       "bbg_lock_mode=sdev_lun\n"
++		       "bbg_locked_luns=0,1,3,wlun\n"
++		       "bbg_main_lun=2\n"
+ 		       "boot_completed=%d\n"
+ 		       "bbg_denied_writes=%lld\n",
+ 		       g_boot_completed ? 1 : 0,
+@@ -251,7 +383,7 @@ static int __init dijun_opt4_engine_init(void)
+ 	if (g_wl_kobj)
+ 		(void)sysfs_create_group(g_wl_kobj, &wl_blocker_group);
+ 
+-	pr_info("dijun_opt4_engine: active (bbg=ring0 locked_luns=sda,sdb,sdd wl_blocker=1)\n");
++	pr_info("dijun_opt4_engine: active (bbg=ring0 lock_mode=sdev_lun locked_luns=0,1,3,wlun main_lun=2 wl_blocker=1)\n");
+ 	return 0;
+ }
+ core_initcall(dijun_opt4_engine_init);
+diff --git a/drivers/android/dijun_opt4_security_core.h b/drivers/android/dijun_opt4_security_core.h
+index ebffe1a..9c04f43 100644
+--- a/drivers/android/dijun_opt4_security_core.h
++++ b/drivers/android/dijun_opt4_security_core.h
+@@ -4,12 +4,16 @@
+  *
+  * Clean-room hardware safety and power-governance policy core for XRING O1 (dijun):
+  *   1. Dijun-BBG Ring-0 Block-Layer Anti-Brick Hard-Lock:
+- *      - Whole-LUN lock strictly restricted to Boot LUN A/B (sda/sdb) and
+- *        factory calibration/NVRAM LUN (sdd), leaving 1TB 86-partition main LUN
+- *        (sdc) open for normal userdata (sdc86) & misc (sdc66) I/O;
++ *      - Whole-LUN lock keyed by stable SCSI sdev->lun (immune to async probe
++ *        disk_name reordering such as sdc <-> sdd): Boot LUN A/B (LUN 0/1),
++ *        factory calibration/NVRAM LUN (LUN 3), well-known/multi-level LUNs
++ *        (> 0x7F, incl. >= SCSI_W_LUN_BASE 0xC100), and unresolved sd* devices
++ *        (Fail-Closed). Leaves the 1TB 86-partition main LUN (LUN 2) open for
++ *        normal userdata, super, misc, and _b slot flashing I/O while keeping
++ *        non-UFS devices (loop/dm/zram/ram/usb-storage/uas) unaffected;
+  *      - Primary & backup physical GPT LBA guard (first & last 64 x 512B sectors);
+  *      - L2 bootchain and 8/8 UFS baseband/calibration partitions read-only lock,
+- *        including raw whole-disk sector-span overlap interception.
++ *        including raw whole-disk and anonymous-partition sector-span overlap.
+  *   2. Kernel Wakelock Blocker (whitelist + blocklist + automatic timeout clamp).
+  */
+ #ifndef __DIJUN_OPT4_SECURITY_CORE_H__
+@@ -39,6 +43,19 @@ typedef int64_t  s64;
+  * ============================================================================
+  */
+ #define DIJUN_BBG_GPT_GUARD_SECTORS     64ULL /* 32 KiB = 8 x 4KB LBAs at head & tail */
++#define DIJUN_BBG_UFS_LUN_BOOT_A        0ULL
++#define DIJUN_BBG_UFS_LUN_BOOT_B        1ULL
++#define DIJUN_BBG_UFS_LUN_MAIN          2ULL
++#define DIJUN_BBG_UFS_LUN_CALIB         3ULL
++#define DIJUN_BBG_UFS_MAX_REGULAR_LUN   0x7FULL /* UFS_UPIU_MAX_UNIT_NUM_ID */
++#define DIJUN_BBG_SCSI_WLUN_BASE        0xc100ULL
++#define DIJUN_BBG_LUN_UNKNOWN           (~(u64)0)
++
++enum dijun_bbg_disk_kind {
++	DIJUN_BBG_DISK_NON_UFS        = 0, /* loop, dm, zram, ram, usb-storage, uas */
++	DIJUN_BBG_DISK_UFS_KNOWN_LUN  = 1, /* onboard UFS / non-USB SCSI with valid sdev->lun */
++	DIJUN_BBG_DISK_UFS_UNRESOLVED = 2, /* sd* disk without resolvable scsi_device/host */
++};
+ 
+ enum dijun_bbg_verdict {
+ 	DIJUN_BBG_ALLOW               = 0,
+@@ -47,6 +64,7 @@ enum dijun_bbg_verdict {
+ 	DIJUN_BBG_DENY_L2_BOOTCHAIN   = 3,
+ 	DIJUN_BBG_DENY_UFS_CALIB_8OF8 = 4,
+ 	DIJUN_BBG_DENY_RAW_PART_SPAN  = 5,
++	DIJUN_BBG_DENY_UNRESOLVED_LUN = 6,
+ };
+ 
+ struct dijun_bbg_part_span {
+@@ -104,25 +122,149 @@ static inline int dijun_bbg_classify_part_name(const char *part_name)
+ 	return DIJUN_BBG_ALLOW;
+ }
+ 
+-static inline bool dijun_bbg_is_scsi_ufs_disk(const char *disk_name)
++static inline bool dijun_bbg_is_scsi_sd_name(const char *disk_name)
++{
++	size_t i;
++
++	if (!disk_name || disk_name[0] != 's' || disk_name[1] != 'd' ||
++	    disk_name[2] < 'a' || disk_name[2] > 'z')
++		return false;
++	for (i = 3; disk_name[i] != '\0'; i++) {
++		if (disk_name[i] < 'a' || disk_name[i] > 'z')
++			return false;
++	}
++	return true;
++}
++
++static inline bool dijun_bbg_is_scsi_sd_major(int major)
++{
++	return major == 8 ||
++	       (major >= 65 && major <= 71) ||
++	       (major >= 128 && major <= 135);
++}
++
++static inline bool dijun_bbg_contains_ufs_icase(const char *s)
++{
++	size_t i;
++
++	if (!s)
++		return false;
++	for (i = 0; s[i] && s[i + 1] && s[i + 2]; i++) {
++		unsigned char c0 = (unsigned char)s[i] | 0x20U;
++		unsigned char c1 = (unsigned char)s[i + 1] | 0x20U;
++		unsigned char c2 = (unsigned char)s[i + 2] | 0x20U;
++
++		if (c0 == 'u' && c1 == 'f' && c2 == 's')
++			return true;
++	}
++	return false;
++}
++
++static inline bool dijun_bbg_is_usb_hostt_id(const char *s)
++{
++	if (!s)
++		return false;
++	return strcmp(s, "usb-storage") == 0 ||
++	       strcmp(s, "uas") == 0 ||
++	       strncmp(s, "ums-", 4) == 0 ||
++	       strcmp(s, "ums_eneub6250") == 0;
++}
++
++static inline bool dijun_bbg_is_usb_mass_storage_host(const char *hostt_name,
++						      const char *hostt_proc,
++						      const char *host_parent_name)
++{
++	/*
++	 * Real USB storage/UAS hosts always bind under a non-empty USB
++	 * interface device; fail closed if parent is absent or mentions UFS.
++	 */
++	if (!host_parent_name || !host_parent_name[0])
++		return false;
++	if (dijun_bbg_contains_ufs_icase(host_parent_name))
++		return false;
++	return dijun_bbg_is_usb_hostt_id(hostt_proc) ||
++	       dijun_bbg_is_usb_hostt_id(hostt_name);
++}
++
++static inline bool dijun_bbg_is_whole_locked_lun(u64 sdev_lun)
++{
++	/*
++	 * XRING O1 (dijun) onboard UFS 4.1 topology (0:0:0:<lun>):
++	 *   - LUN 0 (Boot A), LUN 1 (Boot B), LUN 3 (320 MiB calib/NVRAM): locked.
++	 *   - LUN 2 (1TB 86-part main LUN): unlocked at LUN level; guarded by GPT,
++	 *     L2 bootchain / 8-of-8 calibration names, and raw sector-span checks.
++	 *   - Any LUN > 0x7F (incl. SCSI well-known LUNs >= 0xC100, multi-level
++	 *     64-bit LUNs preventing 32-bit truncation, and DIJUN_BBG_LUN_UNKNOWN):
++	 *     Fail-Closed whole-LUN lock.
++	 */
++	if (sdev_lun == DIJUN_BBG_UFS_LUN_BOOT_A ||
++	    sdev_lun == DIJUN_BBG_UFS_LUN_BOOT_B ||
++	    sdev_lun == DIJUN_BBG_UFS_LUN_CALIB)
++		return true;
++	if (sdev_lun > DIJUN_BBG_UFS_MAX_REGULAR_LUN)
++		return true;
++	return false;
++}
++
++static inline u64 dijun_bbg_bytes_to_sectors_ceil(u64 bytes)
+ {
+-	if (!disk_name)
++	if (bytes == 0)
++		return 0ULL;
++	if (bytes > (~(u64)0) - 511ULL)
++		return (~(u64)0);
++	return (bytes + 511ULL) >> 9;
++}
++
++static inline bool dijun_bbg_range_end(u64 start, u64 nr_sectors, u64 *end)
++{
++	u64 eff = nr_sectors ? nr_sectors : 1ULL;
++
++	if (start > (~(u64)0) - eff)
+ 		return false;
+-	return disk_name[0] == 's' && disk_name[1] == 'd' &&
+-	       disk_name[2] >= 'a' && disk_name[2] <= 'h' &&
+-	       disk_name[3] == '\0';
++	*end = start + eff;
++	return true;
+ }
+ 
+-static inline bool dijun_bbg_is_whole_locked_lun(const char *disk_name)
++static inline bool dijun_bbg_hits_gpt_guard(u64 abs_sector,
++					    u64 bio_nr_sectors,
++					    u64 whole_disk_nr_sectors)
+ {
+-	if (!dijun_bbg_is_scsi_ufs_disk(disk_name))
++	u64 bio_end;
++
++	if (!dijun_bbg_range_end(abs_sector, bio_nr_sectors, &bio_end))
++		return true;
++	if (abs_sector < DIJUN_BBG_GPT_GUARD_SECTORS)
++		return true;
++	if (whole_disk_nr_sectors <= DIJUN_BBG_GPT_GUARD_SECTORS * 2ULL ||
++	    bio_end > whole_disk_nr_sectors - DIJUN_BBG_GPT_GUARD_SECTORS)
++		return true;
++	return false;
++}
++
++static inline bool
++dijun_bbg_allow_empty_flush(enum dijun_bbg_disk_kind disk_kind,
++			    u64 sdev_lun,
++			    bool is_partition,
++			    const char *part_volname)
++{
++	if (disk_kind == DIJUN_BBG_DISK_NON_UFS)
++		return true;
++	if (disk_kind != DIJUN_BBG_DISK_UFS_KNOWN_LUN)
+ 		return false;
+-	/* UFS Boot LUN A/B (sda/sdb) & Factory Calibration/NVRAM LUN (sdd); sdc is the 1TB 86-part main LUN */
+-	return disk_name[2] == 'a' || disk_name[2] == 'b' || disk_name[2] == 'd';
++	if (dijun_bbg_is_whole_locked_lun(sdev_lun))
++		return false;
++	if (is_partition) {
++		if (!part_volname || !part_volname[0])
++			return false;
++		return dijun_bbg_classify_part_name(part_volname) ==
++		       DIJUN_BBG_ALLOW;
++	}
++	return true;
+ }
+ 
+ static inline int dijun_bbg_check_write(bool is_write_or_erase,
+-					const char *disk_name,
++					enum dijun_bbg_disk_kind disk_kind,
++					u64 sdev_lun,
+ 					bool is_partition,
+ 					const char *part_volname,
+ 					u64 bio_sector,
+@@ -138,42 +280,39 @@ static inline int dijun_bbg_check_write(bool is_write_or_erase,
+ 	if (!is_write_or_erase)
+ 		return DIJUN_BBG_ALLOW;
+ 
+-	if (is_partition) {
++	if (disk_kind == DIJUN_BBG_DISK_NON_UFS)
++		return DIJUN_BBG_ALLOW;
++
++	if (disk_kind != DIJUN_BBG_DISK_UFS_KNOWN_LUN)
++		return DIJUN_BBG_DENY_UNRESOLVED_LUN;
++
++	if (is_partition && part_volname && part_volname[0]) {
+ 		pverdict = dijun_bbg_classify_part_name(part_volname);
+ 		if (pverdict != DIJUN_BBG_ALLOW)
+ 			return pverdict;
+-		if (dijun_bbg_is_whole_locked_lun(disk_name))
++		if (dijun_bbg_is_whole_locked_lun(sdev_lun))
+ 			return DIJUN_BBG_DENY_WHOLE_BOOT_LUN;
+ 		return DIJUN_BBG_ALLOW;
+ 	}
+ 
+-	if (dijun_bbg_is_whole_locked_lun(disk_name))
++	if (dijun_bbg_is_whole_locked_lun(sdev_lun))
+ 		return DIJUN_BBG_DENY_WHOLE_BOOT_LUN;
+ 
+-	if (!dijun_bbg_is_scsi_ufs_disk(disk_name))
+-		return DIJUN_BBG_ALLOW;
+-
+-	if (bio_nr_sectors == 0)
+-		bio_end = bio_sector + 1ULL;
+-	else if (bio_sector > (~(u64)0) - bio_nr_sectors)
+-		return DIJUN_BBG_DENY_GPT_TABLE;
+-	else
+-		bio_end = bio_sector + bio_nr_sectors;
+-
+-	if (bio_sector < DIJUN_BBG_GPT_GUARD_SECTORS)
+-		return DIJUN_BBG_DENY_GPT_TABLE;
+-	if (whole_disk_nr_sectors <= DIJUN_BBG_GPT_GUARD_SECTORS * 2ULL ||
+-	    bio_end > whole_disk_nr_sectors - DIJUN_BBG_GPT_GUARD_SECTORS)
++	if (dijun_bbg_hits_gpt_guard(bio_sector, bio_nr_sectors,
++				     whole_disk_nr_sectors) ||
++	    !dijun_bbg_range_end(bio_sector, bio_nr_sectors, &bio_end))
+ 		return DIJUN_BBG_DENY_GPT_TABLE;
+ 
+ 	for (i = 0; i < span_count; i++) {
+ 		u64 p_start = spans[i].start_sector;
+-		u64 p_end = p_start + spans[i].nr_sectors;
++		u64 p_nr = spans[i].nr_sectors;
++		u64 p_end;
+ 
+-		if (spans[i].nr_sectors == 0)
++		if (p_nr == 0)
+ 			continue;
+ 		if (dijun_bbg_classify_part_name(spans[i].part_name) == DIJUN_BBG_ALLOW)
+ 			continue;
++		p_end = (p_start > (~(u64)0) - p_nr) ? (~(u64)0) : (p_start + p_nr);
+ 		if (bio_sector < p_end && bio_end > p_start)
+ 			return DIJUN_BBG_DENY_RAW_PART_SPAN;
+ 	}

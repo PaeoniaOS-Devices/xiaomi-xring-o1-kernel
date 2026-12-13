@@ -1,17 +1,17 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * dijun_hmos_vip_bridge.h - Shared UAPI and portable core contract for
- * HarmonyOS /dev/qos_sched_ctrl & /dev/sched_rtg_ctrl -> XRING O1 OS4
- * os_cpu_vip_sched::set_vip_prio & perf-actuator::on_hwc_fence_signal bridge.
+ * dijun_hmos_vip_bridge.h - Frame-aware HarmonyOS RTG, QoS & Auth Control
+ * UAPI and portable state machine for Xiaomi 15S Pro (XRING O1 / Linux 6.18.32-4k).
  *
- * Verified against HarmonyOS 207.0.0.115 libqos.z.so binary disassembly and
- * SELinux system_common.cil allowx rules:
- *   - QOS_CTRL_BASIC_OPERATION  = _IOWR(0xcc, 1, struct dijun_qos_ctrl_data)  [0xc010cc01]
- *   - QOS_CTRL_POLICY_OPERATION = _IOWR(0xcc, 2, struct dijun_qos_policy_datas)[0xc0b0cc02]
- *   - RTG_CMD_SET_ENABLE        = _IOWR(0xab, 1, struct dijun_rtg_enable_data) [0xc010ab01]
- *   - RTG_CMD_SET_RTG           = _IOWR(0xab, 2, struct dijun_rtg_str_data)    [0xc010ab02]
+ * Verified against 5 authoritative sources:
+ *   1. Donor 207.0.0.115 libqos.z.so & libframe_ui_intf.z.so AArch64 disassembly
+ *   2. OpenHarmony kernel_linux_6.6 kernel/sched/rtg/{rtg_ctrl.h,rtg_ctrl.c,frame_rtg.c}
+ *   3. OpenHarmony kernel_linux_common_modules qos_auth/{auth_ctrl,qos_ctrl}
+ *   4. Donor .115 SELinux system_common.cil & qos_manager_ext.cfg / init.sched.cfg
+ *   5. XRING O1 OS4.0.5.0 exported symbols: set_vip_prio, restore_vip_prio,
+ *      on_hwc_fence_signal, sched_setattr_nocheck, set_user_nice.
  *
- * Zero private kernel struct assumptions. Dual-compilable for kernel & host 3-mode tests.
+ * Zero task_struct layout mutation. Dual-compilable for kernel & host 3-mode tests.
  */
 #ifndef DIJUN_HMOS_VIP_BRIDGE_H
 #define DIJUN_HMOS_VIP_BRIDGE_H
@@ -20,6 +20,7 @@
 #include <linux/ioctl.h>
 #include <linux/types.h>
 #include <linux/string.h>
+#include <linux/errno.h>
 #else
 #include <stdbool.h>
 #include <stdint.h>
@@ -34,20 +35,86 @@ typedef int32_t s32;
 
 #define DIJUN_QOS_CTRL_MAGIC        0xccU
 #define DIJUN_RTG_CTRL_MAGIC        0xabU
+#define DIJUN_AUTH_CTRL_MAGIC       0xcdU
 
 #define DIJUN_QOS_LEVEL_MIN         0U
 #define DIJUN_QOS_LEVEL_MAX         6U
+#define DIJUN_QOS_NR_LEVELS         7U
 #define DIJUN_QOS_POLICY_SLOTS      7U
-#define DIJUN_VIP_TRACK_CAP         128U
-#define DIJUN_RTG_GROUP_CAP         16U
-#define DIJUN_RTG_STR_MAX           128U
+#define DIJUN_QOS_POLICY_TYPES_MAX  8U
+#define DIJUN_QOS_USER_SET_MAX      5U
 
-/* Exact HarmonyOS libqos.z.so qos_ctrl operations (verified via disassembly) */
+#define DIJUN_VIP_TRACK_CAP         128U
+#define DIJUN_AUTH_TRACK_CAP        64U
+#define DIJUN_RTG_GROUP_CAP         16U
+#define DIJUN_RTG_BASE_GRP_ID       2
+#define DIJUN_RTG_MAX_TID_NUM       5U
+#define DIJUN_RTG_GRP_THREAD_CAP    16U
+#define DIJUN_RTG_STR_MAX           256U
+
+#define DIJUN_UID_ROOT              0U
+#define DIJUN_UID_SYSTEM            1000U
+#define DIJUN_UID_GRAPHICS          1003U
+#define DIJUN_UID_RESSCHED          1096U
+
+/* QoS policy flags (oh-common-mods/qos_auth/include/qos_ctrl.h) */
+#define DIJUN_QOS_FLAG_NICE         0x01U
+#define DIJUN_QOS_FLAG_LATENCY_NICE 0x02U
+#define DIJUN_QOS_FLAG_UCLAMP       0x04U
+#define DIJUN_QOS_FLAG_RT           0x08U
+#define DIJUN_QOS_FLAG_ALL          0x0fU
+
+/* Exact HarmonyOS libqos.z.so qos_ctrl operations */
 enum dijun_qos_op_type {
 	DIJUN_QOS_OP_APPLY = 1,
 	DIJUN_QOS_OP_LEAVE = 2,
 	DIJUN_QOS_OP_GET   = 3,
 	DIJUN_QOS_OP_MAX
+};
+
+/* Exact HarmonyOS auth_ctrl operations (magic 0xcd) */
+enum dijun_auth_op_type {
+	DIJUN_AUTH_OP_ENABLE = 1,
+	DIJUN_AUTH_OP_DELETE = 2,
+	DIJUN_AUTH_OP_GET    = 3,
+	DIJUN_AUTH_OP_SWITCH = 4,
+	DIJUN_AUTH_OP_MAX
+};
+
+enum dijun_auth_status_type {
+	DIJUN_AUTH_STATUS_DISABLED      = 1,
+	DIJUN_AUTH_STATUS_SYSTEM_SERVER = 2,
+	DIJUN_AUTH_STATUS_FOREGROUND    = 3,
+	DIJUN_AUTH_STATUS_BACKGROUND    = 4,
+	DIJUN_AUTH_STATUS_DEAD          = 5,
+	DIJUN_AUTH_STATUS_MAX
+};
+
+/* Exact RTG command numbers (oh-kernel-6.6/include/linux/sched/rtg_ctrl.h & .115) */
+enum dijun_rtg_cmdid {
+	DIJUN_RTG_NR_SET_ENABLE       = 1,
+	DIJUN_RTG_NR_SET_RTG          = 2,
+	DIJUN_RTG_NR_SET_CONFIG       = 3,
+	DIJUN_RTG_NR_SET_RTG_ATTR     = 4,
+	DIJUN_RTG_NR_BEGIN_FRAME_FREQ = 5,
+	DIJUN_RTG_NR_END_FRAME_FREQ   = 6,
+	DIJUN_RTG_NR_END_SCENE        = 7,
+	DIJUN_RTG_NR_SET_MIN_UTIL     = 8,
+	DIJUN_RTG_NR_SET_MARGIN       = 9,
+	DIJUN_RTG_NR_LIST_RTG         = 10,
+	DIJUN_RTG_NR_LIST_RTG_THREAD  = 11,
+	DIJUN_RTG_NR_SEARCH_RTG       = 12,
+	DIJUN_RTG_NR_GET_ENABLE       = 13,
+	DIJUN_RTG_NR_HWC_FENCE_SIGNAL = 15,
+};
+
+/* Exact grp_ctrl_cmd in rtg_ctrl.h & libframe_ui_intf.z.so */
+enum dijun_rtg_grp_ctrl_cmd {
+	DIJUN_CMD_CREATE_RTG_GRP    = 0,
+	DIJUN_CMD_ADD_RTG_THREAD    = 1,
+	DIJUN_CMD_REMOVE_RTG_THREAD = 2,
+	DIJUN_CMD_CLEAR_RTG_GRP     = 3,
+	DIJUN_CMD_DESTROY_RTG_GRP   = 4,
 };
 
 /* Exact 16-byte layout used by QosApplyForOther / QosLeaveForOther / QosGetForOther */
@@ -56,6 +123,17 @@ struct dijun_qos_ctrl_data {
 	unsigned int type;
 	unsigned int level;
 	int qos;
+};
+
+/* Exact 28-byte (0x1c) layout used by HarmonyOS 7.0 .115 libqos.z.so (ioctl 0xc01ccc01) */
+struct dijun_qos_ctrl_data_28 {
+	int pid;
+	unsigned int type;
+	unsigned int level;
+	int qos;
+	int static_qos;
+	int dynamic_qos;
+	unsigned int reserved;
 };
 
 /* Exact 24-byte per-level policy item (7 * 24 + 8 = 176 = 0xb0 bytes) */
@@ -75,21 +153,78 @@ struct dijun_qos_policy_datas {
 	struct dijun_qos_policy_item policys[DIJUN_QOS_POLICY_SLOTS];
 };
 
-/* Exact 16-byte layout used by EnableRtg (ioctl 0xc010ab01) */
+/* Exact 20-byte (0x14) layout used by /dev/auth_ctrl (ioctl 0xc014cd01) */
+struct dijun_auth_ctrl_data {
+	unsigned int pid;
+	unsigned int type;
+	unsigned int rtg_ua_flag;
+	unsigned int qos_ua_flag;
+	unsigned int status;
+};
+
+/* Exact 16-byte 64-bit & 12-byte 32-bit compat layouts for EnableRtg / GetRtgEnable */
 struct dijun_rtg_enable_data {
 	int enable;
 	int len;
 	u64 data_ptr;
 };
 
-/* Exact 16-byte layout for RTG string commands (ioctl 0xc010ab02..0xab0c) */
+struct dijun_rtg_enable_data32 {
+	s32 enable;
+	s32 len;
+	u32 data_ptr;
+};
+
+/* Exact 16-byte 64-bit & 12-byte 32-bit compat layouts for RTG string commands */
 struct dijun_rtg_str_data {
 	int type;
 	int len;
 	u64 data_ptr;
 };
 
-/* Frame / HWC fence notification payload */
+static inline bool dijun_vip_looks_like_rtg_grp_64(const struct dijun_rtg_str_data *sd)
+{
+	int grp_type;
+	int rt_cnt;
+
+	if (!sd)
+		return false;
+	if (sd->type < DIJUN_CMD_CREATE_RTG_GRP || sd->type > DIJUN_CMD_DESTROY_RTG_GRP)
+		return false;
+	grp_type = (int)(u32)(sd->data_ptr & 0xffffffffULL);
+	rt_cnt = (int)(u32)(sd->data_ptr >> 32);
+	return grp_type >= 0 && grp_type <= 8 && rt_cnt >= 0 && rt_cnt <= 16;
+}
+
+struct dijun_rtg_str_data32 {
+	s32 type;
+	s32 len;
+	u32 data_ptr;
+};
+
+/* Exact 8-byte struct proc_state_data used by .115 BeginFrameFreq..SearchRtgForTid */
+struct dijun_rtg_proc_state_data {
+	int grp_id;
+	int state_param;
+};
+
+/* Exact 40-byte (0x28) struct rtg_grp_data used by .115 CreateNewRtgGrp / AddThreadToRtg */
+struct dijun_rtg_grp_data {
+	int rtg_cmd;
+	int grp_id;
+	int grp_type;
+	int rt_cnt;
+	int tid_num;
+	int tids[DIJUN_RTG_MAX_TID_NUM];
+};
+
+/* Query active RTG group IDs (LIST_RTG = 0xab0a) */
+struct dijun_rtg_info_data {
+	int rtg_num;
+	int rtg_ids[DIJUN_RTG_GROUP_CAP];
+};
+
+/* Extended frame / HWC fence notification payload (legacy & explicit fence cmd 15) */
 struct dijun_rtg_frame_data {
 	int group_id;
 	int state;
@@ -98,67 +233,176 @@ struct dijun_rtg_frame_data {
 	u64 timestamp_ns;
 };
 
-#define DIJUN_QOS_CTRL_BASIC_OP   _IOWR(DIJUN_QOS_CTRL_MAGIC, 1, struct dijun_qos_ctrl_data)
-#define DIJUN_QOS_CTRL_POLICY_OP  _IOWR(DIJUN_QOS_CTRL_MAGIC, 2, struct dijun_qos_policy_datas)
+/* Canonical ioctl command macros */
+#define DIJUN_QOS_CTRL_BASIC_OP         _IOWR(DIJUN_QOS_CTRL_MAGIC, 1, struct dijun_qos_ctrl_data)
+#define DIJUN_QOS_CTRL_BASIC_OP_28      _IOWR(DIJUN_QOS_CTRL_MAGIC, 1, struct dijun_qos_ctrl_data_28)
+#define DIJUN_QOS_CTRL_POLICY_OP        _IOWR(DIJUN_QOS_CTRL_MAGIC, 2, struct dijun_qos_policy_datas)
+#define DIJUN_AUTH_CTRL_BASIC_OP        _IOWR(DIJUN_AUTH_CTRL_MAGIC, 1, struct dijun_auth_ctrl_data)
 
-#define DIJUN_RTG_CMD_SET_ENABLE        _IOWR(DIJUN_RTG_CTRL_MAGIC, 1, struct dijun_rtg_enable_data)
-#define DIJUN_RTG_CMD_SET_RTG           _IOWR(DIJUN_RTG_CTRL_MAGIC, 2, struct dijun_rtg_str_data)
-#define DIJUN_RTG_CMD_SET_RTG_ATTR      _IOWR(DIJUN_RTG_CTRL_MAGIC, 3, struct dijun_rtg_str_data)
-#define DIJUN_RTG_CMD_BEGIN_FRAME_FREQ  _IOWR(DIJUN_RTG_CTRL_MAGIC, 4, struct dijun_rtg_frame_data)
-#define DIJUN_RTG_CMD_END_FRAME_FREQ    _IOWR(DIJUN_RTG_CTRL_MAGIC, 5, struct dijun_rtg_frame_data)
-#define DIJUN_RTG_CMD_END_SCENE         _IOWR(DIJUN_RTG_CTRL_MAGIC, 6, struct dijun_rtg_frame_data)
-#define DIJUN_RTG_CMD_SET_MIN_UTIL      _IOWR(DIJUN_RTG_CTRL_MAGIC, 7, struct dijun_rtg_frame_data)
-#define DIJUN_RTG_CMD_SET_MARGIN        _IOWR(DIJUN_RTG_CTRL_MAGIC, 8, struct dijun_rtg_frame_data)
-#define DIJUN_RTG_CMD_GET_ENABLE        _IOWR(DIJUN_RTG_CTRL_MAGIC, 12, struct dijun_rtg_enable_data)
-#define DIJUN_RTG_CMD_HWC_FENCE_SIGNAL  _IOWR(DIJUN_RTG_CTRL_MAGIC, 15, struct dijun_rtg_frame_data)
+/* Donor .115 & OpenHarmony 64-bit RTG ioctl encodings */
+#define DIJUN_RTG_CMD_SET_ENABLE        _IOWR(DIJUN_RTG_CTRL_MAGIC, DIJUN_RTG_NR_SET_ENABLE, struct dijun_rtg_enable_data)
+#define DIJUN_RTG_CMD_SET_RTG           _IOWR(DIJUN_RTG_CTRL_MAGIC, DIJUN_RTG_NR_SET_RTG, struct dijun_rtg_str_data)
+#define DIJUN_RTG_CMD_SET_RTG_GRP       _IOWR(DIJUN_RTG_CTRL_MAGIC, DIJUN_RTG_NR_SET_RTG, struct dijun_rtg_grp_data)
+#define DIJUN_RTG_CMD_SET_CONFIG        _IOWR(DIJUN_RTG_CTRL_MAGIC, DIJUN_RTG_NR_SET_CONFIG, struct dijun_rtg_str_data)
+#define DIJUN_RTG_CMD_SET_RTG_ATTR      _IOWR(DIJUN_RTG_CTRL_MAGIC, DIJUN_RTG_NR_SET_RTG_ATTR, struct dijun_rtg_str_data)
+#define DIJUN_RTG_CMD_BEGIN_FRAME_FREQ  _IOWR(DIJUN_RTG_CTRL_MAGIC, DIJUN_RTG_NR_BEGIN_FRAME_FREQ, struct dijun_rtg_proc_state_data)
+#define DIJUN_RTG_CMD_END_FRAME_FREQ    _IOWR(DIJUN_RTG_CTRL_MAGIC, DIJUN_RTG_NR_END_FRAME_FREQ, struct dijun_rtg_proc_state_data)
+#define DIJUN_RTG_CMD_END_SCENE         _IOWR(DIJUN_RTG_CTRL_MAGIC, DIJUN_RTG_NR_END_SCENE, struct dijun_rtg_proc_state_data)
+#define DIJUN_RTG_CMD_SET_MIN_UTIL      _IOWR(DIJUN_RTG_CTRL_MAGIC, DIJUN_RTG_NR_SET_MIN_UTIL, struct dijun_rtg_proc_state_data)
+#define DIJUN_RTG_CMD_SET_MARGIN        _IOWR(DIJUN_RTG_CTRL_MAGIC, DIJUN_RTG_NR_SET_MARGIN, struct dijun_rtg_proc_state_data)
+#define DIJUN_RTG_CMD_LIST_RTG          _IOWR(DIJUN_RTG_CTRL_MAGIC, DIJUN_RTG_NR_LIST_RTG, struct dijun_rtg_info_data)
+#define DIJUN_RTG_CMD_LIST_RTG_THREAD   _IOWR(DIJUN_RTG_CTRL_MAGIC, DIJUN_RTG_NR_LIST_RTG_THREAD, struct dijun_rtg_grp_data)
+#define DIJUN_RTG_CMD_SEARCH_RTG        _IOWR(DIJUN_RTG_CTRL_MAGIC, DIJUN_RTG_NR_SEARCH_RTG, struct dijun_rtg_proc_state_data)
+#define DIJUN_RTG_CMD_GET_ENABLE        _IOWR(DIJUN_RTG_CTRL_MAGIC, DIJUN_RTG_NR_GET_ENABLE, struct dijun_rtg_enable_data)
+#define DIJUN_RTG_CMD_HWC_FENCE_SIGNAL  _IOWR(DIJUN_RTG_CTRL_MAGIC, DIJUN_RTG_NR_HWC_FENCE_SIGNAL, struct dijun_rtg_frame_data)
 
-/* Compile-time ABI size assertions matching libqos.z.so binary encodings */
+/* 32-bit compat RTG ioctl encodings */
+#define DIJUN_RTG_CMD_SET_ENABLE_32     _IOWR(DIJUN_RTG_CTRL_MAGIC, DIJUN_RTG_NR_SET_ENABLE, struct dijun_rtg_enable_data32)
+#define DIJUN_RTG_CMD_SET_RTG_32        _IOWR(DIJUN_RTG_CTRL_MAGIC, DIJUN_RTG_NR_SET_RTG, struct dijun_rtg_str_data32)
+#define DIJUN_RTG_CMD_SET_CONFIG_32     _IOWR(DIJUN_RTG_CTRL_MAGIC, DIJUN_RTG_NR_SET_CONFIG, struct dijun_rtg_str_data32)
+#define DIJUN_RTG_CMD_SET_RTG_ATTR_32   _IOWR(DIJUN_RTG_CTRL_MAGIC, DIJUN_RTG_NR_SET_RTG_ATTR, struct dijun_rtg_str_data32)
+#define DIJUN_RTG_CMD_GET_ENABLE_32     _IOWR(DIJUN_RTG_CTRL_MAGIC, DIJUN_RTG_NR_GET_ENABLE, struct dijun_rtg_enable_data32)
+
+/* Compile-time ABI size assertions matching .115 binary encodings */
 typedef char dijun_assert_qos_ctrl_16b[(sizeof(struct dijun_qos_ctrl_data) == 16) ? 1 : -1];
+typedef char dijun_assert_qos_ctrl_28b[(sizeof(struct dijun_qos_ctrl_data_28) == 28) ? 1 : -1];
 typedef char dijun_assert_qos_pol_176b[(sizeof(struct dijun_qos_policy_datas) == 0xb0) ? 1 : -1];
+typedef char dijun_assert_auth_ctrl_20b[(sizeof(struct dijun_auth_ctrl_data) == 20) ? 1 : -1];
 typedef char dijun_assert_rtg_en_16b[(sizeof(struct dijun_rtg_enable_data) == 16) ? 1 : -1];
+typedef char dijun_assert_rtg_en32_12b[(sizeof(struct dijun_rtg_enable_data32) == 12) ? 1 : -1];
 typedef char dijun_assert_rtg_str_16b[(sizeof(struct dijun_rtg_str_data) == 16) ? 1 : -1];
+typedef char dijun_assert_rtg_str32_12b[(sizeof(struct dijun_rtg_str_data32) == 12) ? 1 : -1];
+typedef char dijun_assert_rtg_state_8b[(sizeof(struct dijun_rtg_proc_state_data) == 8) ? 1 : -1];
+typedef char dijun_assert_rtg_grp_40b[(sizeof(struct dijun_rtg_grp_data) == 40) ? 1 : -1];
+
+struct dijun_vip_sched_req {
+	int vip_prio;
+	int nice;
+	int uclamp_min;
+	int uclamp_max;
+	int rt_prio;
+	bool reset_default;
+};
 
 struct dijun_vip_slot {
 	int tid;
+	int tgid;
+	u64 start_time;
+	u64 owner_tag;
 	unsigned int qos_level;
+	bool in_qos;
 	int vip_prio;
+	int nice;
+	int uclamp_min;
+	int uclamp_max;
+	int rt_prio;
 	int rtg_group;
 	bool active;
 };
 
+struct dijun_rtg_group_entry {
+	bool active;
+	int grp_id;
+	int grp_type;
+	int rt_cnt;
+	unsigned int frame_rate;
+	int min_util;
+	int margin;
+	int frame_state;
+	bool in_frame;
+	u64 owner_tag;
+	int owner_tgid;
+	u64 frame_begin_ns;
+	u64 last_frame_dur_ns;
+	u64 frame_count;
+	unsigned int tid_count;
+	int tids[DIJUN_RTG_GRP_THREAD_CAP];
+};
+
+struct dijun_auth_entry {
+	bool active;
+	unsigned int tgid;
+	unsigned int rtg_ua_flag;
+	unsigned int qos_ua_flag;
+	unsigned int status;
+};
+
+struct dijun_vip_caller_ctx {
+	int tid;
+	int tgid;
+	u32 uid;
+	bool cap_sys_nice;
+	u64 owner_tag;
+};
+
 struct dijun_vip_bridge_ops {
-	int (*apply_vip)(int tid, int vip_prio, bool set_orig, void *ctx);
+	int (*apply_sched)(int tid, const struct dijun_vip_sched_req *req, void *ctx);
 	int (*signal_hwc_fence)(u64 ts_ns, int fence_type, void *ctx);
+	bool (*query_task)(int tid, int *out_tgid, u32 *out_uid, u64 *out_start_time, void *ctx);
+	void (*release_slot_ref)(unsigned int slot_idx, void *ctx);
+	void (*bind_slot_ref)(unsigned int slot_idx, int tid, u64 start_time, void *ctx);
 	u64 (*now_ns)(void *ctx);
 	void *ctx;
 };
 
 struct dijun_vip_bridge_state {
 	struct dijun_vip_slot slots[DIJUN_VIP_TRACK_CAP];
-	struct dijun_qos_policy_item policy_table[DIJUN_QOS_POLICY_SLOTS];
-	bool policy_configured;
+	struct dijun_rtg_group_entry rtg_groups[DIJUN_RTG_GROUP_CAP];
+	struct dijun_auth_entry auth_entries[DIJUN_AUTH_TRACK_CAP];
+	struct dijun_qos_policy_item policy_tables[DIJUN_QOS_POLICY_TYPES_MAX + 1U][DIJUN_QOS_POLICY_SLOTS];
+	unsigned int policy_flags[DIJUN_QOS_POLICY_TYPES_MAX + 1U];
+	bool policy_configured[DIJUN_QOS_POLICY_TYPES_MAX + 1U];
 	bool rtg_enabled;
+	bool load_freq_switch;
+	int sched_cycle;
+	int frame_max_util;
+	int invalid_interval;
 	unsigned int active_count;
+	unsigned int active_rtg_groups;
+	unsigned int active_auth_entries;
 	u64 qos_apply_ok;
 	u64 qos_leave_ok;
 	u64 qos_get_ok;
 	u64 qos_policy_ok;
+	u64 qos_perm_denied;
 	u64 qos_invalid;
+	u64 auth_cmd_ok;
 	u64 vip_direct_calls;
 	u64 vip_fallback_calls;
+	u64 sched_attr_calls;
 	u64 rtg_cmd_ok;
+	u64 rtg_grp_created;
+	u64 rtg_grp_destroyed;
+	u64 rtg_frame_begin_ok;
+	u64 rtg_frame_end_ok;
+	u64 rtg_margin_updates;
+	u64 rtg_min_util_updates;
 	u64 rtg_hwc_fence_calls;
 	u64 rtg_hwc_fallback_calls;
+	u64 reaped_exited_tasks;
+	u64 owner_close_reclaims;
 };
+
+static inline bool dijun_vip_is_privileged(const struct dijun_vip_caller_ctx *caller)
+{
+	if (!caller)
+		return false;
+	return caller->cap_sys_nice ||
+	       caller->uid == DIJUN_UID_ROOT ||
+	       caller->uid == DIJUN_UID_SYSTEM ||
+	       caller->uid == DIJUN_UID_GRAPHICS ||
+	       caller->uid == DIJUN_UID_RESSCHED;
+}
 
 /*
  * Map HarmonyOS QoS level (0..6) to XRING OS4 VIP priority (0..5).
- * Levels 0..3 (BACKGROUND..USER_INITIATED) use normal WALT CFS (vip=0).
- * Levels 4..6 (DEADLINE_REQUEST, USER_INTERACTIVE, KEY_AUDIO/RENDER) map to VIP 2/4/5.
+ * Levels 0..2 use normal CFS (vip=0); Level 3 gets VIP 1; Levels 4..6 map to VIP 2/4/5.
  */
 static inline int dijun_qos_level_to_vip_prio(unsigned int qos_level)
 {
 	switch (qos_level) {
+	case 3U:
+		return 1;
 	case 4U:
 		return 2;
 	case 5U:
@@ -170,78 +414,555 @@ static inline int dijun_qos_level_to_vip_prio(unsigned int qos_level)
 	}
 }
 
+static inline void dijun_vip_init_default_policies(struct dijun_vip_bridge_state *st)
+{
+	static const int def_nice[DIJUN_QOS_POLICY_SLOTS] = { 10, 5, 0, -4, -8, -10, -15 };
+	static const int def_umin[DIJUN_QOS_POLICY_SLOTS] = { 0, 0, 0, 128, 256, 384, 512 };
+	static const int def_umax[DIJUN_QOS_POLICY_SLOTS] = { 512, 768, 1024, 1024, 1024, 1024, 1024 };
+	static const int bg_nice[DIJUN_QOS_POLICY_SLOTS]  = { 15, 10, 5, 0, 0, -2, -4 };
+	static const int bg_umax[DIJUN_QOS_POLICY_SLOTS]  = { 384, 512, 640, 768, 896, 1024, 1024 };
+	unsigned int t, i;
+
+	for (t = 0U; t <= DIJUN_QOS_POLICY_TYPES_MAX; t++) {
+		st->policy_flags[t] = DIJUN_QOS_FLAG_NICE | DIJUN_QOS_FLAG_UCLAMP;
+		/* Slots 1..4 correspond to OHOS QOS_POLICY_DEFAULT / SYSTEM_SERVER / FRONT / BACK */
+		st->policy_configured[t] = (t >= 1U && t <= 4U);
+		for (i = 0U; i < DIJUN_QOS_POLICY_SLOTS; i++) {
+			if (t == DIJUN_AUTH_STATUS_BACKGROUND) {
+				st->policy_tables[t][i].nice = bg_nice[i];
+				st->policy_tables[t][i].latency_nice = bg_nice[i];
+				st->policy_tables[t][i].uclamp_min = 0;
+				st->policy_tables[t][i].uclamp_max = bg_umax[i];
+				st->policy_tables[t][i].rt_sched_priority = 0U;
+				st->policy_tables[t][i].policy_flag = st->policy_flags[t];
+			} else {
+				st->policy_tables[t][i].nice = def_nice[i];
+				st->policy_tables[t][i].latency_nice = def_nice[i];
+				st->policy_tables[t][i].uclamp_min = def_umin[i];
+				st->policy_tables[t][i].uclamp_max = def_umax[i];
+				st->policy_tables[t][i].rt_sched_priority = 0U;
+				st->policy_tables[t][i].policy_flag = st->policy_flags[t];
+			}
+		}
+	}
+}
+
 static inline void dijun_vip_bridge_state_init(struct dijun_vip_bridge_state *st)
 {
 	if (!st)
 		return;
 	memset(st, 0, sizeof(*st));
 	st->rtg_enabled = true;
+	st->load_freq_switch = true;
+	st->sched_cycle = 4;
+	st->frame_max_util = 1024;
+	st->invalid_interval = 50;
+	dijun_vip_init_default_policies(st);
 }
 
-static inline struct dijun_vip_slot *dijun_vip_find_slot(
-	struct dijun_vip_bridge_state *st, int tid, bool alloc_if_missing)
+static inline struct dijun_auth_entry *dijun_vip_find_auth(
+	struct dijun_vip_bridge_state *st, unsigned int tgid, bool alloc_if_missing)
 {
 	unsigned int i;
-	struct dijun_vip_slot *free_slot = NULL;
+	struct dijun_auth_entry *free_ent = NULL;
 
-	for (i = 0; i < DIJUN_VIP_TRACK_CAP; i++) {
+	for (i = 0U; i < DIJUN_AUTH_TRACK_CAP; i++) {
+		if (st->auth_entries[i].active && st->auth_entries[i].tgid == tgid)
+			return &st->auth_entries[i];
+		if (!st->auth_entries[i].active && !free_ent)
+			free_ent = &st->auth_entries[i];
+	}
+	if (!alloc_if_missing || !free_ent)
+		return NULL;
+	memset(free_ent, 0, sizeof(*free_ent));
+	free_ent->active = true;
+	free_ent->tgid = tgid;
+	st->active_auth_entries++;
+	return free_ent;
+}
+
+static inline struct dijun_rtg_group_entry *dijun_vip_find_rtg_group(
+	struct dijun_vip_bridge_state *st, int grp_id)
+{
+	unsigned int i;
+
+	if (!st || grp_id <= 0)
+		return NULL;
+	for (i = 0U; i < DIJUN_RTG_GROUP_CAP; i++) {
+		if (st->rtg_groups[i].active && st->rtg_groups[i].grp_id == grp_id)
+			return &st->rtg_groups[i];
+	}
+	return NULL;
+}
+
+static inline struct dijun_rtg_group_entry *dijun_vip_ensure_default_rtg(
+	struct dijun_vip_bridge_state *st, int grp_id, u64 owner_tag, int owner_tgid)
+{
+	unsigned int i;
+	struct dijun_rtg_group_entry *grp = dijun_vip_find_rtg_group(st, grp_id);
+
+	if (grp)
+		return grp;
+	if (grp_id <= 0 || grp_id > 64)
+		return NULL;
+	for (i = 0U; i < DIJUN_RTG_GROUP_CAP; i++) {
+		if (!st->rtg_groups[i].active) {
+			grp = &st->rtg_groups[i];
+			memset(grp, 0, sizeof(*grp));
+			grp->active = true;
+			grp->grp_id = grp_id;
+			grp->grp_type = 1;
+			grp->rt_cnt = 2;
+			grp->frame_rate = 120U;
+			grp->min_util = 256;
+			grp->owner_tag = owner_tag;
+			grp->owner_tgid = owner_tgid;
+			st->active_rtg_groups++;
+			st->rtg_grp_created++;
+			return grp;
+		}
+	}
+	return NULL;
+}
+
+static inline void dijun_vip_rollback_new_rtg(
+	struct dijun_vip_bridge_state *st, struct dijun_rtg_group_entry *grp)
+{
+	if (!st || !grp || !grp->active || grp->tid_count != 0U)
+		return;
+	memset(grp, 0, sizeof(*grp));
+	if (st->active_rtg_groups > 0U)
+		st->active_rtg_groups--;
+	if (st->rtg_grp_created > 0ULL)
+		st->rtg_grp_created--;
+}
+
+static inline void dijun_vip_remove_tid_from_group_list(
+	struct dijun_rtg_group_entry *grp, int tid)
+{
+	unsigned int i, j;
+
+	if (!grp)
+		return;
+	for (i = 0U; i < grp->tid_count; i++) {
+		if (grp->tids[i] == tid) {
+			for (j = i; j + 1U < grp->tid_count; j++)
+				grp->tids[j] = grp->tids[j + 1U];
+			grp->tids[grp->tid_count - 1U] = 0;
+			grp->tid_count--;
+			return;
+		}
+	}
+}
+
+static inline int dijun_vip_add_tid_to_group_list(
+	struct dijun_rtg_group_entry *grp, int tid)
+{
+	unsigned int i;
+	int evicted = 0;
+
+	if (!grp || tid <= 0)
+		return 0;
+	for (i = 0U; i < grp->tid_count; i++) {
+		if (grp->tids[i] == tid)
+			return 0;
+	}
+	if (grp->tid_count < DIJUN_RTG_GRP_THREAD_CAP) {
+		grp->tids[grp->tid_count++] = tid;
+	} else {
+		evicted = grp->tids[0];
+		grp->tids[0] = tid;
+	}
+	return evicted;
+}
+
+static inline int dijun_vip_find_slot_idx(
+	struct dijun_vip_bridge_state *st, int tid, bool alloc_if_missing,
+	const struct dijun_vip_bridge_ops *ops)
+{
+	unsigned int i;
+	int free_idx = -1;
+
+	for (i = 0U; i < DIJUN_VIP_TRACK_CAP; i++) {
 		if (st->slots[i].active && st->slots[i].tid == tid)
-			return &st->slots[i];
-		if (!st->slots[i].active && !free_slot)
-			free_slot = &st->slots[i];
+			return (int)i;
+		if (!st->slots[i].active && free_idx < 0)
+			free_idx = (int)i;
 	}
 	if (!alloc_if_missing)
-		return NULL;
-	if (!free_slot) {
-		/* Bounded eviction of oldest slot (index 0) to guarantee O(1) memory bound */
-		free_slot = &st->slots[0];
+		return -1;
+	if (free_idx < 0) {
+		free_idx = 0;
+		if (ops && ops->apply_sched && st->slots[0].tid > 0) {
+			struct dijun_vip_sched_req rst;
+
+			memset(&rst, 0, sizeof(rst));
+			rst.uclamp_max = 1024;
+			rst.reset_default = true;
+			(void)ops->apply_sched(st->slots[0].tid, &rst, ops->ctx);
+		}
+		if (st->slots[0].rtg_group > 0) {
+			struct dijun_rtg_group_entry *og =
+				dijun_vip_find_rtg_group(st, st->slots[0].rtg_group);
+			dijun_vip_remove_tid_from_group_list(og, st->slots[0].tid);
+		}
+		if (ops && ops->release_slot_ref)
+			ops->release_slot_ref(0U, ops->ctx);
 		if (st->active_count > 0U)
 			st->active_count--;
 	}
-	memset(free_slot, 0, sizeof(*free_slot));
-	free_slot->tid = tid;
-	free_slot->active = true;
+	memset(&st->slots[free_idx], 0, sizeof(st->slots[free_idx]));
+	st->slots[free_idx].tid = tid;
+	st->slots[free_idx].uclamp_max = 1024;
+	st->slots[free_idx].active = true;
 	st->active_count++;
-	return free_slot;
+	return free_idx;
+}
+
+static inline void dijun_vip_compute_effective_req(
+	const struct dijun_vip_bridge_state *st,
+	const struct dijun_vip_slot *slot,
+	struct dijun_vip_sched_req *req)
+{
+	unsigned int pol_idx = DIJUN_AUTH_STATUS_SYSTEM_SERVER;
+	const struct dijun_auth_entry *ae = NULL;
+	unsigned int i;
+
+	memset(req, 0, sizeof(*req));
+	req->uclamp_max = 1024;
+
+	if (!slot || (!slot->in_qos && slot->rtg_group <= 0)) {
+		req->reset_default = true;
+		return;
+	}
+
+	if (slot->tgid > 0) {
+		for (i = 0U; i < DIJUN_AUTH_TRACK_CAP; i++) {
+			if (st->auth_entries[i].active &&
+			    (int)st->auth_entries[i].tgid == slot->tgid) {
+				ae = &st->auth_entries[i];
+				break;
+			}
+		}
+	}
+	if (ae && ae->status <= DIJUN_QOS_POLICY_TYPES_MAX && st->policy_configured[ae->status])
+		pol_idx = ae->status;
+	else if (st->policy_configured[1])
+		pol_idx = 1U;
+
+	if (slot->in_qos) {
+		unsigned int lvl = (slot->qos_level <= DIJUN_QOS_LEVEL_MAX) ?
+				   slot->qos_level : DIJUN_QOS_LEVEL_MAX;
+		const struct dijun_qos_policy_item *pi = &st->policy_tables[pol_idx][lvl];
+		unsigned int pflags = st->policy_flags[pol_idx];
+
+		if (ae && ae->status == DIJUN_AUTH_STATUS_DISABLED) {
+			req->vip_prio = 0;
+		} else {
+			req->vip_prio = dijun_qos_level_to_vip_prio(lvl);
+			if (pflags & DIJUN_QOS_FLAG_NICE)
+				req->nice = pi->nice;
+			if (pflags & DIJUN_QOS_FLAG_UCLAMP) {
+				req->uclamp_min = pi->uclamp_min;
+				req->uclamp_max = (pi->uclamp_max > 0) ? pi->uclamp_max : 1024;
+			}
+			if ((pflags & DIJUN_QOS_FLAG_RT) && lvl >= 5U && pi->rt_sched_priority > 0U)
+				req->rt_prio = (int)pi->rt_sched_priority;
+		}
+	}
+
+	if (st->rtg_enabled && slot->rtg_group > 0) {
+		const struct dijun_rtg_group_entry *grp = NULL;
+
+		for (i = 0U; i < DIJUN_RTG_GROUP_CAP; i++) {
+			if (st->rtg_groups[i].active &&
+			    st->rtg_groups[i].grp_id == slot->rtg_group) {
+				grp = &st->rtg_groups[i];
+				break;
+			}
+		}
+		if (grp) {
+			int rtg_vip = grp->in_frame ? 4 : 3;
+			int rtg_umin = grp->min_util;
+
+			if (grp->in_frame) {
+				int floor_u = (grp->frame_rate >= 120U) ? 512 : 384;
+				int base = (rtg_umin > floor_u) ? rtg_umin : floor_u;
+				int delta = (grp->margin < 0) ? (-grp->margin * 24) : (grp->margin * 16);
+
+				if (grp->margin < 0)
+					rtg_vip = 5;
+				if (base + delta > 1024)
+					rtg_umin = 1024;
+				else if (base + delta < 0)
+					rtg_umin = 0;
+				else
+					rtg_umin = base + delta;
+			}
+			if (grp->grp_type >= 3 && rtg_vip < 5)
+				rtg_vip = 5;
+			if (rtg_vip > req->vip_prio)
+				req->vip_prio = rtg_vip;
+			if (rtg_umin > req->uclamp_min)
+				req->uclamp_min = rtg_umin;
+			if (req->uclamp_min > req->uclamp_max)
+				req->uclamp_max = 1024;
+			if (grp->in_frame && req->nice > -10)
+				req->nice = -10;
+			else if (req->nice > -6)
+				req->nice = -6;
+		} else {
+			if (req->vip_prio < 3)
+				req->vip_prio = 3;
+			if (req->uclamp_min < 256)
+				req->uclamp_min = 256;
+		}
+	}
+}
+
+static inline int dijun_vip_push_slot_sched(
+	struct dijun_vip_bridge_state *st,
+	struct dijun_vip_slot *slot,
+	const struct dijun_vip_bridge_ops *ops)
+{
+	struct dijun_vip_sched_req req;
+	int rc;
+
+	dijun_vip_compute_effective_req(st, slot, &req);
+	slot->vip_prio = req.reset_default ? 0 : req.vip_prio;
+	slot->nice = req.reset_default ? 0 : req.nice;
+	slot->uclamp_min = req.reset_default ? 0 : req.uclamp_min;
+	slot->uclamp_max = req.reset_default ? 1024 : req.uclamp_max;
+	slot->rt_prio = req.reset_default ? 0 : req.rt_prio;
+
+	if (!ops || !ops->apply_sched) {
+		st->vip_fallback_calls++;
+		return 0;
+	}
+
+	rc = ops->apply_sched(slot->tid, &req, ops->ctx);
+	if (rc == 0) {
+		st->vip_direct_calls++;
+		st->sched_attr_calls++;
+		return 0;
+	}
+	if (rc == -ENOSYS || rc == -ENOENT) {
+		st->vip_fallback_calls++;
+		return 0;
+	}
+	return rc;
+}
+
+static inline void dijun_vip_free_slot_idx(
+	struct dijun_vip_bridge_state *st,
+	unsigned int idx,
+	const struct dijun_vip_bridge_ops *ops)
+{
+	if (idx >= DIJUN_VIP_TRACK_CAP || !st->slots[idx].active)
+		return;
+	if (st->slots[idx].rtg_group > 0) {
+		struct dijun_rtg_group_entry *grp =
+			dijun_vip_find_rtg_group(st, st->slots[idx].rtg_group);
+		dijun_vip_remove_tid_from_group_list(grp, st->slots[idx].tid);
+	}
+	if (ops && ops->release_slot_ref)
+		ops->release_slot_ref(idx, ops->ctx);
+	memset(&st->slots[idx], 0, sizeof(st->slots[idx]));
+	if (st->active_count > 0U)
+		st->active_count--;
+}
+
+/* Reap exited tasks across slots & RTG groups without leaking references */
+static inline unsigned int dijun_vip_bridge_reap_stale(
+	struct dijun_vip_bridge_state *st,
+	const struct dijun_vip_bridge_ops *ops)
+{
+	unsigned int i;
+	unsigned int reaped = 0U;
+
+	if (!st || !ops || !ops->query_task)
+		return 0U;
+
+	for (i = 0U; i < DIJUN_VIP_TRACK_CAP; i++) {
+		int cur_tgid = 0;
+		u32 cur_uid = 0U;
+		u64 cur_start = 0ULL;
+
+		if (!st->slots[i].active)
+			continue;
+		if (!ops->query_task(st->slots[i].tid, &cur_tgid, &cur_uid, &cur_start, ops->ctx) ||
+		    (st->slots[i].start_time != 0ULL && cur_start != st->slots[i].start_time)) {
+			dijun_vip_free_slot_idx(st, i, ops);
+			st->reaped_exited_tasks++;
+			reaped++;
+		}
+	}
+	return reaped;
+}
+
+/* Reclaim RTG groups and transient boosts owned by a closed file handle */
+static inline void dijun_vip_bridge_on_owner_close(
+	struct dijun_vip_bridge_state *st,
+	u64 owner_tag,
+	bool is_rtg_fd,
+	const struct dijun_vip_bridge_ops *ops)
+{
+	unsigned int i, g;
+
+	if (!st || owner_tag == 0ULL)
+		return;
+
+	dijun_vip_bridge_reap_stale(st, ops);
+
+	if (is_rtg_fd) {
+		for (g = 0U; g < DIJUN_RTG_GROUP_CAP; g++) {
+			int gid;
+
+			if (!st->rtg_groups[g].active || st->rtg_groups[g].owner_tag != owner_tag)
+				continue;
+			gid = st->rtg_groups[g].grp_id;
+			memset(&st->rtg_groups[g], 0, sizeof(st->rtg_groups[g]));
+			if (st->active_rtg_groups > 0U)
+				st->active_rtg_groups--;
+			st->rtg_grp_destroyed++;
+			st->owner_close_reclaims++;
+
+			for (i = 0U; i < DIJUN_VIP_TRACK_CAP; i++) {
+				if (!st->slots[i].active || st->slots[i].rtg_group != gid)
+					continue;
+				st->slots[i].rtg_group = 0;
+				(void)dijun_vip_push_slot_sched(st, &st->slots[i], ops);
+				if (!st->slots[i].in_qos)
+					dijun_vip_free_slot_idx(st, i, ops);
+			}
+		}
+	}
+}
+
+/* Full module_exit reset: restore all live tasks to default CFS/VIP=0 and release refs */
+static inline void dijun_vip_bridge_reset_all(
+	struct dijun_vip_bridge_state *st,
+	const struct dijun_vip_bridge_ops *ops)
+{
+	unsigned int i;
+
+	if (!st)
+		return;
+	for (i = 0U; i < DIJUN_VIP_TRACK_CAP; i++) {
+		if (!st->slots[i].active)
+			continue;
+		st->slots[i].in_qos = false;
+		st->slots[i].rtg_group = 0;
+		(void)dijun_vip_push_slot_sched(st, &st->slots[i], ops);
+		dijun_vip_free_slot_idx(st, i, ops);
+	}
+	for (i = 0U; i < DIJUN_RTG_GROUP_CAP; i++)
+		memset(&st->rtg_groups[i], 0, sizeof(st->rtg_groups[i]));
+	st->active_rtg_groups = 0U;
 }
 
 static inline int dijun_vip_bridge_handle_qos_basic(
 	struct dijun_vip_bridge_state *st,
 	struct dijun_qos_ctrl_data *data,
-	int caller_tid,
+	const struct dijun_vip_caller_ctx *caller,
 	const struct dijun_vip_bridge_ops *ops)
 {
 	int target_tid;
+	int target_tgid = 0;
+	u32 target_uid = 0U;
+	u64 target_start = 0ULL;
+	bool priv;
+	int idx;
 	struct dijun_vip_slot *slot;
-	int vip_prio;
+	unsigned int eff_level;
 	int rc;
 
-	if (!st || !data)
+	if (!st || !data || !caller)
 		return -EINVAL;
 
-	target_tid = (data->pid > 0) ? data->pid : caller_tid;
+	dijun_vip_bridge_reap_stale(st, ops);
+
+	target_tid = (data->pid > 0) ? data->pid : caller->tid;
 	if (target_tid <= 0) {
 		st->qos_invalid++;
 		return -EINVAL;
 	}
 
+	priv = dijun_vip_is_privileged(caller);
+	if (ops && ops->query_task) {
+		if (!ops->query_task(target_tid, &target_tgid, &target_uid, &target_start, ops->ctx)) {
+			if (data->type == DIJUN_QOS_OP_LEAVE) {
+				idx = dijun_vip_find_slot_idx(st, target_tid, false, ops);
+				if (idx >= 0)
+					dijun_vip_free_slot_idx(st, (unsigned int)idx, ops);
+			}
+			return -ESRCH;
+		}
+	} else {
+		target_tgid = (target_tid == caller->tid) ? caller->tgid : target_tid;
+		target_uid = caller->uid;
+	}
+
+	if (!priv && target_uid != caller->uid) {
+		st->qos_perm_denied++;
+		return -EPERM;
+	}
+
 	switch (data->type) {
 	case DIJUN_QOS_OP_APPLY:
-		if (data->level > DIJUN_QOS_LEVEL_MAX) {
+		if (data->level > DIJUN_QOS_NR_LEVELS) {
 			st->qos_invalid++;
 			return -EINVAL;
 		}
-		vip_prio = dijun_qos_level_to_vip_prio(data->level);
-		slot = dijun_vip_find_slot(st, target_tid, true);
-		slot->qos_level = data->level;
-		slot->vip_prio = vip_prio;
-		data->qos = (int)data->level;
-		if (ops && ops->apply_vip) {
-			rc = ops->apply_vip(target_tid, vip_prio, true, ops->ctx);
+		eff_level = (data->level == DIJUN_QOS_NR_LEVELS) ?
+			    DIJUN_QOS_LEVEL_MAX : data->level;
+		if (!priv && eff_level > DIJUN_QOS_USER_SET_MAX) {
+			const struct dijun_auth_entry *ae =
+				dijun_vip_find_auth(st, (unsigned int)target_tgid, false);
+			if (!ae || (ae->qos_ua_flag & 0x2U) == 0U) {
+				st->qos_perm_denied++;
+				return -EPERM;
+			}
+		}
+
+		idx = dijun_vip_find_slot_idx(st, target_tid, true, ops);
+		slot = &st->slots[idx];
+		slot->tgid = target_tgid;
+		slot->start_time = target_start;
+		slot->owner_tag = caller->owner_tag;
+		slot->qos_level = eff_level;
+		slot->in_qos = true;
+		if (ops && ops->bind_slot_ref)
+			ops->bind_slot_ref((unsigned int)idx, target_tid, target_start, ops->ctx);
+
+		rc = dijun_vip_push_slot_sched(st, slot, ops);
+		if (rc != 0)
+			return rc;
+		data->qos = (int)eff_level;
+		st->qos_apply_ok++;
+		return 0;
+
+	case DIJUN_QOS_OP_LEAVE:
+		idx = dijun_vip_find_slot_idx(st, target_tid, false, ops);
+		if (idx >= 0) {
+			slot = &st->slots[idx];
+			slot->in_qos = false;
+			slot->qos_level = 0U;
+			rc = dijun_vip_push_slot_sched(st, slot, ops);
+			if (slot->rtg_group <= 0)
+				dijun_vip_free_slot_idx(st, (unsigned int)idx, ops);
+			if (rc != 0)
+				return rc;
+		} else if (ops && ops->apply_sched) {
+			struct dijun_vip_sched_req reset_req;
+
+			memset(&reset_req, 0, sizeof(reset_req));
+			reset_req.uclamp_max = 1024;
+			reset_req.reset_default = true;
+			rc = ops->apply_sched(target_tid, &reset_req, ops->ctx);
 			if (rc == 0) {
 				st->vip_direct_calls++;
 			} else if (rc == -ENOSYS || rc == -ENOENT) {
-				/* Symbol unavailable: graceful degradation without panic */
 				st->vip_fallback_calls++;
 			} else {
 				return rc;
@@ -249,36 +970,14 @@ static inline int dijun_vip_bridge_handle_qos_basic(
 		} else {
 			st->vip_fallback_calls++;
 		}
-		st->qos_apply_ok++;
-		return 0;
-
-	case DIJUN_QOS_OP_LEAVE:
-		slot = dijun_vip_find_slot(st, target_tid, false);
-		if (slot) {
-			slot->active = false;
-			slot->qos_level = 0U;
-			slot->vip_prio = 0;
-			if (st->active_count > 0U)
-				st->active_count--;
-		}
 		data->qos = -1;
-		if (ops && ops->apply_vip) {
-			rc = ops->apply_vip(target_tid, 0, true, ops->ctx);
-			if (rc == 0)
-				st->vip_direct_calls++;
-			else if (rc == -ENOSYS || rc == -ENOENT)
-				st->vip_fallback_calls++;
-			else
-				return rc;
-		} else {
-			st->vip_fallback_calls++;
-		}
 		st->qos_leave_ok++;
 		return 0;
 
 	case DIJUN_QOS_OP_GET:
-		slot = dijun_vip_find_slot(st, target_tid, false);
-		data->qos = slot ? (int)slot->qos_level : -1;
+		idx = dijun_vip_find_slot_idx(st, target_tid, false, ops);
+		data->qos = (idx >= 0 && st->slots[idx].in_qos) ?
+			    (int)st->slots[idx].qos_level : -1;
 		st->qos_get_ok++;
 		return 0;
 
@@ -290,18 +989,29 @@ static inline int dijun_vip_bridge_handle_qos_basic(
 
 static inline int dijun_vip_bridge_handle_qos_policy(
 	struct dijun_vip_bridge_state *st,
-	const struct dijun_qos_policy_datas *pol)
+	const struct dijun_qos_policy_datas *pol,
+	const struct dijun_vip_caller_ctx *caller)
 {
 	unsigned int i;
+	unsigned int ptype;
 
-	if (!st || !pol)
+	if (!st || !pol || !caller)
 		return -EINVAL;
-	if (pol->policy_type < 0 || pol->policy_type > 16) {
+	if (!dijun_vip_is_privileged(caller)) {
+		st->qos_perm_denied++;
+		return -EPERM;
+	}
+	if (pol->policy_type < 0 || pol->policy_type > (int)DIJUN_QOS_POLICY_TYPES_MAX) {
 		st->qos_invalid++;
 		return -EINVAL;
 	}
-	for (i = 0; i < DIJUN_QOS_POLICY_SLOTS; i++) {
-		if (pol->policys[i].nice < -20 || pol->policys[i].nice > 19) {
+	if ((pol->policy_flag & ~DIJUN_QOS_FLAG_ALL) != 0U) {
+		st->qos_invalid++;
+		return -EINVAL;
+	}
+	for (i = 0U; i < DIJUN_QOS_POLICY_SLOTS; i++) {
+		if (pol->policys[i].nice < -20 || pol->policys[i].nice > 19 ||
+		    pol->policys[i].latency_nice < -20 || pol->policys[i].latency_nice > 19) {
 			st->qos_invalid++;
 			return -EINVAL;
 		}
@@ -311,18 +1021,598 @@ static inline int dijun_vip_bridge_handle_qos_policy(
 			st->qos_invalid++;
 			return -EINVAL;
 		}
+		if (pol->policys[i].rt_sched_priority > 98U) {
+			st->qos_invalid++;
+			return -EINVAL;
+		}
 	}
-	memcpy(st->policy_table, pol->policys, sizeof(st->policy_table));
-	st->policy_configured = true;
+	ptype = (unsigned int)pol->policy_type;
+	memcpy(st->policy_tables[ptype], pol->policys, sizeof(st->policy_tables[ptype]));
+	st->policy_flags[ptype] = (pol->policy_flag != 0U) ?
+				  pol->policy_flag : (DIJUN_QOS_FLAG_NICE | DIJUN_QOS_FLAG_UCLAMP);
+	st->policy_configured[ptype] = true;
+	if (ptype != 1U) {
+		/* Mirror active custom policy into slot 1 fallback for un-tagged processes */
+		memcpy(st->policy_tables[1], pol->policys, sizeof(st->policy_tables[1]));
+		st->policy_flags[1] = st->policy_flags[ptype];
+		st->policy_configured[1] = true;
+	}
 	st->qos_policy_ok++;
 	return 0;
 }
 
+static inline int dijun_vip_bridge_handle_auth_ctrl(
+	struct dijun_vip_bridge_state *st,
+	struct dijun_auth_ctrl_data *ad,
+	const struct dijun_vip_caller_ctx *caller,
+	const struct dijun_vip_bridge_ops *ops)
+{
+	struct dijun_auth_entry *ent;
+	unsigned int i;
+
+	if (!st || !ad || !caller)
+		return -EINVAL;
+	if (!dijun_vip_is_privileged(caller)) {
+		st->qos_perm_denied++;
+		return -EPERM;
+	}
+	if (ad->pid == 0U || ad->pid > 0x7fffffffU) {
+		st->qos_invalid++;
+		return -EINVAL;
+	}
+
+	switch (ad->type) {
+	case DIJUN_AUTH_OP_ENABLE:
+	case DIJUN_AUTH_OP_SWITCH:
+		if (ad->status == 0U || ad->status >= DIJUN_AUTH_STATUS_MAX) {
+			st->qos_invalid++;
+			return -EINVAL;
+		}
+		ent = dijun_vip_find_auth(st, ad->pid, ad->type == DIJUN_AUTH_OP_ENABLE);
+		if (!ent)
+			return (ad->type == DIJUN_AUTH_OP_SWITCH) ? -ESRCH : -ENOSPC;
+		ent->rtg_ua_flag = ad->rtg_ua_flag & 0x3fffU;
+		ent->qos_ua_flag = ad->qos_ua_flag & 0x000fU;
+		ent->status = ad->status;
+		for (i = 0U; i < DIJUN_VIP_TRACK_CAP; i++) {
+			if (st->slots[i].active && st->slots[i].tgid == (int)ad->pid)
+				(void)dijun_vip_push_slot_sched(st, &st->slots[i], ops);
+		}
+		st->auth_cmd_ok++;
+		return 0;
+
+	case DIJUN_AUTH_OP_DELETE:
+		ent = dijun_vip_find_auth(st, ad->pid, false);
+		if (!ent)
+			return -ESRCH;
+		ent->status = DIJUN_AUTH_STATUS_DISABLED;
+		for (i = 0U; i < DIJUN_VIP_TRACK_CAP; i++) {
+			if (st->slots[i].active && st->slots[i].tgid == (int)ad->pid)
+				(void)dijun_vip_push_slot_sched(st, &st->slots[i], ops);
+		}
+		memset(ent, 0, sizeof(*ent));
+		if (st->active_auth_entries > 0U)
+			st->active_auth_entries--;
+		st->auth_cmd_ok++;
+		return 0;
+
+	case DIJUN_AUTH_OP_GET:
+		ent = dijun_vip_find_auth(st, ad->pid, false);
+		if (!ent)
+			return -ESRCH;
+		ad->rtg_ua_flag = ent->rtg_ua_flag;
+		ad->qos_ua_flag = ent->qos_ua_flag;
+		ad->status = ent->status;
+		st->auth_cmd_ok++;
+		return 0;
+
+	default:
+		st->qos_invalid++;
+		return -EINVAL;
+	}
+}
+
+static inline int dijun_vip_parse_int_after(const char *p, const char **endp, int *out_val)
+{
+	bool neg = false;
+	long acc = 0;
+	bool any = false;
+
+	if (!p || !out_val)
+		return -EINVAL;
+	if (*p == '-') {
+		neg = true;
+		p++;
+	} else if (*p == '+') {
+		p++;
+	}
+	while (*p >= '0' && *p <= '9') {
+		if (acc > 200000000L)
+			return -ERANGE;
+		acc = acc * 10L + (*p - '0');
+		any = true;
+		p++;
+	}
+	if (!any)
+		return -EINVAL;
+	*out_val = neg ? (int)(-acc) : (int)acc;
+	if (endp)
+		*endp = p;
+	return 0;
+}
+
+static inline bool dijun_vip_is_kv_delim(char c)
+{
+	return c == '\0' || c == ';' || c == ' ' || c == '\t' ||
+	       c == '\n' || c == '\r';
+}
+
+static inline int dijun_vip_bridge_parse_kv_config(
+	struct dijun_vip_bridge_state *st, const char *cfg_str)
+{
+	const char *p = cfg_str;
+	bool lfs;
+	int sc;
+	int fmu;
+	int ii;
+
+	if (!st || !cfg_str)
+		return 0;
+
+	lfs = st->load_freq_switch;
+	sc = st->sched_cycle;
+	fmu = st->frame_max_util;
+	ii = st->invalid_interval;
+
+	while (*p) {
+		while (*p == ';' || *p == ' ' || *p == '\t' || *p == '\n')
+			p++;
+		if (!*p)
+			break;
+		if (strncmp(p, "load_freq_switch:", 17) == 0) {
+			int v = 0;
+			if (dijun_vip_parse_int_after(p + 17, &p, &v) != 0 ||
+			    !dijun_vip_is_kv_delim(*p))
+				return -EINVAL;
+			lfs = (v != 0);
+		} else if (strncmp(p, "sched_cycle:", 12) == 0) {
+			int v = 0;
+			if (dijun_vip_parse_int_after(p + 12, &p, &v) != 0 ||
+			    !dijun_vip_is_kv_delim(*p) || v < 1 || v > 64)
+				return -EINVAL;
+			sc = v;
+		} else if (strncmp(p, "frame_max_util:", 15) == 0) {
+			int v = 0;
+			if (dijun_vip_parse_int_after(p + 15, &p, &v) != 0 ||
+			    !dijun_vip_is_kv_delim(*p) || v <= 0 || v > 1024)
+				return -EINVAL;
+			fmu = v;
+		} else if (strncmp(p, "invalid_interval:", 17) == 0) {
+			int v = 0;
+			if (dijun_vip_parse_int_after(p + 17, &p, &v) != 0 ||
+			    !dijun_vip_is_kv_delim(*p) || v < 0 || v > 10000)
+				return -EINVAL;
+			ii = v;
+		} else {
+			while (*p && *p != ';')
+				p++;
+		}
+	}
+
+	st->load_freq_switch = lfs;
+	st->sched_cycle = sc;
+	st->frame_max_util = fmu;
+	st->invalid_interval = ii;
+	return 0;
+}
+
+static inline int dijun_vip_bridge_handle_rtg_enable(
+	struct dijun_vip_bridge_state *st,
+	int *inout_enable,
+	const char *cfg_str,
+	bool is_get,
+	const struct dijun_vip_caller_ctx *caller,
+	const struct dijun_vip_bridge_ops *ops)
+{
+	unsigned int i;
+	int rc;
+
+	if (!st || !inout_enable)
+		return -EINVAL;
+
+	if (is_get) {
+		*inout_enable = st->rtg_enabled ? 1 : 0;
+		st->rtg_cmd_ok++;
+		return *inout_enable;
+	}
+
+	if (caller && !dijun_vip_is_privileged(caller)) {
+		st->qos_perm_denied++;
+		return -EPERM;
+	}
+
+	if (*inout_enable != 0 && cfg_str && cfg_str[0] != '\0') {
+		rc = dijun_vip_bridge_parse_kv_config(st, cfg_str);
+		if (rc != 0) {
+			st->qos_invalid++;
+			return rc;
+		}
+	}
+
+	st->rtg_enabled = (*inout_enable != 0);
+	for (i = 0U; i < DIJUN_VIP_TRACK_CAP; i++) {
+		if (st->slots[i].active && st->slots[i].rtg_group > 0)
+			(void)dijun_vip_push_slot_sched(st, &st->slots[i], ops);
+	}
+	st->rtg_cmd_ok++;
+	return 0;
+}
+
+static inline int dijun_vip_bridge_bind_single_rtg_tid(
+	struct dijun_vip_bridge_state *st,
+	struct dijun_rtg_group_entry *grp,
+	int tid,
+	const struct dijun_vip_caller_ctx *caller,
+	const struct dijun_vip_bridge_ops *ops)
+{
+	int target_tgid = 0;
+	u32 target_uid = 0U;
+	u64 target_start = 0ULL;
+	int idx;
+	struct dijun_vip_slot *slot;
+
+	if (tid <= 0)
+		return -EINVAL;
+	if (ops && ops->query_task) {
+		if (!ops->query_task(tid, &target_tgid, &target_uid, &target_start, ops->ctx))
+			return -ESRCH;
+		if (caller && !dijun_vip_is_privileged(caller) && target_uid != caller->uid) {
+			st->qos_perm_denied++;
+			return -EPERM;
+		}
+	} else if (caller) {
+		target_tgid = caller->tgid;
+		target_uid = caller->uid;
+	}
+
+	idx = dijun_vip_find_slot_idx(st, tid, true, ops);
+	slot = &st->slots[idx];
+	if (slot->rtg_group > 0 && slot->rtg_group != grp->grp_id) {
+		struct dijun_rtg_group_entry *old_grp =
+			dijun_vip_find_rtg_group(st, slot->rtg_group);
+		dijun_vip_remove_tid_from_group_list(old_grp, tid);
+	}
+	slot->tgid = target_tgid;
+	slot->start_time = target_start;
+	if (caller && slot->owner_tag == 0ULL)
+		slot->owner_tag = caller->owner_tag;
+	slot->rtg_group = grp->grp_id;
+	if (ops && ops->bind_slot_ref)
+		ops->bind_slot_ref((unsigned int)idx, tid, target_start, ops->ctx);
+
+	{
+		int evicted = dijun_vip_add_tid_to_group_list(grp, tid);
+
+		if (evicted > 0 && evicted != tid) {
+			int eidx = dijun_vip_find_slot_idx(st, evicted, false, ops);
+
+			if (eidx >= 0 && st->slots[eidx].rtg_group == grp->grp_id) {
+				st->slots[eidx].rtg_group = 0;
+				(void)dijun_vip_push_slot_sched(st, &st->slots[eidx], ops);
+				if (!st->slots[eidx].in_qos)
+					dijun_vip_free_slot_idx(st, (unsigned int)eidx, ops);
+			}
+		}
+	}
+	return dijun_vip_push_slot_sched(st, slot, ops);
+}
+
+static inline int dijun_vip_bridge_unbind_single_rtg_tid(
+	struct dijun_vip_bridge_state *st,
+	int tid,
+	int match_grp_id,
+	const struct dijun_vip_caller_ctx *caller,
+	const struct dijun_vip_bridge_ops *ops)
+{
+	int idx;
+	struct dijun_vip_slot *slot;
+	struct dijun_rtg_group_entry *grp;
+	int rc;
+
+	if (tid <= 0)
+		return -EINVAL;
+	idx = dijun_vip_find_slot_idx(st, tid, false, ops);
+	if (idx < 0 || st->slots[idx].rtg_group <= 0)
+		return 0;
+	slot = &st->slots[idx];
+	if (match_grp_id > 0 && slot->rtg_group != match_grp_id)
+		return 0;
+
+	if (caller && !dijun_vip_is_privileged(caller) && ops && ops->query_task) {
+		int tgid = 0;
+		u32 uid = 0U;
+		u64 stime = 0ULL;
+		if (ops->query_task(tid, &tgid, &uid, &stime, ops->ctx) && uid != caller->uid) {
+			st->qos_perm_denied++;
+			return -EPERM;
+		}
+	}
+
+	grp = dijun_vip_find_rtg_group(st, slot->rtg_group);
+	dijun_vip_remove_tid_from_group_list(grp, tid);
+	slot->rtg_group = 0;
+	rc = dijun_vip_push_slot_sched(st, slot, ops);
+	if (!slot->in_qos)
+		dijun_vip_free_slot_idx(st, (unsigned int)idx, ops);
+	return rc;
+}
+
+/* Handle .115 / OHOS 40-byte struct rtg_grp_data commands (create/add/remove/clear/destroy) */
+static inline int dijun_vip_bridge_handle_rtg_grp(
+	struct dijun_vip_bridge_state *st,
+	const struct dijun_rtg_grp_data *gd,
+	const struct dijun_vip_caller_ctx *caller,
+	const struct dijun_vip_bridge_ops *ops)
+{
+	unsigned int i;
+	struct dijun_rtg_group_entry *grp;
+	int rc;
+
+	if (!st || !gd)
+		return -EINVAL;
+	if (!st->rtg_enabled)
+		return -EPERM;
+
+	dijun_vip_bridge_reap_stale(st, ops);
+
+	switch (gd->rtg_cmd) {
+	case DIJUN_CMD_CREATE_RTG_GRP: {
+		int alloc_id = -1;
+		int slot_idx = -1;
+
+		if (gd->tid_num < 0 || gd->tid_num > (int)DIJUN_RTG_MAX_TID_NUM) {
+			st->qos_invalid++;
+			return -EINVAL;
+		}
+		for (i = 0U; i < DIJUN_RTG_GROUP_CAP; i++) {
+			if (!st->rtg_groups[i].active) {
+				slot_idx = (int)i;
+				break;
+			}
+		}
+		if (slot_idx >= 0) {
+			for (i = 0U; i < DIJUN_RTG_GROUP_CAP + 64U; i++) {
+				int cand = DIJUN_RTG_BASE_GRP_ID + (int)i;
+
+				if (!dijun_vip_find_rtg_group(st, cand)) {
+					alloc_id = cand;
+					break;
+				}
+			}
+		}
+		if (slot_idx < 0 || alloc_id < 0) {
+			st->qos_invalid++;
+			return -ENOSPC;
+		}
+		grp = &st->rtg_groups[slot_idx];
+		memset(grp, 0, sizeof(*grp));
+		grp->active = true;
+		grp->grp_id = alloc_id;
+		grp->grp_type = (gd->grp_type >= 0 && gd->grp_type <= 8) ? gd->grp_type : 1;
+		grp->rt_cnt = (gd->rt_cnt >= 0 && gd->rt_cnt <= 16) ? gd->rt_cnt : 2;
+		grp->frame_rate = 120U;
+		grp->min_util = 256;
+		grp->owner_tag = caller ? caller->owner_tag : 0ULL;
+		grp->owner_tgid = caller ? caller->tgid : 0;
+		st->active_rtg_groups++;
+		st->rtg_grp_created++;
+
+		if (gd->tid_num > 0 && gd->tid_num <= (int)DIJUN_RTG_MAX_TID_NUM) {
+			int k;
+			for (k = 0; k < gd->tid_num; k++) {
+				if (gd->tids[k] > 0)
+					(void)dijun_vip_bridge_bind_single_rtg_tid(
+						st, grp, gd->tids[k], caller, ops);
+			}
+		}
+		st->rtg_cmd_ok++;
+		return alloc_id;
+	}
+
+	case DIJUN_CMD_ADD_RTG_THREAD: {
+		int k;
+		int fail_cnt = 0;
+		bool created;
+
+		if (gd->grp_id <= 0 || gd->tid_num <= 0 || gd->tid_num > (int)DIJUN_RTG_MAX_TID_NUM) {
+			st->qos_invalid++;
+			return -EINVAL;
+		}
+		created = (dijun_vip_find_rtg_group(st, gd->grp_id) == NULL);
+		grp = dijun_vip_ensure_default_rtg(
+			st, gd->grp_id,
+			caller ? caller->owner_tag : 0ULL,
+			caller ? caller->tgid : 0);
+		if (!grp) {
+			st->qos_invalid++;
+			return -EINVAL;
+		}
+		if (caller && !dijun_vip_is_privileged(caller) &&
+		    grp->owner_tgid > 0 && grp->owner_tgid != caller->tgid) {
+			st->qos_perm_denied++;
+			return -EPERM;
+		}
+		if (gd->grp_type > 0 && gd->grp_type <= 8)
+			grp->grp_type = gd->grp_type;
+		for (k = 0; k < gd->tid_num; k++) {
+			rc = dijun_vip_bridge_bind_single_rtg_tid(st, grp, gd->tids[k], caller, ops);
+			if (rc == -EPERM) {
+				if (created)
+					dijun_vip_rollback_new_rtg(st, grp);
+				return -EPERM;
+			}
+			if (rc != 0)
+				fail_cnt++;
+		}
+		if (fail_cnt == gd->tid_num) {
+			if (created)
+				dijun_vip_rollback_new_rtg(st, grp);
+			return -ESRCH;
+		}
+		st->rtg_cmd_ok++;
+		return 0;
+	}
+
+	case DIJUN_CMD_REMOVE_RTG_THREAD: {
+		int k;
+
+		if (gd->tid_num <= 0 || gd->tid_num > (int)DIJUN_RTG_MAX_TID_NUM) {
+			st->qos_invalid++;
+			return -EINVAL;
+		}
+		for (k = 0; k < gd->tid_num; k++) {
+			rc = dijun_vip_bridge_unbind_single_rtg_tid(
+				st, gd->tids[k], gd->grp_id, caller, ops);
+			if (rc == -EPERM)
+				return -EPERM;
+		}
+		st->rtg_cmd_ok++;
+		return 0;
+	}
+
+	case DIJUN_CMD_CLEAR_RTG_GRP:
+	case DIJUN_CMD_DESTROY_RTG_GRP: {
+		bool destroy = (gd->rtg_cmd == DIJUN_CMD_DESTROY_RTG_GRP);
+
+		grp = dijun_vip_find_rtg_group(st, gd->grp_id);
+		if (!grp) {
+			st->qos_invalid++;
+			return -EINVAL;
+		}
+		if (caller && !dijun_vip_is_privileged(caller) &&
+		    grp->owner_tgid > 0 && grp->owner_tgid != caller->tgid) {
+			st->qos_perm_denied++;
+			return -EPERM;
+		}
+		for (i = 0U; i < DIJUN_VIP_TRACK_CAP; i++) {
+			if (!st->slots[i].active || st->slots[i].rtg_group != gd->grp_id)
+				continue;
+			st->slots[i].rtg_group = 0;
+			(void)dijun_vip_push_slot_sched(st, &st->slots[i], ops);
+			if (!st->slots[i].in_qos)
+				dijun_vip_free_slot_idx(st, i, ops);
+		}
+		grp->tid_count = 0U;
+		memset(grp->tids, 0, sizeof(grp->tids));
+		grp->in_frame = false;
+		grp->margin = 0;
+		if (destroy) {
+			memset(grp, 0, sizeof(*grp));
+			if (st->active_rtg_groups > 0U)
+				st->active_rtg_groups--;
+			st->rtg_grp_destroyed++;
+		}
+		st->rtg_cmd_ok++;
+		return 0;
+	}
+
+	default:
+		st->qos_invalid++;
+		return -EINVAL;
+	}
+}
+
+/* Parse .115 SetFrameRateAndPrioType ("rtgId:%d;rate:%d;type:%d") */
+static inline int dijun_vip_bridge_handle_rtg_attr(
+	struct dijun_vip_bridge_state *st,
+	const char *attr_str,
+	const struct dijun_vip_caller_ctx *caller,
+	const struct dijun_vip_bridge_ops *ops)
+{
+	const char *p = attr_str;
+	int rtg_id = -1;
+	int rate = -1;
+	int prio_type = -1;
+	struct dijun_rtg_group_entry *grp;
+	unsigned int i;
+
+	if (!st || !attr_str)
+		return -EINVAL;
+
+	while (*p) {
+		while (*p == ';' || *p == ' ' || *p == '\t')
+			p++;
+		if (!*p)
+			break;
+		if (strncmp(p, "rtgId:", 6) == 0 || strncmp(p, "rtgId=", 6) == 0) {
+			if (dijun_vip_parse_int_after(p + 6, &p, &rtg_id) != 0 ||
+			    !dijun_vip_is_kv_delim(*p)) {
+				st->qos_invalid++;
+				return -EINVAL;
+			}
+		} else if (strncmp(p, "rate:", 5) == 0 || strncmp(p, "rate=", 5) == 0) {
+			if (dijun_vip_parse_int_after(p + 5, &p, &rate) != 0 ||
+			    !dijun_vip_is_kv_delim(*p)) {
+				st->qos_invalid++;
+				return -EINVAL;
+			}
+		} else if (strncmp(p, "type:", 5) == 0 || strncmp(p, "type=", 5) == 0) {
+			if (dijun_vip_parse_int_after(p + 5, &p, &prio_type) != 0 ||
+			    !dijun_vip_is_kv_delim(*p)) {
+				st->qos_invalid++;
+				return -EINVAL;
+			}
+		} else {
+			while (*p && *p != ';')
+				p++;
+		}
+	}
+
+	if (rtg_id <= 0) {
+		st->qos_invalid++;
+		return -EINVAL;
+	}
+	if (rate != -1 && (rate <= 0 || rate > 360)) {
+		st->qos_invalid++;
+		return -EINVAL;
+	}
+	if (prio_type != -1 && (prio_type < 0 || prio_type > 8)) {
+		st->qos_invalid++;
+		return -EINVAL;
+	}
+
+	grp = dijun_vip_ensure_default_rtg(
+		st, rtg_id,
+		caller ? caller->owner_tag : 0ULL,
+		caller ? caller->tgid : 0);
+	if (!grp) {
+		st->qos_invalid++;
+		return -EINVAL;
+	}
+	if (caller && !dijun_vip_is_privileged(caller) &&
+	    grp->owner_tgid > 0 && grp->owner_tgid != caller->tgid) {
+		st->qos_perm_denied++;
+		return -EPERM;
+	}
+	if (rate > 0)
+		grp->frame_rate = (unsigned int)rate;
+	if (prio_type >= 0)
+		grp->grp_type = prio_type;
+
+	for (i = 0U; i < DIJUN_VIP_TRACK_CAP; i++) {
+		if (st->slots[i].active && st->slots[i].rtg_group == rtg_id)
+			(void)dijun_vip_push_slot_sched(st, &st->slots[i], ops);
+	}
+	st->rtg_cmd_ok++;
+	return 0;
+}
+
+/* Legacy string binding ("tid:123;grp:2") compatibility */
 static inline int dijun_vip_bridge_parse_tid_kv(const char *str, int *out_tid, int *out_grp)
 {
 	const char *p = str;
 	int tid = 0;
-	int grp = 0;
+	int grp = DIJUN_RTG_BASE_GRP_ID;
 	bool found_tid = false;
 
 	if (!str)
@@ -331,35 +1621,23 @@ static inline int dijun_vip_bridge_parse_tid_kv(const char *str, int *out_tid, i
 	while (*p) {
 		if (strncmp(p, "tid:", 4) == 0 || strncmp(p, "pid:", 4) == 0 ||
 		    strncmp(p, "tid=", 4) == 0 || strncmp(p, "pid=", 4) == 0) {
-			const char *q = p + 4;
 			int v = 0;
-			bool any = false;
-			while (*q >= '0' && *q <= '9') {
-				if (v > 200000000)
-					return -ERANGE;
-				v = v * 10 + (*q - '0');
-				any = true;
-				q++;
-			}
-			if (any && v > 0) {
-				tid = v;
-				found_tid = true;
-			}
-			p = q;
+			if (dijun_vip_parse_int_after(p + 4, &p, &v) != 0 ||
+			    (!dijun_vip_is_kv_delim(*p) && *p != ',') ||
+			    v <= 0)
+				return -ERANGE;
+			tid = v;
+			found_tid = true;
 			continue;
 		}
 		if (strncmp(p, "grp:", 4) == 0 || strncmp(p, "rtg:", 4) == 0 ||
 		    strncmp(p, "grp=", 4) == 0 || strncmp(p, "rtg=", 4) == 0) {
-			const char *q = p + 4;
 			int v = 0;
-			while (*q >= '0' && *q <= '9') {
-				if (v > 10000)
-					break;
-				v = v * 10 + (*q - '0');
-				q++;
-			}
+			if (dijun_vip_parse_int_after(p + 4, &p, &v) != 0 ||
+			    (!dijun_vip_is_kv_delim(*p) && *p != ',') ||
+			    v <= 0 || v > 64)
+				return -ERANGE;
 			grp = v;
-			p = q;
 			continue;
 		}
 		p++;
@@ -371,91 +1649,181 @@ static inline int dijun_vip_bridge_parse_tid_kv(const char *str, int *out_tid, i
 	return found_tid ? 0 : -ENOENT;
 }
 
-static inline int dijun_vip_bridge_handle_rtg_enable(
-	struct dijun_vip_bridge_state *st,
-	struct dijun_rtg_enable_data *en,
-	bool is_get)
-{
-	if (!st || !en)
-		return -EINVAL;
-	if (is_get) {
-		en->enable = st->rtg_enabled ? 1 : 0;
-		st->rtg_cmd_ok++;
-		return 0;
-	}
-	if (en->len < 0 || en->len > 4096) {
-		st->qos_invalid++;
-		return -EINVAL;
-	}
-	st->rtg_enabled = (en->enable != 0);
-	st->rtg_cmd_ok++;
-	return 0;
-}
-
 static inline int dijun_vip_bridge_handle_rtg_bind_str(
 	struct dijun_vip_bridge_state *st,
 	const char *kv_str,
-	int caller_tid,
+	const struct dijun_vip_caller_ctx *caller,
 	const struct dijun_vip_bridge_ops *ops)
 {
 	int tid = 0;
-	int grp = 0;
-	struct dijun_vip_slot *slot;
-	int vip_prio;
+	int grp_id = DIJUN_RTG_BASE_GRP_ID;
+	struct dijun_rtg_group_entry *grp;
 	int rc;
 
 	if (!st || !kv_str)
 		return -EINVAL;
+	if (strncmp(kv_str, "rtgId:", 6) == 0 || strncmp(kv_str, "rtgId=", 6) == 0)
+		return dijun_vip_bridge_handle_rtg_attr(st, kv_str, caller, ops);
 
-	if (dijun_vip_bridge_parse_tid_kv(kv_str, &tid, &grp) != 0)
-		tid = caller_tid;
+	rc = dijun_vip_bridge_parse_tid_kv(kv_str, &tid, &grp_id);
+	if (rc == -ERANGE) {
+		st->qos_invalid++;
+		return -ERANGE;
+	}
+	if (rc != 0)
+		tid = caller ? caller->tid : 0;
 	if (tid <= 0) {
 		st->qos_invalid++;
 		return -EINVAL;
 	}
 
-	/* RTG foreground frame threads receive VIP priority 4 when rtg_enabled */
-	vip_prio = (st->rtg_enabled && grp >= 0) ? 4 : 0;
-	slot = dijun_vip_find_slot(st, tid, true);
-	slot->rtg_group = grp;
-	if (vip_prio > slot->vip_prio)
-		slot->vip_prio = vip_prio;
+	{
+		bool created = (dijun_vip_find_rtg_group(st, grp_id) == NULL);
 
-	if (ops && ops->apply_vip) {
-		rc = ops->apply_vip(tid, slot->vip_prio, true, ops->ctx);
-		if (rc == 0)
-			st->vip_direct_calls++;
-		else if (rc == -ENOSYS || rc == -ENOENT)
-			st->vip_fallback_calls++;
-		else
+		grp = dijun_vip_ensure_default_rtg(
+			st, grp_id,
+			caller ? caller->owner_tag : 0ULL,
+			caller ? caller->tgid : 0);
+		if (!grp)
+			return -ENOSPC;
+		if (caller && !dijun_vip_is_privileged(caller) &&
+		    grp->owner_tgid > 0 && grp->owner_tgid != caller->tgid) {
+			st->qos_perm_denied++;
+			return -EPERM;
+		}
+
+		rc = dijun_vip_bridge_bind_single_rtg_tid(st, grp, tid, caller, ops);
+		if (rc != 0) {
+			if (created)
+				dijun_vip_rollback_new_rtg(st, grp);
 			return rc;
-	} else {
-		st->vip_fallback_calls++;
+		}
 	}
 	st->rtg_cmd_ok++;
 	return 0;
 }
 
-static inline int dijun_vip_bridge_handle_rtg_frame(
+static inline int dijun_vip_resolve_caller_rtg_id(
 	struct dijun_vip_bridge_state *st,
-	const struct dijun_rtg_frame_data *fd,
-	bool trigger_hwc_fence,
+	int explicit_grp_id,
+	const struct dijun_vip_caller_ctx *caller)
+{
+	int idx;
+	unsigned int i;
+
+	if (explicit_grp_id > 0)
+		return explicit_grp_id;
+	if (caller && caller->tid > 0) {
+		idx = dijun_vip_find_slot_idx(st, caller->tid, false, NULL);
+		if (idx >= 0 && st->slots[idx].rtg_group > 0)
+			return st->slots[idx].rtg_group;
+		for (i = 0U; i < DIJUN_VIP_TRACK_CAP; i++) {
+			if (st->slots[i].active &&
+			    st->slots[i].tgid == caller->tgid &&
+			    st->slots[i].rtg_group > 0)
+				return st->slots[i].rtg_group;
+		}
+	}
+	return DIJUN_RTG_BASE_GRP_ID;
+}
+
+/* Unified handler for BEGIN_FRAME_FREQ / END_FRAME_FREQ / END_SCENE / SET_MIN_UTIL / SET_MARGIN */
+static inline int dijun_vip_bridge_handle_rtg_state_cmd(
+	struct dijun_vip_bridge_state *st,
+	unsigned int nr,
+	int grp_id_in,
+	int param,
+	int fence_type,
+	u64 ts_ns,
+	const struct dijun_vip_caller_ctx *caller,
 	const struct dijun_vip_bridge_ops *ops)
 {
-	u64 ts;
-	int fence_type;
+	int gid;
+	struct dijun_rtg_group_entry *grp;
+	unsigned int i;
+	u64 now = ts_ns;
 	int rc;
 
-	if (!st || !fd)
+	if (!st)
 		return -EINVAL;
+	if (!st->rtg_enabled)
+		return -EPERM;
 
-	if (trigger_hwc_fence && st->rtg_enabled) {
-		ts = fd->timestamp_ns;
-		if (ts == 0ULL && ops && ops->now_ns)
-			ts = ops->now_ns(ops->ctx);
-		fence_type = (fd->fence_type >= 0 && fd->fence_type <= 16) ? fd->fence_type : 0;
+	if (nr == DIJUN_RTG_NR_SEARCH_RTG) {
+		int idx;
+
+		if (param <= 0) {
+			st->qos_invalid++;
+			return -EINVAL;
+		}
+		idx = dijun_vip_find_slot_idx(st, param, false, ops);
+		st->rtg_cmd_ok++;
+		return (idx >= 0 && st->slots[idx].rtg_group > 0) ?
+		       st->slots[idx].rtg_group : 0;
+	}
+
+	/* Validate opcode and parameter bounds before auto-allocating an RTG slot */
+	switch (nr) {
+	case DIJUN_RTG_NR_BEGIN_FRAME_FREQ:
+	case DIJUN_RTG_NR_END_FRAME_FREQ:
+	case DIJUN_RTG_NR_HWC_FENCE_SIGNAL:
+	case DIJUN_RTG_NR_END_SCENE:
+		break;
+	case DIJUN_RTG_NR_SET_MIN_UTIL:
+		if (param < 0 || param > 1024) {
+			st->qos_invalid++;
+			return -EINVAL;
+		}
+		break;
+	case DIJUN_RTG_NR_SET_MARGIN:
+		if (param < -1000 || param > 1000) {
+			st->qos_invalid++;
+			return -EINVAL;
+		}
+		break;
+	default:
+		st->qos_invalid++;
+		return -ENOTTY;
+	}
+
+	gid = dijun_vip_resolve_caller_rtg_id(st, grp_id_in, caller);
+	grp = dijun_vip_ensure_default_rtg(
+		st, gid,
+		caller ? caller->owner_tag : 0ULL,
+		caller ? caller->tgid : 0);
+	if (!grp) {
+		st->qos_invalid++;
+		return -EINVAL;
+	}
+	if (caller && !dijun_vip_is_privileged(caller) &&
+	    grp->owner_tgid > 0 && grp->owner_tgid != caller->tgid) {
+		st->qos_perm_denied++;
+		return -EPERM;
+	}
+
+	if (now == 0ULL && ops && ops->now_ns)
+		now = ops->now_ns(ops->ctx);
+
+	switch (nr) {
+	case DIJUN_RTG_NR_BEGIN_FRAME_FREQ:
+		grp->in_frame = true;
+		grp->frame_state = param;
+		grp->frame_begin_ns = now;
+		st->rtg_frame_begin_ok++;
+		break;
+
+	case DIJUN_RTG_NR_END_FRAME_FREQ:
+	case DIJUN_RTG_NR_HWC_FENCE_SIGNAL:
+		if (grp->in_frame && now >= grp->frame_begin_ns)
+			grp->last_frame_dur_ns = now - grp->frame_begin_ns;
+		grp->in_frame = false;
+		grp->frame_state = param;
+		grp->frame_count++;
+		if (nr == DIJUN_RTG_NR_END_FRAME_FREQ)
+			st->rtg_frame_end_ok++;
 		if (ops && ops->signal_hwc_fence) {
-			rc = ops->signal_hwc_fence(ts, fence_type, ops->ctx);
+			int ft = (fence_type >= 0 && fence_type <= 16) ? fence_type : 0;
+			rc = ops->signal_hwc_fence(now, ft, ops->ctx);
 			if (rc == 0)
 				st->rtg_hwc_fence_calls++;
 			else if (rc == -ENOSYS || rc == -ENOENT)
@@ -465,7 +1833,82 @@ static inline int dijun_vip_bridge_handle_rtg_frame(
 		} else {
 			st->rtg_hwc_fallback_calls++;
 		}
+		break;
+
+	case DIJUN_RTG_NR_END_SCENE:
+		grp->in_frame = false;
+		grp->margin = 0;
+		grp->frame_state = 0;
+		break;
+
+	case DIJUN_RTG_NR_SET_MIN_UTIL:
+		if (param < 0 || param > 1024) {
+			st->qos_invalid++;
+			return -EINVAL;
+		}
+		grp->min_util = param;
+		st->rtg_min_util_updates++;
+		break;
+
+	case DIJUN_RTG_NR_SET_MARGIN:
+		if (param < -1000 || param > 1000) {
+			st->qos_invalid++;
+			return -EINVAL;
+		}
+		grp->margin = param;
+		st->rtg_margin_updates++;
+		break;
+
+	default:
+		st->qos_invalid++;
+		return -ENOTTY;
 	}
+
+	for (i = 0U; i < DIJUN_VIP_TRACK_CAP; i++) {
+		if (st->slots[i].active && st->slots[i].rtg_group == gid)
+			(void)dijun_vip_push_slot_sched(st, &st->slots[i], ops);
+	}
+	st->rtg_cmd_ok++;
+	return 0;
+}
+
+static inline int dijun_vip_bridge_list_rtg(
+	struct dijun_vip_bridge_state *st,
+	struct dijun_rtg_info_data *out_info)
+{
+	unsigned int i;
+	int n = 0;
+
+	if (!st || !out_info)
+		return -EINVAL;
+	memset(out_info, 0, sizeof(*out_info));
+	for (i = 0U; i < DIJUN_RTG_GROUP_CAP; i++) {
+		if (st->rtg_groups[i].active && n < (int)DIJUN_RTG_GROUP_CAP)
+			out_info->rtg_ids[n++] = st->rtg_groups[i].grp_id;
+	}
+	out_info->rtg_num = n;
+	st->rtg_cmd_ok++;
+	return 0;
+}
+
+static inline int dijun_vip_bridge_list_rtg_threads(
+	struct dijun_vip_bridge_state *st,
+	struct dijun_rtg_grp_data *inout_gd)
+{
+	const struct dijun_rtg_group_entry *grp;
+	unsigned int i, n = 0U;
+
+	if (!st || !inout_gd)
+		return -EINVAL;
+	grp = dijun_vip_find_rtg_group(st, inout_gd->grp_id);
+	if (!grp)
+		return -EINVAL;
+	inout_gd->grp_type = grp->grp_type;
+	inout_gd->rt_cnt = grp->rt_cnt;
+	memset(inout_gd->tids, 0, sizeof(inout_gd->tids));
+	for (i = 0U; i < grp->tid_count && n < DIJUN_RTG_MAX_TID_NUM; i++)
+		inout_gd->tids[n++] = grp->tids[i];
+	inout_gd->tid_num = (int)n;
 	st->rtg_cmd_ok++;
 	return 0;
 }
