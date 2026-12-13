@@ -2,23 +2,16 @@
 
 # UniOHOS-Devices/xiaomi-xring-o1-kernel
 
+[![CI 状态](https://github.com/UniOHOS-Devices/xiaomi-xring-o1-kernel/actions/workflows/ci.yml/badge.svg)](https://github.com/UniOHOS-Devices/xiaomi-xring-o1-kernel/actions/workflows/ci.yml) [![最新版本](https://img.shields.io/github/v/release/UniOHOS-Devices/xiaomi-xring-o1-kernel?include_prereleases&label=Release)](https://github.com/UniOHOS-Devices/xiaomi-xring-o1-kernel/releases) [![开源许可证: GPL-2.0-only](https://img.shields.io/badge/License-GPL--2.0--only-2563eb)](LICENSE) [![官方文档站](https://img.shields.io/badge/Docs-UniOHOS_Portal-0A59F7)](https://uniohos.github.io/docs/zh/devices/xiaomi-dijun)
+
 **面向 UniOHOS / OpenHarmony 的小米玄戒 `XRING O1` Linux 6.18 特化内核补丁、增量叠加层与自定义 `.ko` 模块源码仓（`GPL-2.0-only`）**
 
+> **官方文档专题**：[Xiaomi 15S Pro（`dijun` / 玄戒 O1）内核与移植指南 — UniOHOS 文档站](https://uniohos.github.io/docs/zh/devices/xiaomi-dijun)  
 > **开发阶段与合规说明**：UniOHOS 处于早期迭代阶段，接口与目录结构仍可能调整。公开仓库仅存放开源代码、构建配方与文档，不托管任何闭源固件或商业预编译镜像；完整合规与非官方关联说明见 [`LEGAL.zh-CN.md`](https://github.com/UniOHOS/.github/blob/main/LEGAL.zh-CN.md)。
 
 ---
 
-## 相关上游仓库索引
-
-通用底包 `.dts` 源码统一维护在上游设备树仓库中，本仓仅保留 OpenHarmony / HarmonyOS 特化内核适配层：
-
-- **小米 15S Pro（`dijun`）多代通用纯文本设备树与自编内核基线（`OS2` / `OS3` / `OS4` / `custom-6.18`）**：[`Hi-Jiajun/xiaomi-dijun-devicetree`](https://github.com/Hi-Jiajun/xiaomi-dijun-devicetree)
-- **小米官方开源内核参考仓库（`Android 15 V` / `6.6.30`）**：[`MiCode/Xiaomi_Kernel_OpenSource` (`dijun-v-oss`)](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/tree/dijun-v-oss)
-- **GKI ABI / KMI / KCFI / DTB 纯 Python 工具箱**：[`UniOHOS/gki-sdk`](https://github.com/UniOHOS/gki-sdk)
-
----
-
-## 仓库目录结构（`main`）
+## 1. 仓库目录结构（`main`）
 
 | 目录 | 作用与内容 |
 | :--- | :--- |
@@ -31,7 +24,17 @@
 
 ---
 
-## 快速构建与联动校验
+## 2. 相关上游基线仓库（零重复维护）
+
+通用底包 `.dts` 源码统一维护在上游设备树仓库中，本仓仅保留 OpenHarmony / HarmonyOS 特化内核适配层：
+
+- **小米 15S Pro（`dijun`）多代通用纯文本设备树与自编内核基线（`OS2` / `OS3` / `OS4` / `custom-6.18`）**：[`Hi-Jiajun/xiaomi-dijun-devicetree`](https://github.com/Hi-Jiajun/xiaomi-dijun-devicetree)
+- **小米官方开源内核参考仓库（`Android 15 V` / `6.6.30`）**：[`MiCode/Xiaomi_Kernel_OpenSource` (`dijun-v-oss`)](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/tree/dijun-v-oss)
+- **GKI ABI / KMI / KCFI / DTB 纯 Python 工具箱**：[`UniOHOS/gki-sdk`](https://github.com/UniOHOS/gki-sdk)
+
+---
+
+## 3. 快速上手（30 秒构建与联动校验）
 
 ```bash
 # 拉取上游通用设备树仓与 GKI 工具箱：
@@ -43,7 +46,17 @@ make dtboimg-hmos      # 基于上游 xiaomi-dijun-devicetree 合并生成 dtbo-
 make verify            # 运行叠加层编译、DTBO 合并与零二进制/DCO 审计门禁
 ```
 
-## 许可证与合规
+---
+
+## 4. 上下游协同与关联仓库
+
+- **官方文档站点**：[Xiaomi 15S Pro（`dijun`）专题文档](https://uniohos.github.io/docs/zh/devices/xiaomi-dijun)
+- **配套用户态 BSP 与机型索引**：[`UniOHOS-Devices/xiaomi-xring-o1-bsp`](https://github.com/UniOHOS-Devices/xiaomi-xring-o1-bsp) 与 [`UniOHOS/devices`](https://github.com/UniOHOS/devices)
+- **开源驱动模块独立轨**：[`Hi-Jiajun/xiaomi-xring-o1-kernel-modules`](https://github.com/Hi-Jiajun/xiaomi-xring-o1-kernel-modules)
+
+---
+
+## 5. 开源许可证与合规
 
 - 本仓库核心内容采用 **`GPL-2.0-only`**（详见 [`LICENSE`](LICENSE)、[`COPYING`](COPYING)、[`LICENSES/preferred/GPL-2.0`](LICENSES/preferred/GPL-2.0)、[`LICENSES/exceptions/Linux-syscall-note`](LICENSES/exceptions/Linux-syscall-note) 与 [`NOTICE`](NOTICE)；辅助构建与审计脚本采用 [`LICENSE-MIT`](LICENSE-MIT)）。
 - **开源合规与贡献**：仅接收纯文本源码与配置（不含任何闭源固件或编译二进制），提交须附带 DCO 1.1 签名（`git commit -s`），详见 [`LEGAL.zh-CN.md`](https://github.com/UniOHOS/.github/blob/main/LEGAL.zh-CN.md) 与 [`CONTRIBUTING.zh-CN.md`](https://github.com/UniOHOS/.github/blob/main/CONTRIBUTING.zh-CN.md)。
