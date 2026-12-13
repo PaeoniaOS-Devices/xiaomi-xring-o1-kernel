@@ -1,0 +1,484 @@
+diff --git a/drivers/android/dijun_opt4_engine.c b/drivers/android/dijun_opt4_engine.c
+index 0876d4a..8e8e373 100644
+--- a/drivers/android/dijun_opt4_engine.c
++++ b/drivers/android/dijun_opt4_engine.c
+@@ -28,6 +28,7 @@
+ 
+ static DEFINE_SPINLOCK(g_opt4_lock);
+ static struct dijun_wakelock_blocker g_wl_st;
++static struct dijun_wl_clamp_table g_wl_clamp;
+ static atomic64_t g_bbg_denied_count = ATOMIC64_INIT(0);
+ static bool g_boot_completed;
+ 
+@@ -251,6 +252,60 @@ int dijun_opt4_wakelock_eval(const char *ws_name, unsigned int req_msec,
+ #endif
+ }
+ 
++void dijun_opt4_wakelock_record_clamp(const struct wakeup_source *ws,
++				      unsigned long orig_expires,
++				      unsigned long synth_expires)
++{
++#ifndef CONFIG_DIJUN_WAKELOCK_BLOCKER
++	(void)ws;
++	(void)orig_expires;
++	(void)synth_expires;
++#else
++	unsigned long flags;
++
++	spin_lock_irqsave(&g_opt4_lock, flags);
++	(void)dijun_wl_clamp_record(&g_wl_clamp, ws, orig_expires,
++				    synth_expires);
++	spin_unlock_irqrestore(&g_opt4_lock, flags);
++#endif
++}
++
++bool dijun_opt4_wakelock_shrink_if_clamped(const struct wakeup_source *ws,
++					   unsigned long now,
++					   unsigned long req_expires,
++					   unsigned long *target_expires)
++{
++#ifndef CONFIG_DIJUN_WAKELOCK_BLOCKER
++	(void)ws;
++	(void)now;
++	if (target_expires)
++		*target_expires = req_expires;
++	return false;
++#else
++	unsigned long flags;
++	bool shrunk;
++
++	spin_lock_irqsave(&g_opt4_lock, flags);
++	shrunk = dijun_wl_clamp_shrink_if_clamped(&g_wl_clamp, ws, now,
++						  req_expires, target_expires);
++	spin_unlock_irqrestore(&g_opt4_lock, flags);
++	return shrunk;
++#endif
++}
++
++void dijun_opt4_wakelock_clear_clamp(const struct wakeup_source *ws)
++{
++#ifndef CONFIG_DIJUN_WAKELOCK_BLOCKER
++	(void)ws;
++#else
++	unsigned long flags;
++
++	spin_lock_irqsave(&g_opt4_lock, flags);
++	dijun_wl_clamp_clear(&g_wl_clamp, ws);
++	spin_unlock_irqrestore(&g_opt4_lock, flags);
++#endif
++}
++
+ static ssize_t status_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
+ {
+ 	unsigned long flags;
+@@ -309,19 +364,40 @@ static ssize_t wl_stats_show(struct kobject *kobj, struct kobj_attribute *attr,
+ 	spin_lock_irqsave(&g_opt4_lock, flags);
+ 	n = sysfs_emit(buf,
+ 		       "enabled=%d\nmax_hold_ms=%u\nwhitelist_count=%u\nblocklist_count=%u\n"
+-		       "blocked_total=%llu\nclamped_total=%llu\nwhitelisted_total=%llu\n",
++		       "blocked_total=%llu\nclamped_total=%llu\nwhitelisted_total=%llu\n"
++		       "clamp_slots=%u\nclamp_active=%u\nclamp_peak=%u\n"
++		       "clamp_shrunk_total=%llu\nclamp_overflow_total=%llu\n",
+ 		       g_wl_st.enabled ? 1 : 0,
+ 		       g_wl_st.max_hold_ms,
+ 		       g_wl_st.whitelist_count,
+ 		       g_wl_st.blocklist_count,
+ 		       g_wl_st.blocked_total,
+ 		       g_wl_st.clamped_total,
+-		       g_wl_st.whitelisted_total);
++		       g_wl_st.whitelisted_total,
++		       DIJUN_WL_CLAMP_SLOTS,
++		       g_wl_clamp.active_count,
++		       g_wl_clamp.peak_count,
++		       g_wl_clamp.shrunk_total,
++		       g_wl_clamp.overflow_total);
+ 	spin_unlock_irqrestore(&g_opt4_lock, flags);
+ 	return n;
+ }
+ static struct kobj_attribute wl_stats_attr = __ATTR_RO(wl_stats);
+ 
++static ssize_t max_hold_ms_show(struct kobject *kobj, struct kobj_attribute *attr,
++				char *buf)
++{
++	unsigned long flags;
++	u32 ms;
++
++	(void)kobj;
++	(void)attr;
++	spin_lock_irqsave(&g_opt4_lock, flags);
++	ms = g_wl_st.max_hold_ms;
++	spin_unlock_irqrestore(&g_opt4_lock, flags);
++	return sysfs_emit(buf, "%u\n", ms);
++}
++
+ static ssize_t max_hold_ms_store(struct kobject *kobj, struct kobj_attribute *attr,
+ 				 const char *buf, size_t count)
+ {
+@@ -337,7 +413,7 @@ static ssize_t max_hold_ms_store(struct kobject *kobj, struct kobj_attribute *at
+ 	spin_unlock_irqrestore(&g_opt4_lock, flags);
+ 	return count;
+ }
+-static struct kobj_attribute wl_max_hold_attr = __ATTR_WO(max_hold_ms);
++static struct kobj_attribute wl_max_hold_attr = __ATTR_RW(max_hold_ms);
+ 
+ static ssize_t add_blocklist_store(struct kobject *kobj, struct kobj_attribute *attr,
+ 				   const char *buf, size_t count)
+@@ -373,7 +449,12 @@ static struct kobject *g_wl_kobj;
+ 
+ static int __init dijun_opt4_engine_init(void)
+ {
++	unsigned long flags;
++
++	spin_lock_irqsave(&g_opt4_lock, flags);
++	dijun_wl_clamp_init(&g_wl_clamp);
+ 	dijun_wl_blocker_init(&g_wl_st);
++	spin_unlock_irqrestore(&g_opt4_lock, flags);
+ 
+ 	g_opt4_kobj = kobject_create_and_add("dijun_opt4_guard", kernel_kobj);
+ 	if (g_opt4_kobj)
+diff --git a/drivers/android/dijun_opt4_security_core.h b/drivers/android/dijun_opt4_security_core.h
+index 9c04f43..5a32ed7 100644
+--- a/drivers/android/dijun_opt4_security_core.h
++++ b/drivers/android/dijun_opt4_security_core.h
+@@ -392,8 +392,10 @@ static inline bool dijun_wl_list_match(const char list[DIJUN_WL_MAX_ENTRIES][DIJ
+ static inline void dijun_wl_blocker_init(struct dijun_wakelock_blocker *wb)
+ {
+ 	static const char * const default_wl[] = {
+-		"dw_wdt*", "alarmtimer*", "e1ac0000.dwc3*", "usb_udc_guard*",
+-		"dijun_pd_jeita*", "PowerManager*", "ril_bridge*", "SidecarAudio*",
++		"dw_wdt*", "alarmtimer*", "e1ac0000.dwc3*", "e1ac0000.xr_usb*",
++		"e0001000.spmi*", "e0008000.dw_apb_rtc*", "usb_udc_guard*",
++		"dijun_pd_jeita*", "PowerManager*", "OHOS.RunningLock.*",
++		"ril_bridge*", "SidecarAudio*",
+ 	};
+ 	static const char * const default_bl[] = {
+ 		"qcom_rx_wakelock", "wlan_ipa_ws", "IPA_WS",
+@@ -442,4 +444,202 @@ static inline int dijun_wl_evaluate(struct dijun_wakelock_blocker *wb,
+ 	return DIJUN_WL_ACT_PASSTHROUGH;
+ }
+ 
++/* ============================================================================
++ * 3. Synthetic 30s Clamp Tracker (Zero-Alloc Fixed-Pool Hash Table)
++ * ============================================================================
++ * Tracks (ws, orig_timer_expires, synth_expires) when __pm_stay_awake()
++ * installs a synthetic max_hold_ms clamp so a subsequent pm_wakeup_ws_event()
++ * can safely shrink ws->timer back to max(orig_timer_expires, req_expires)
++ * instead of suffering 60x timer amplification (e.g. 500ms -> 30s).
++ */
++#define DIJUN_WL_CLAMP_BUCKETS          256U
++#define DIJUN_WL_CLAMP_SLOTS            512U
++
++struct dijun_wl_clamp_node {
++	const void    *ws;
++	unsigned long  orig_expires;
++	unsigned long  synth_expires;
++	u16            next; /* 1-based node index; 0 == empty */
++};
++
++struct dijun_wl_clamp_table {
++	bool inited;
++	u16  free_head; /* 1-based node index; 0 == pool exhausted */
++	u32  active_count;
++	u32  peak_count;
++	u64  shrunk_total;
++	u64  overflow_total;
++	u16  buckets[DIJUN_WL_CLAMP_BUCKETS];
++	struct dijun_wl_clamp_node nodes[DIJUN_WL_CLAMP_SLOTS];
++};
++
++static inline bool dijun_wl_time_after(unsigned long a, unsigned long b)
++{
++	return (long)(b - a) < 0;
++}
++
++static inline u32 dijun_wl_clamp_bucket(const void *ws)
++{
++	u64 k = (u64)(uintptr_t)ws;
++
++	k ^= k >> 33;
++	k *= 0x9e3779b97f4a7c15ULL;
++	return (u32)(k >> 56) & (DIJUN_WL_CLAMP_BUCKETS - 1U);
++}
++
++static inline void dijun_wl_clamp_init(struct dijun_wl_clamp_table *tbl)
++{
++	u32 i;
++
++	if (!tbl)
++		return;
++	memset(tbl, 0, sizeof(*tbl));
++	for (i = 0; i < DIJUN_WL_CLAMP_SLOTS; i++)
++		tbl->nodes[i].next = (i + 1U < DIJUN_WL_CLAMP_SLOTS) ?
++				     (u16)(i + 2U) : 0U;
++	tbl->free_head = 1U;
++	tbl->inited = true;
++}
++
++static inline bool dijun_wl_clamp_record(struct dijun_wl_clamp_table *tbl,
++					 const void *ws,
++					 unsigned long orig_expires,
++					 unsigned long synth_expires)
++{
++	u32 b;
++	u16 idx;
++
++	if (!tbl || !tbl->inited || !ws)
++		return false;
++
++	b = dijun_wl_clamp_bucket(ws);
++	for (idx = tbl->buckets[b]; idx >= 1U && idx <= DIJUN_WL_CLAMP_SLOTS;
++	     idx = tbl->nodes[idx - 1U].next) {
++		if (tbl->nodes[idx - 1U].ws == ws) {
++			/*
++			 * Already clamped: preserve original pre-clamp expiry
++			 * so repeated __pm_stay_awake() calls cannot overwrite
++			 * orig_expires with a longer synthetic clamp, while
++			 * still capping orig_expires if max_hold_ms was lowered.
++			 */
++			if (tbl->nodes[idx - 1U].orig_expires &&
++			    dijun_wl_time_after(tbl->nodes[idx - 1U].orig_expires,
++						synth_expires))
++				tbl->nodes[idx - 1U].orig_expires = synth_expires;
++			tbl->nodes[idx - 1U].synth_expires = synth_expires;
++			return true;
++		}
++	}
++
++	idx = tbl->free_head;
++	if (idx < 1U || idx > DIJUN_WL_CLAMP_SLOTS) {
++		tbl->overflow_total++;
++		return false;
++	}
++
++	tbl->free_head = tbl->nodes[idx - 1U].next;
++	tbl->nodes[idx - 1U].ws = ws;
++	tbl->nodes[idx - 1U].orig_expires = orig_expires;
++	tbl->nodes[idx - 1U].synth_expires = synth_expires;
++	tbl->nodes[idx - 1U].next = tbl->buckets[b];
++	tbl->buckets[b] = idx;
++	tbl->active_count++;
++	if (tbl->active_count > tbl->peak_count)
++		tbl->peak_count = tbl->active_count;
++	return true;
++}
++
++static inline unsigned long
++dijun_wl_clamp_shrink_target(unsigned long now,
++			     unsigned long req_expires,
++			     unsigned long orig_expires)
++{
++	if (orig_expires != 0UL &&
++	    dijun_wl_time_after(orig_expires, now) &&
++	    dijun_wl_time_after(orig_expires, req_expires))
++		return orig_expires;
++	return req_expires;
++}
++
++static inline bool
++dijun_wl_clamp_shrink_if_clamped(struct dijun_wl_clamp_table *tbl,
++				 const void *ws,
++				 unsigned long now,
++				 unsigned long req_expires,
++				 unsigned long *target_expires)
++{
++	u32 b;
++	u16 prev = 0U;
++	u16 idx;
++
++	if (target_expires)
++		*target_expires = req_expires;
++	if (!tbl || !tbl->inited || !ws || !target_expires)
++		return false;
++
++	b = dijun_wl_clamp_bucket(ws);
++	for (idx = tbl->buckets[b]; idx >= 1U && idx <= DIJUN_WL_CLAMP_SLOTS;
++	     prev = idx, idx = tbl->nodes[idx - 1U].next) {
++		if (tbl->nodes[idx - 1U].ws == ws) {
++			unsigned long orig = tbl->nodes[idx - 1U].orig_expires;
++			unsigned long synth = tbl->nodes[idx - 1U].synth_expires;
++			unsigned long target;
++
++			if (prev == 0U)
++				tbl->buckets[b] = tbl->nodes[idx - 1U].next;
++			else if (prev <= DIJUN_WL_CLAMP_SLOTS)
++				tbl->nodes[prev - 1U].next = tbl->nodes[idx - 1U].next;
++
++			tbl->nodes[idx - 1U].ws = NULL;
++			tbl->nodes[idx - 1U].orig_expires = 0UL;
++			tbl->nodes[idx - 1U].synth_expires = 0UL;
++			tbl->nodes[idx - 1U].next = tbl->free_head;
++			tbl->free_head = idx;
++			if (tbl->active_count > 0U)
++				tbl->active_count--;
++
++			target = dijun_wl_clamp_shrink_target(now, req_expires, orig);
++			if (!target)
++				target = 1UL;
++			if (dijun_wl_time_after(synth, target))
++				tbl->shrunk_total++;
++			*target_expires = target;
++			return true;
++		}
++	}
++
++	return false;
++}
++
++static inline void dijun_wl_clamp_clear(struct dijun_wl_clamp_table *tbl,
++					const void *ws)
++{
++	u32 b;
++	u16 prev = 0U;
++	u16 idx;
++
++	if (!tbl || !tbl->inited || !ws)
++		return;
++
++	b = dijun_wl_clamp_bucket(ws);
++	for (idx = tbl->buckets[b]; idx >= 1U && idx <= DIJUN_WL_CLAMP_SLOTS;
++	     prev = idx, idx = tbl->nodes[idx - 1U].next) {
++		if (tbl->nodes[idx - 1U].ws == ws) {
++			if (prev == 0U)
++				tbl->buckets[b] = tbl->nodes[idx - 1U].next;
++			else if (prev <= DIJUN_WL_CLAMP_SLOTS)
++				tbl->nodes[prev - 1U].next = tbl->nodes[idx - 1U].next;
++
++			tbl->nodes[idx - 1U].ws = NULL;
++			tbl->nodes[idx - 1U].orig_expires = 0UL;
++			tbl->nodes[idx - 1U].synth_expires = 0UL;
++			tbl->nodes[idx - 1U].next = tbl->free_head;
++			tbl->free_head = idx;
++			if (tbl->active_count > 0U)
++				tbl->active_count--;
++			return;
++		}
++	}
++}
++
+ #endif /* __DIJUN_OPT4_SECURITY_CORE_H__ */
+diff --git a/drivers/base/power/wakeup.c b/drivers/base/power/wakeup.c
+index b2d815e..22e195d 100644
+--- a/drivers/base/power/wakeup.c
++++ b/drivers/base/power/wakeup.c
+@@ -161,6 +161,7 @@ static void wakeup_source_destroy(struct wakeup_source *ws)
+ 		return;
+ 
+ 	__pm_relax(ws);
++	dijun_opt4_wakelock_clear_clamp(ws);
+ 	wakeup_source_record(ws);
+ 	wakeup_source_free(ws);
+ }
+@@ -621,15 +622,21 @@ void __pm_stay_awake(struct wakeup_source *ws)
+ 		}
+ 		wakeup_source_report_event(ws, false);
+ 		if (wl_act == 1 && eff_ms > 0) {
++			unsigned long orig = ws->timer_expires;
+ 			unsigned long exp = jiffies + msecs_to_jiffies(eff_ms);
++
+ 			if (!exp)
+ 				exp = 1;
++			if (orig && time_after_eq(orig, exp))
++				orig = exp;
++			dijun_opt4_wakelock_record_clamp(ws, orig, exp);
+ 			mod_timer(&ws->timer, exp);
+ 			ws->timer_expires = exp;
+ 			spin_unlock_irqrestore(&ws->lock, flags);
+ 			return;
+ 		}
+ 	}
++	dijun_opt4_wakelock_clear_clamp(ws);
+ 	timer_delete(&ws->timer);
+ 	ws->timer_expires = 0;
+ 
+@@ -712,6 +719,7 @@ static void wakeup_source_deactivate(struct wakeup_source *ws)
+ 	ws->last_time = now;
+ 	timer_delete(&ws->timer);
+ 	ws->timer_expires = 0;
++	dijun_opt4_wakelock_clear_clamp(ws);
+ 
+ 	if (ws->autosleep_enabled)
+ 		update_prevent_sleep_time(ws, now);
+@@ -833,13 +841,23 @@ void pm_wakeup_ws_event(struct wakeup_source *ws, unsigned int msec, bool hard)
+ 		goto unlock;
+ 	}
+ 
+-	expires = jiffies + msecs_to_jiffies(msec);
+-	if (!expires)
+-		expires = 1;
+-
+-	if (!ws->timer_expires || time_after(expires, ws->timer_expires)) {
+-		mod_timer(&ws->timer, expires);
+-		ws->timer_expires = expires;
++	{
++		unsigned long now = jiffies;
++		unsigned long target;
++
++		expires = now + msecs_to_jiffies(msec);
++		if (!expires)
++			expires = 1;
++
++		if (dijun_opt4_wakelock_shrink_if_clamped(ws, now, expires,
++							  &target)) {
++			mod_timer(&ws->timer, target);
++			ws->timer_expires = target;
++		} else if (!ws->timer_expires ||
++			   time_after(expires, ws->timer_expires)) {
++			mod_timer(&ws->timer, expires);
++			ws->timer_expires = expires;
++		}
+ 	}
+ 
+  unlock:
+diff --git a/include/linux/dijun_opt4_engine.h b/include/linux/dijun_opt4_engine.h
+index ba7e315..0ea80d4 100644
+--- a/include/linux/dijun_opt4_engine.h
++++ b/include/linux/dijun_opt4_engine.h
+@@ -9,12 +9,21 @@
+ #include <linux/types.h>
+ 
+ struct bio;
++struct wakeup_source;
+ 
+ #ifdef CONFIG_DIJUN_OPT4_SECURITY_ENGINE
+ 
+ bool dijun_opt4_bbg_deny_bio(struct bio *bio);
+ int dijun_opt4_wakelock_eval(const char *ws_name, unsigned int req_msec,
+ 			     unsigned int *eff_msec);
++void dijun_opt4_wakelock_record_clamp(const struct wakeup_source *ws,
++				      unsigned long orig_expires,
++				      unsigned long synth_expires);
++bool dijun_opt4_wakelock_shrink_if_clamped(const struct wakeup_source *ws,
++					   unsigned long now,
++					   unsigned long req_expires,
++					   unsigned long *target_expires);
++void dijun_opt4_wakelock_clear_clamp(const struct wakeup_source *ws);
+ 
+ #else
+ 
+@@ -30,6 +39,26 @@ static inline int dijun_opt4_wakelock_eval(const char *ws_name,
+ 	return 0;
+ }
+ 
++static inline void dijun_opt4_wakelock_record_clamp(const struct wakeup_source *ws,
++						    unsigned long orig_expires,
++						    unsigned long synth_expires)
++{
++}
++
++static inline bool dijun_opt4_wakelock_shrink_if_clamped(const struct wakeup_source *ws,
++							 unsigned long now,
++							 unsigned long req_expires,
++							 unsigned long *target_expires)
++{
++	if (target_expires)
++		*target_expires = req_expires;
++	return false;
++}
++
++static inline void dijun_opt4_wakelock_clear_clamp(const struct wakeup_source *ws)
++{
++}
++
+ #endif /* CONFIG_DIJUN_OPT4_SECURITY_ENGINE */
+ 
+ #endif /* _LINUX_DIJUN_OPT4_ENGINE_H */

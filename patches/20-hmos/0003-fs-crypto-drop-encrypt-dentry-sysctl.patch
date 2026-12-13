@@ -1,0 +1,129 @@
+diff --git a/fs/crypto/Makefile b/fs/crypto/Makefile
+index 652c7180e..64dc53d52 100644
+--- a/fs/crypto/Makefile
++++ b/fs/crypto/Makefile
+@@ -2,6 +2,7 @@
+ obj-$(CONFIG_FS_ENCRYPTION)	+= fscrypto.o
+ 
+ fscrypto-y := crypto.o \
++	      drop_encrypt_dentry.o \
+ 	      fname.o \
+ 	      hkdf.o \
+ 	      hooks.o \
+diff --git a/fs/crypto/drop_encrypt_dentry.c b/fs/crypto/drop_encrypt_dentry.c
+new file mode 100644
+index 000000000..d583dd6b6
+--- /dev/null
++++ b/fs/crypto/drop_encrypt_dentry.c
+@@ -0,0 +1,111 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * HarmonyOS NEXT /proc/sys/vm/drop_encrypt_dentry targeted dcache and
++ * locked-inode pagecache eviction for fscrypt-enabled filesystems.
++ *
++ * Implements the donor 207.0.0.115 proc_drop_caches_file contract
++ * (system_common.cil:461) without altering struct inode, struct dentry,
++ * struct super_block, or any exported KMI symbol signature.
++ */
++
++#include <linux/dcache.h>
++#include <linux/fs.h>
++#include <linux/init.h>
++#include <linux/kernel.h>
++#include <linux/mm.h>
++#include <linux/pagemap.h>
++#include <linux/sched.h>
++#include <linux/spinlock.h>
++#include <linux/swap.h>
++#include <linux/sysctl.h>
++
++#include "fscrypt_private.h"
++
++static int sysctl_drop_encrypt_dentry;
++
++static bool fscrypt_inode_is_locked(const struct inode *inode)
++{
++	const struct fscrypt_inode_info *ci = fscrypt_get_inode_info(inode);
++
++	if (!ci)
++		return true;
++	if (ci->ci_master_key && !READ_ONCE(ci->ci_master_key->mk_present))
++		return true;
++	return false;
++}
++
++static void drop_encrypt_dentry_sb(struct super_block *sb, void *arg)
++{
++	struct inode *inode, *toput_inode = NULL;
++
++	(void)arg;
++	if (!sb->s_cop)
++		return;
++
++	shrink_dcache_sb(sb);
++
++	spin_lock(&sb->s_inode_list_lock);
++	list_for_each_entry(inode, &sb->s_inodes, i_sb_list) {
++		spin_lock(&inode->i_lock);
++		if ((inode->i_state & (I_FREEING | I_WILL_FREE | I_NEW)) ||
++		    !S_ISREG(inode->i_mode) ||
++		    !IS_ENCRYPTED(inode) ||
++		    !fscrypt_inode_is_locked(inode) ||
++		    (mapping_empty(&inode->i_data) && !need_resched())) {
++			spin_unlock(&inode->i_lock);
++			continue;
++		}
++		__iget(inode);
++		spin_unlock(&inode->i_lock);
++		spin_unlock(&sb->s_inode_list_lock);
++
++		invalidate_mapping_pages(&inode->i_data, 0, -1);
++		iput(toput_inode);
++		toput_inode = inode;
++
++		cond_resched();
++		spin_lock(&sb->s_inode_list_lock);
++	}
++	spin_unlock(&sb->s_inode_list_lock);
++	iput(toput_inode);
++}
++
++static int proc_drop_encrypt_dentry(const struct ctl_table *table, int write,
++				    void *buffer, size_t *length, loff_t *ppos)
++{
++	int val = READ_ONCE(sysctl_drop_encrypt_dentry);
++	struct ctl_table tmp = *table;
++	int ret;
++
++	tmp.data = &val;
++	ret = proc_dointvec_minmax(&tmp, write, buffer, length, ppos);
++	if (ret)
++		return ret;
++
++	if (write) {
++		WRITE_ONCE(sysctl_drop_encrypt_dentry, val);
++		if (val > 0) {
++			lru_add_drain_all();
++			iterate_supers(drop_encrypt_dentry_sb, NULL);
++		}
++	}
++	return 0;
++}
++
++static const struct ctl_table fscrypt_vm_sysctl_table[] = {
++	{
++		.procname	= "drop_encrypt_dentry",
++		.data		= &sysctl_drop_encrypt_dentry,
++		.maxlen		= sizeof(int),
++		.mode		= 0644,
++		.proc_handler	= proc_drop_encrypt_dentry,
++		.extra1		= SYSCTL_ZERO,
++	},
++};
++
++static int __init init_fscrypt_vm_sysctls(void)
++{
++	register_sysctl_init("vm", fscrypt_vm_sysctl_table);
++	return 0;
++}
++fs_initcall(init_fscrypt_vm_sysctls);

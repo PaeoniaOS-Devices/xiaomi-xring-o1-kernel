@@ -8,7 +8,7 @@
 #   - hmos-opt4 : HarmonyOS NEXT 专属增强内核（main 分支可用）
 #
 # 用法：
-#   CLANG_BIN=<llvmc/bin> RUSTC=<rustc> RUST_LIB_SRC=<rustlib/src/rust/library> \
+#   CLANG_BIN=<llvm/bin> RUSTC=<rustc> RUST_LIB_SRC=<rustlib/src/rust/library> \
 #   BINDGEN=<bindgen> scripts/build-kernel.sh \
 #     --source <clean aosp 6.18 tree copy> --out <build dir> \
 #     [--profile stock-abi|os4-ultra|hmos-opt4] \
@@ -97,7 +97,7 @@ case "$PROFILE" in
             exit 2
         }
         PATCH_DIRS+=("$ROOT/patches/00-upstream-lts" "$ROOT/patches/10-xring-opt")
-        FRAGMENTS+=("$ROOT/configs/6.18/fragments/os4-ultra-v331.config")
+        FRAGMENTS+=("$ROOT/configs/6.18/fragments/os4-ultra-v331.config" "$ROOT/configs/6.18/fragments/k1-bbml2-docker-podman.config")
         if [ "$DEFAULT_WL" -eq 1 ]; then
             WHITELIST="$ROOT/configs/6.18/ksym-whitelist-os4-ultra.txt"
         fi
@@ -109,7 +109,7 @@ case "$PROFILE" in
             exit 2
         }
         PATCH_DIRS+=("$ROOT/patches/00-upstream-lts" "$ROOT/patches/10-xring-opt" "$ROOT/patches/20-hmos")
-        FRAGMENTS+=("$ROOT/configs/6.18/fragments/os4-ultra-v331.config" "$ROOT/configs/6.18/fragments/hmos-opt4-v331.config")
+        FRAGMENTS+=("$ROOT/configs/6.18/fragments/os4-ultra-v331.config" "$ROOT/configs/6.18/fragments/k1-bbml2-docker-podman.config" "$ROOT/configs/6.18/fragments/hmos-opt4-v331.config")
         if [ "$DEFAULT_WL" -eq 1 ]; then
             WHITELIST="$ROOT/configs/6.18/ksym-whitelist-hmos-opt4.txt"
         fi

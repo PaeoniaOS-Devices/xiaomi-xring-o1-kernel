@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: GPL-2.0
+ccflags-y += -I$(src) -g0 -ffile-prefix-map=$(src)=. -fno-ident -DCONFIG_SHARE_FS_MODULE=1
+
+obj-m += sharefs.o
+sharefs-y := dentry.o file.o inode.o main.o super.o lookup.o authentication.o config.o

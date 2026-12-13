@@ -1,0 +1,44 @@
+diff --git a/security/selinux/include/classmap.h b/security/selinux/include/classmap.h
+index 3ec851427..73e59bb46 100644
+--- a/security/selinux/include/classmap.h
++++ b/security/selinux/include/classmap.h
+@@ -181,6 +181,39 @@ const struct security_class_mapping secclass_map[] = {
+ 	{ "user_namespace", { "create", NULL } },
+ 	{ "memfd_file",
+ 	  { COMMON_FILE_PERMS, "execute_no_trans", "entrypoint", NULL } },
++	/*
++	 * HarmonyOS NEXT 7.0 (donor 207.0.0.115 policy.31) 15 native security
++	 * object classes appended at the tail so existing upstream SECCLASS_*
++	 * indices remain 100% unchanged and KMI symbol CRCs have zero drift.
++	 */
++	{ "parameter_service", { "set", NULL } },
++	{ "samgr_class",
++	  { "add", "add_remote", "get", "get_remote", "list", NULL } },
++	{ "hdf_devmgr_class", { "add", "get", "list", NULL } },
++	{ "vsock_host_socket", { COMMON_SOCK_PERMS, NULL } },
++	{ "xpm",
++	  { "exec_no_sign", "exec_anon_mem", "exec_in_jitfort",
++	    "exec_allow_debug_id", "exec_allow_sa_plugin",
++	    "exec_allow_release_ownerid", "exec_allow_debug_ownerid", NULL } },
++	{ "hideaddr",
++	  { "hide_exec_anon_mem", "hide_exec_anon_mem_debug", NULL } },
++	{ "code_sign", { "add_cert_chain", "remove_cert_chain", NULL } },
++	{ "hmpsf",
++	  { "map_create", "map_read", "map_write", "module_load", "module_run",
++	    NULL } },
++	{ "hmprobe", { "event_open", "event_attach", NULL } },
++	{ "ced", { "container_escape_check", NULL } },
++	{ "jit_memory", { "exec_mem_ctrl", NULL } },
++	{ "hmcap",
++	  { "supervsable", "pid_mem_read", "pid_mem_write", "code_protect",
++	    "audio_rec_mem_map", "exec_non_lsyscall", "prelink_bypass",
++	    "devmem_isolation", "deep_sleep_snap", NULL } },
++	{ "dmaheap", { "iris_heap", NULL } },
++	{ "perfgenius_interface",
++	  { "perfCmdHandle", "perfEvent", "perfRelease", "perfRequest",
++	    "perfScenario", "perfSetMode", "perfSetScenario",
++	    "registerPerfCallback", "unregisterPerfCallback", NULL } },
++	{ "perfgenius_resid", { "ac_fan", "resid_else", NULL } },
+ 	/* last one */ { NULL, {} }
+ };
+ 

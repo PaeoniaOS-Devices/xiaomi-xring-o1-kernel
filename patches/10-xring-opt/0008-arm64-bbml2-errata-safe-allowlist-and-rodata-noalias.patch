@@ -1,0 +1,148 @@
+diff --git a/arch/arm64/Kconfig b/arch/arm64/Kconfig
+index e23acc3..d5f666e 100644
+--- a/arch/arm64/Kconfig
++++ b/arch/arm64/Kconfig
+@@ -1777,6 +1777,21 @@ config ARM64_SW_TTBR0_PAN
+ 	  zeroed area and reserved ASID. The user access routines
+ 	  restore the valid TTBR0_EL1 temporarily.
+ 
++config ARM64_RODATA_FULL_DEFAULT_ENABLED
++	bool "Apply strict read-only permissions to linear map aliases by default"
++	default y
++	help
++	  When enabled, rodata_full defaults to true (equivalent to rodata=on),
++	  which forces 4KB PTE mappings across the entire linear map on CPUs
++	  without errata-free BBML2_NOABORT/BBML3 support (e.g. Cortex-X925
++	  r0p0/r0p1 affected by Arm erratum #3056274).
++
++	  Disabling this option sets the default to rodata=noalias while keeping
++	  CONFIG_STRICT_KERNEL_RWX, CONFIG_STRICT_MODULE_RWX, and read-only
++	  kernel text linear alias protection enabled, restoring 1GB/2MB block
++	  mappings across the linear map with zero BBML2 livelock risk and zero
++	  KMI ABI drift. Can still be overridden at boot via rodata=on/noalias.
++
+ config ARM64_TAGGED_ADDR_ABI
+ 	bool "Enable the tagged user addresses syscall ABI"
+ 	default y
+diff --git a/arch/arm64/include/asm/cputype.h b/arch/arm64/include/asm/cputype.h
+index 78dc731..2cb7b1c 100644
+--- a/arch/arm64/include/asm/cputype.h
++++ b/arch/arm64/include/asm/cputype.h
+@@ -82,6 +82,7 @@
+ #define ARM_CPU_PART_CORTEX_X1		0xD44
+ #define ARM_CPU_PART_CORTEX_A510	0xD46
+ #define ARM_CPU_PART_CORTEX_A520	0xD80
++#define ARM_CPU_PART_CORTEX_A520AE	0xD88
+ #define ARM_CPU_PART_CORTEX_A710	0xD47
+ #define ARM_CPU_PART_CORTEX_A715	0xD4D
+ #define ARM_CPU_PART_CORTEX_X2		0xD48
+@@ -98,6 +99,7 @@
+ #define ARM_CPU_PART_CORTEX_A725	0xD87
+ #define ARM_CPU_PART_CORTEX_A720AE	0xD89
+ #define ARM_CPU_PART_C1_ULTRA		0xD8C
++#define ARM_CPU_PART_C1_NANO		0xD8A
+ #define ARM_CPU_PART_NEOVERSE_N3	0xD8E
+ #define ARM_CPU_PART_C1_PRO		0xD8B
+ #define ARM_CPU_PART_C1_PREMIUM		0xD90
+@@ -176,6 +178,7 @@
+ #define MIDR_CORTEX_X1	MIDR_CPU_MODEL(ARM_CPU_IMP_ARM, ARM_CPU_PART_CORTEX_X1)
+ #define MIDR_CORTEX_A510 MIDR_CPU_MODEL(ARM_CPU_IMP_ARM, ARM_CPU_PART_CORTEX_A510)
+ #define MIDR_CORTEX_A520 MIDR_CPU_MODEL(ARM_CPU_IMP_ARM, ARM_CPU_PART_CORTEX_A520)
++#define MIDR_CORTEX_A520AE MIDR_CPU_MODEL(ARM_CPU_IMP_ARM, ARM_CPU_PART_CORTEX_A520AE)
+ #define MIDR_CORTEX_A710 MIDR_CPU_MODEL(ARM_CPU_IMP_ARM, ARM_CPU_PART_CORTEX_A710)
+ #define MIDR_CORTEX_A715 MIDR_CPU_MODEL(ARM_CPU_IMP_ARM, ARM_CPU_PART_CORTEX_A715)
+ #define MIDR_CORTEX_X2 MIDR_CPU_MODEL(ARM_CPU_IMP_ARM, ARM_CPU_PART_CORTEX_X2)
+@@ -192,6 +195,7 @@
+ #define MIDR_CORTEX_A725 MIDR_CPU_MODEL(ARM_CPU_IMP_ARM, ARM_CPU_PART_CORTEX_A725)
+ #define MIDR_CORTEX_A720AE MIDR_CPU_MODEL(ARM_CPU_IMP_ARM, ARM_CPU_PART_CORTEX_A720AE)
+ #define MIDR_C1_ULTRA MIDR_CPU_MODEL(ARM_CPU_IMP_ARM, ARM_CPU_PART_C1_ULTRA)
++#define MIDR_C1_NANO MIDR_CPU_MODEL(ARM_CPU_IMP_ARM, ARM_CPU_PART_C1_NANO)
+ #define MIDR_NEOVERSE_N3 MIDR_CPU_MODEL(ARM_CPU_IMP_ARM, ARM_CPU_PART_NEOVERSE_N3)
+ #define MIDR_C1_PRO MIDR_CPU_MODEL(ARM_CPU_IMP_ARM, ARM_CPU_PART_C1_PRO)
+ #define MIDR_C1_PREMIUM MIDR_CPU_MODEL(ARM_CPU_IMP_ARM, ARM_CPU_PART_C1_PREMIUM)
+diff --git a/arch/arm64/kernel/cpufeature.c b/arch/arm64/kernel/cpufeature.c
+index b1a56dd..634f433 100644
+--- a/arch/arm64/kernel/cpufeature.c
++++ b/arch/arm64/kernel/cpufeature.c
+@@ -2139,26 +2139,44 @@ bool cpu_supports_bbml2_noabort(void)
+ 	 * implementors attest to the fact that the implementation never raises
+ 	 * TLB conflict aborts for BBML2 mapping granularity changes.
+ 	 */
++	/*
++	 * Errata-safe BBML2_NOABORT / BBML3 allow-list synchronized with
++	 * mainline Linux commits a7ac604144, 879aca5119, c6ba16d815, and
++	 * 4f9280c8db:
++	 *
++	 * - Cortex-X4 removed due to open livelock erratum #3043263;
++	 * - Neoverse-V3/V3AE removed due to open livelock erratum #3053180;
++	 * - Cortex-X925 (r0p0/r0p1) excluded due to livelock erratum #3056274;
++	 * - Cortex-A520 (0xD80) kept excluded pending Arm SDEN attestation;
++	 * - Cortex-A725, Cortex-A520AE, Cortex-A715, Cortex-A720AE, Neoverse-N3,
++	 *   C1-Nano, C1-Pro, and C1-Ultra/Premium (>= r1p1, erratum #3683289)
++	 *   added per upstream Arm attestation.
++	 */
+ 	static const struct midr_range supports_bbml2_noabort_list[] = {
+-		MIDR_REV_RANGE(MIDR_CORTEX_X4, 0, 3, 0xf),
+-		MIDR_REV_RANGE(MIDR_NEOVERSE_V3, 0, 2, 0xf),
+-		MIDR_REV_RANGE(MIDR_NEOVERSE_V3AE, 0, 2, 0xf),
+ 		MIDR_ALL_VERSIONS(MIDR_NVIDIA_OLYMPUS),
+ 		MIDR_ALL_VERSIONS(MIDR_AMPERE1),
+ 		MIDR_ALL_VERSIONS(MIDR_AMPERE1A),
++		MIDR_ALL_VERSIONS(MIDR_CORTEX_A520AE),
++		MIDR_ALL_VERSIONS(MIDR_CORTEX_A715),
++		MIDR_ALL_VERSIONS(MIDR_CORTEX_A720AE),
++		MIDR_ALL_VERSIONS(MIDR_CORTEX_A725),
++		MIDR_ALL_VERSIONS(MIDR_NEOVERSE_N3),
++		MIDR_ALL_VERSIONS(MIDR_C1_NANO),
++		MIDR_ALL_VERSIONS(MIDR_C1_PRO),
++		/* Erratum 3683289 fixed in r1p1 */
++		MIDR_RANGE(MIDR_C1_ULTRA, 1, 1, 0xf, 0xf),
++		MIDR_RANGE(MIDR_C1_PREMIUM, 1, 1, 0xf, 0xf),
+ 		{}
+ 	};
++	u64 mmfr2 = __read_sysreg_by_encoding(SYS_ID_AA64MMFR2_EL1);
+ 
+-	/* Does our cpu guarantee to never raise TLB conflict aborts? */
+-	if (!is_midr_in_range_list(supports_bbml2_noabort_list))
+-		return false;
+-
+-	/*
+-	 * We currently ignore the ID_AA64MMFR2_EL1 register, and only care
+-	 * about whether the MIDR check passes.
+-	 */
++	/* Architectural BBML3 (ID_AA64MMFR2_EL1.BBM >= 3) guarantees no abort. */
++	if (cpuid_feature_extract_unsigned_field(mmfr2, ID_AA64MMFR2_EL1_BBM_SHIFT) >=
++	    ID_AA64MMFR2_EL1_BBM_3)
++		return true;
+ 
+-	return true;
++	/* Does our cpu guarantee to never raise TLB conflict aborts? */
++	return is_midr_in_range_list(supports_bbml2_noabort_list);
+ }
+ 
+ static bool has_bbml2_noabort(const struct arm64_cpu_capabilities *caps, int scope)
+diff --git a/arch/arm64/mm/pageattr.c b/arch/arm64/mm/pageattr.c
+index 3afa163..81e3a33 100644
+--- a/arch/arm64/mm/pageattr.c
++++ b/arch/arm64/mm/pageattr.c
+@@ -85,7 +85,7 @@ static const struct mm_walk_ops pageattr_ops = {
+ 	.pte_entry	= pageattr_pte_entry,
+ };
+ 
+-bool rodata_full __ro_after_init = true;
++bool rodata_full __ro_after_init = IS_ENABLED(CONFIG_ARM64_RODATA_FULL_DEFAULT_ENABLED);
+ 
+ bool can_set_direct_map(void)
+ {
+diff --git a/arch/arm64/tools/sysreg b/arch/arm64/tools/sysreg
+index 1c6cdf9..95d2747 100644
+--- a/arch/arm64/tools/sysreg
++++ b/arch/arm64/tools/sysreg
+@@ -2246,6 +2246,7 @@ UnsignedEnum	55:52	BBM
+ 	0b0000	0
+ 	0b0001	1
+ 	0b0010	2
++	0b0011	3
+ EndEnum
+ UnsignedEnum	51:48	TTL
+ 	0b0000	NI

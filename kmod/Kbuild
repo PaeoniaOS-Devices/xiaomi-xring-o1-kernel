@@ -4,8 +4,17 @@
 #   - .gnu.linkonce.this_module Size == 0x680 (1,664 B)
 #   - ARM64 GOT relocations (311 / 312) == 0 (strong externs only, zero __weak)
 
-ccflags-y += -ffile-prefix-map=$(src)=. -fno-ident
+ccflags-y += -g0 -ffile-prefix-map=$(src)=. -fno-ident
 
 obj-m += dijun_hmos_vip_bridge.o
 obj-m += dijun_rekernel_hmos.o
 obj-m += dijun_pps_smartfv_unlock.o
+obj-m += dijun_hmos_syscompat.o
+obj-m += dijun_wdt_pm_guard.o
+obj-m += dijun_hmos_xpm_codesign.o
+obj-m += dijun_hmos_net_mem_qos.o
+obj-m += dijun_hmos_sec_dlp.o
+obj-m += dijun_hmos_exagear.o
+obj-m += sharefs/
+obj-m += epfs/
+obj-m += hmdfs/

@@ -33,7 +33,9 @@ typedef uint64_t u64;
 
 #define DIJUN_REKERNEL_MAGIC          0x72U /* 'r' */
 #define DIJUN_REKERNEL_RING_CAP       64U
+#define DIJUN_REKERNEL_RING_MASK      (DIJUN_REKERNEL_RING_CAP - 1U)
 #define DIJUN_REKERNEL_COOLDOWN_SLOTS 32U
+#define DIJUN_REKERNEL_COOLDOWN_MASK  (DIJUN_REKERNEL_COOLDOWN_SLOTS - 1U)
 #define DIJUN_REKERNEL_DEFAULT_CD_NS  50000000ULL /* 50ms per-target storm dedup */
 #define DIJUN_REKERNEL_MIN_UNIT       22
 #define DIJUN_REKERNEL_MAX_UNIT       31
@@ -134,38 +136,55 @@ static inline int dijun_rekernel_record_txn(
 
 	/* Storm suppression: deduplicate repeat wakeups for same frozen target within cooldown */
 	if (c->cooldown_ns > 0ULL && !synthetic) {
-		for (i = 0; i < DIJUN_REKERNEL_COOLDOWN_SLOTS; i++) {
-			if (c->cd[i].target_pid == target_pid &&
-			    now_ns >= c->cd[i].last_ns &&
-			    (now_ns - c->cd[i].last_ns) < c->cooldown_ns) {
-				c->dedup_suppressed++;
-				return 0;
+		int match_idx = -1;
+
+		for (i = 0U; i < DIJUN_REKERNEL_COOLDOWN_SLOTS; i++) {
+			if (c->cd[i].target_pid == target_pid) {
+				if (now_ns >= c->cd[i].last_ns &&
+				    (now_ns - c->cd[i].last_ns) < c->cooldown_ns) {
+					c->dedup_suppressed++;
+					return 0;
+				}
+				if (match_idx < 0)
+					match_idx = (int)i;
 			}
 		}
-		c->cd[c->cd_next].target_pid = target_pid;
-		c->cd[c->cd_next].last_ns = now_ns;
-		c->cd_next = (c->cd_next + 1U) % DIJUN_REKERNEL_COOLDOWN_SLOTS;
+		if (match_idx >= 0) {
+			u32 slot = (u32)match_idx & DIJUN_REKERNEL_COOLDOWN_MASK;
+
+			c->cd[slot].last_ns = now_ns;
+		} else {
+			u32 slot = c->cd_next & DIJUN_REKERNEL_COOLDOWN_MASK;
+
+			c->cd[slot].target_pid = target_pid;
+			c->cd[slot].last_ns = now_ns;
+			c->cd_next = (slot + 1U) & DIJUN_REKERNEL_COOLDOWN_MASK;
+		}
 	}
 
 	if (c->count >= DIJUN_REKERNEL_RING_CAP) {
 		/* Drop oldest event to keep newest wakeup fresh, never block! */
-		c->tail = (c->tail + 1U) % DIJUN_REKERNEL_RING_CAP;
+		c->tail = (c->tail + 1U) & DIJUN_REKERNEL_RING_MASK;
 		c->count--;
 		c->ring_overflows++;
 	}
 
-	ev = &c->ring[c->head];
-	ev->caller_pid = caller_pid;
-	ev->caller_uid = caller_uid;
-	ev->target_pid = target_pid;
-	ev->target_uid = target_uid;
-	ev->node_debug_id = node_debug_id;
-	ev->flags = DIJUN_REKERNEL_FLAG_FROZEN |
-		    (is_async ? DIJUN_REKERNEL_FLAG_ONEWAY : 0U) |
-		    (synthetic ? DIJUN_REKERNEL_FLAG_SYNTHETIC : 0U);
-	ev->timestamp_ns = now_ns;
+	{
+		u32 head_idx = c->head & DIJUN_REKERNEL_RING_MASK;
 
-	c->head = (c->head + 1U) % DIJUN_REKERNEL_RING_CAP;
+		ev = &c->ring[head_idx];
+		ev->caller_pid = caller_pid;
+		ev->caller_uid = caller_uid;
+		ev->target_pid = target_pid;
+		ev->target_uid = target_uid;
+		ev->node_debug_id = node_debug_id;
+		ev->flags = DIJUN_REKERNEL_FLAG_FROZEN |
+			    (is_async ? DIJUN_REKERNEL_FLAG_ONEWAY : 0U) |
+			    (synthetic ? DIJUN_REKERNEL_FLAG_SYNTHETIC : 0U);
+		ev->timestamp_ns = now_ns;
+
+		c->head = (head_idx + 1U) & DIJUN_REKERNEL_RING_MASK;
+	}
 	c->count++;
 	c->events_emitted++;
 	if (is_async)
@@ -175,16 +194,46 @@ static inline int dijun_rekernel_record_txn(
 	return 1;
 }
 
+static inline bool dijun_rekernel_peek_event(
+	const struct dijun_rekernel_core *c,
+	struct dijun_rekernel_event *out)
+{
+	u32 tail_idx;
+
+	if (!c || !out || c->count == 0U)
+		return false;
+	tail_idx = c->tail & DIJUN_REKERNEL_RING_MASK;
+	*out = c->ring[tail_idx];
+	return true;
+}
+
 static inline bool dijun_rekernel_pop_event(
 	struct dijun_rekernel_core *c,
 	struct dijun_rekernel_event *out)
 {
+	u32 tail_idx;
+
 	if (!c || !out || c->count == 0U)
 		return false;
-	*out = c->ring[c->tail];
-	c->tail = (c->tail + 1U) % DIJUN_REKERNEL_RING_CAP;
+	tail_idx = c->tail & DIJUN_REKERNEL_RING_MASK;
+	*out = c->ring[tail_idx];
+	c->tail = (tail_idx + 1U) & DIJUN_REKERNEL_RING_MASK;
 	c->count--;
 	return true;
+}
+
+static inline void dijun_rekernel_push_front_event(
+	struct dijun_rekernel_core *c,
+	const struct dijun_rekernel_event *ev)
+{
+	u32 prev_idx;
+
+	if (!c || !ev || c->count >= DIJUN_REKERNEL_RING_CAP)
+		return;
+	prev_idx = (c->tail - 1U) & DIJUN_REKERNEL_RING_MASK;
+	c->ring[prev_idx] = *ev;
+	c->tail = prev_idx;
+	c->count++;
 }
 
 static inline int dijun_rekernel_format_nl_msg(

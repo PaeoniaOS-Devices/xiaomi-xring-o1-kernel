@@ -21,6 +21,8 @@
 #include <linux/sched.h>
 #include <linux/sched/jobctl.h>
 #include <linux/cgroup.h>
+#include <linux/capability.h>
+#include <linux/compat.h>
 #include <linux/cred.h>
 #include <linux/spinlock.h>
 #include <linux/workqueue.h>
@@ -125,11 +127,18 @@ static void dijun_rekernel_nl_send_event(const struct dijun_rekernel_event *ev)
 	}
 	memcpy(nlmsg_data(nlh), msg, (size_t)len + 1U);
 
-	if (netlink_unicast(g_nl_sock, skb, portid, MSG_DONTWAIT) >= 0) {
-		unsigned long flags;
-		spin_lock_irqsave(&g_rk_lock, flags);
-		g_nl_sent++;
-		spin_unlock_irqrestore(&g_rk_lock, flags);
+	{
+		int rc = netlink_unicast(g_nl_sock, skb, portid, MSG_DONTWAIT);
+
+		if (rc >= 0) {
+			unsigned long flags;
+			spin_lock_irqsave(&g_rk_lock, flags);
+			g_nl_sent++;
+			spin_unlock_irqrestore(&g_rk_lock, flags);
+		} else if (rc == -ECONNREFUSED) {
+			/* Clear dead listener portid so an unprivileged peer cannot reclaim it */
+			(void)cmpxchg(&g_nl_client_portid, portid, 0U);
+		}
 	}
 }
 
@@ -177,7 +186,7 @@ static void dijun_rekernel_binder_txn_vh(
 
 	(void)data;
 	(void)t;
-	if (!enable_radar)
+	if (!READ_ONCE(enable_radar))
 		return;
 
 	target = binder_th_task ? binder_th_task : binder_proc_task;
@@ -201,9 +210,13 @@ static void dijun_rekernel_binder_txn_vh(
 	now_ns = ktime_get_mono_fast_ns();
 
 	spin_lock_irqsave(&g_rk_lock, flags);
-	g_rk_core.enabled = enable_radar;
-	g_rk_core.report_async = report_async_txns;
-	g_rk_core.cooldown_ns = (u64)(cooldown_ms <= 5000U ? cooldown_ms : 5000U) * 1000000ULL;
+	{
+		unsigned int cd_now = READ_ONCE(cooldown_ms);
+
+		g_rk_core.enabled = READ_ONCE(enable_radar);
+		g_rk_core.report_async = READ_ONCE(report_async_txns);
+		g_rk_core.cooldown_ns = (u64)(cd_now <= 5000U ? cd_now : 5000U) * 1000000ULL;
+	}
 	g_dev_core.enabled = g_rk_core.enabled;
 	g_dev_core.report_async = g_rk_core.report_async;
 	g_dev_core.cooldown_ns = g_rk_core.cooldown_ns;
@@ -224,13 +237,26 @@ static void dijun_rekernel_binder_txn_vh(
 
 static void dijun_rekernel_nl_recv(struct sk_buff *skb)
 {
-	struct nlmsghdr *nlh;
+	u32 portid;
 
 	if (!skb || skb->len < nlmsg_total_size(0))
 		return;
-	nlh = nlmsg_hdr(skb);
-	if (nlh->nlmsg_pid != 0U)
-		WRITE_ONCE(g_nl_client_portid, nlh->nlmsg_pid);
+	if (!netlink_capable(skb, CAP_SYS_ADMIN) && !netlink_capable(skb, CAP_NET_ADMIN))
+		return;
+	portid = NETLINK_CB(skb).portid;
+	if (portid != 0U)
+		WRITE_ONCE(g_nl_client_portid, portid);
+}
+
+static bool dijun_rk_dev_pending(void)
+{
+	unsigned long flags;
+	bool pending;
+
+	spin_lock_irqsave(&g_rk_lock, flags);
+	pending = (g_dev_core.count > 0U);
+	spin_unlock_irqrestore(&g_rk_lock, flags);
+	return pending;
 }
 
 static ssize_t dijun_rk_dev_read(struct file *file, char __user *buf, size_t count, loff_t *ppos)
@@ -239,35 +265,52 @@ static ssize_t dijun_rk_dev_read(struct file *file, char __user *buf, size_t cou
 	char msg[DIJUN_REKERNEL_MSG_MAX];
 	unsigned long flags;
 	bool has_ev;
-	int len;
+	int len = 0;
+	int err = 0;
 
 	(void)ppos;
+	if (!buf)
+		return -EFAULT;
 	if (count < 64U)
 		return -EINVAL;
 
 	for (;;) {
 		spin_lock_irqsave(&g_rk_lock, flags);
-		has_ev = dijun_rekernel_pop_event(&g_dev_core, &ev);
-		if (has_ev)
-			g_dev_reads++;
+		has_ev = dijun_rekernel_peek_event(&g_dev_core, &ev);
+		if (has_ev) {
+			len = dijun_rekernel_format_nl_msg(&ev, msg, sizeof(msg));
+			if (len <= 0 || len >= (int)sizeof(msg)) {
+				err = -EIO;
+			} else if ((size_t)len + 1U > count) {
+				err = -EINVAL;
+			} else {
+				(void)dijun_rekernel_pop_event(&g_dev_core, &ev);
+			}
+		}
 		spin_unlock_irqrestore(&g_rk_lock, flags);
 
+		if (err != 0)
+			return err;
 		if (has_ev)
 			break;
 		if (file->f_flags & O_NONBLOCK)
 			return -EAGAIN;
-		if (wait_event_interruptible(g_dev_waitq, READ_ONCE(g_dev_core.count) > 0U))
+		if (wait_event_interruptible(g_dev_waitq, dijun_rk_dev_pending()))
 			return -ERESTARTSYS;
 	}
 
-	len = dijun_rekernel_format_nl_msg(&ev, msg, sizeof(msg));
-	if (len <= 0 || len >= (int)sizeof(msg))
-		return -EIO;
-	if ((size_t)len + 1U > count)
-		return -EINVAL;
 	msg[len] = '\n';
-	if (copy_to_user(buf, msg, (size_t)len + 1U))
+	if (copy_to_user(buf, msg, (size_t)len + 1U)) {
+		spin_lock_irqsave(&g_rk_lock, flags);
+		dijun_rekernel_push_front_event(&g_dev_core, &ev);
+		spin_unlock_irqrestore(&g_rk_lock, flags);
+		wake_up_interruptible(&g_dev_waitq);
 		return -EFAULT;
+	}
+
+	spin_lock_irqsave(&g_rk_lock, flags);
+	g_dev_reads++;
+	spin_unlock_irqrestore(&g_rk_lock, flags);
 	return (ssize_t)len + 1;
 }
 
@@ -276,7 +319,7 @@ static __poll_t dijun_rk_dev_poll(struct file *file, poll_table *wait)
 	__poll_t mask = 0;
 
 	poll_wait(file, &g_dev_waitq, wait);
-	if (READ_ONCE(g_dev_core.count) > 0U)
+	if (dijun_rk_dev_pending())
 		mask |= EPOLLIN | EPOLLRDNORM;
 	return mask;
 }
@@ -287,13 +330,13 @@ static long dijun_rk_dev_ioctl(struct file *file, unsigned int cmd, unsigned lon
 	unsigned long flags;
 
 	(void)file;
-	if (!uarg)
-		return -EINVAL;
 
 	switch (cmd) {
 	case DIJUN_REKERNEL_IOC_GET_STATS: {
 		struct dijun_rekernel_stats st;
 
+		if (!uarg)
+			return -EFAULT;
 		memset(&st, 0, sizeof(st));
 		spin_lock_irqsave(&g_rk_lock, flags);
 		st.events_emitted = g_rk_core.events_emitted;
@@ -305,9 +348,9 @@ static long dijun_rk_dev_ioctl(struct file *file, unsigned int cmd, unsigned lon
 		st.dev_read_count = g_dev_reads;
 		st.ring_pending = g_dev_core.count;
 		st.netlink_unit = g_nl_unit;
-		st.enabled = enable_radar ? 1U : 0U;
-		st.report_async = report_async_txns ? 1U : 0U;
-		st.cooldown_ms = cooldown_ms;
+		st.enabled = READ_ONCE(enable_radar) ? 1U : 0U;
+		st.report_async = READ_ONCE(report_async_txns) ? 1U : 0U;
+		st.cooldown_ms = READ_ONCE(cooldown_ms);
 		spin_unlock_irqrestore(&g_rk_lock, flags);
 
 		if (copy_to_user(uarg, &st, sizeof(st)))
@@ -317,12 +360,16 @@ static long dijun_rk_dev_ioctl(struct file *file, unsigned int cmd, unsigned lon
 	case DIJUN_REKERNEL_IOC_SET_COOLDOWN: {
 		u32 cd = 0U;
 
+		if (!capable(CAP_SYS_ADMIN))
+			return -EPERM;
+		if (!uarg)
+			return -EFAULT;
 		if (copy_from_user(&cd, uarg, sizeof(cd)))
 			return -EFAULT;
 		if (cd > 5000U)
 			return -EINVAL;
 		spin_lock_irqsave(&g_rk_lock, flags);
-		cooldown_ms = cd;
+		WRITE_ONCE(cooldown_ms, cd);
 		g_rk_core.cooldown_ns = (u64)cd * 1000000ULL;
 		g_dev_core.cooldown_ns = g_rk_core.cooldown_ns;
 		spin_unlock_irqrestore(&g_rk_lock, flags);
@@ -330,15 +377,25 @@ static long dijun_rk_dev_ioctl(struct file *file, unsigned int cmd, unsigned lon
 	}
 	case DIJUN_REKERNEL_IOC_INJECT_PROBE: {
 		struct dijun_rekernel_event ev;
+		unsigned int cd_now;
 		u64 now_ns;
 		int q1, q2;
 
 		if (!capable(CAP_SYS_ADMIN))
 			return -EPERM;
+		if (!uarg)
+			return -EFAULT;
 		if (copy_from_user(&ev, uarg, sizeof(ev)))
 			return -EFAULT;
 		now_ns = ktime_get_mono_fast_ns();
+		cd_now = READ_ONCE(cooldown_ms);
 		spin_lock_irqsave(&g_rk_lock, flags);
+		g_rk_core.enabled = READ_ONCE(enable_radar);
+		g_rk_core.report_async = READ_ONCE(report_async_txns);
+		g_rk_core.cooldown_ns = (u64)(cd_now <= 5000U ? cd_now : 5000U) * 1000000ULL;
+		g_dev_core.enabled = g_rk_core.enabled;
+		g_dev_core.report_async = g_rk_core.report_async;
+		g_dev_core.cooldown_ns = g_rk_core.cooldown_ns;
 		q1 = dijun_rekernel_record_txn(
 			&g_rk_core, ev.caller_pid, ev.caller_uid, ev.target_pid, ev.target_uid,
 			ev.node_debug_id, (ev.flags & DIJUN_REKERNEL_FLAG_ONEWAY) != 0U,
@@ -359,12 +416,21 @@ static long dijun_rk_dev_ioctl(struct file *file, unsigned int cmd, unsigned lon
 	}
 }
 
+#ifdef CONFIG_COMPAT
+static long dijun_rk_dev_compat_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
+	return dijun_rk_dev_ioctl(file, cmd, (unsigned long)compat_ptr((compat_uptr_t)arg));
+}
+#else
+#define dijun_rk_dev_compat_ioctl dijun_rk_dev_ioctl
+#endif
+
 static const struct file_operations g_rk_dev_fops = {
 	.owner = THIS_MODULE,
 	.read = dijun_rk_dev_read,
 	.poll = dijun_rk_dev_poll,
 	.unlocked_ioctl = dijun_rk_dev_ioctl,
-	.compat_ioctl = dijun_rk_dev_ioctl,
+	.compat_ioctl = dijun_rk_dev_compat_ioctl,
 };
 
 static struct miscdevice g_rk_misc = {
@@ -377,13 +443,17 @@ static struct miscdevice g_rk_misc = {
 static int dijun_rk_proc_show(struct seq_file *m, void *v)
 {
 	unsigned long flags;
-	struct dijun_rekernel_core snap;
+	u64 emitted, sync_w, async_w, dedup, overflow;
 	u64 nl_s, dev_r;
 	u32 pend;
 
 	(void)v;
 	spin_lock_irqsave(&g_rk_lock, flags);
-	snap = g_rk_core;
+	emitted = g_rk_core.events_emitted;
+	sync_w = g_rk_core.sync_wakeups;
+	async_w = g_rk_core.async_wakeups;
+	dedup = g_rk_core.dedup_suppressed;
+	overflow = g_rk_core.ring_overflows;
 	nl_s = g_nl_sent;
 	dev_r = g_dev_reads;
 	pend = g_dev_core.count;
@@ -404,17 +474,17 @@ static int dijun_rk_proc_show(struct seq_file *m, void *v)
 		   "netlink_sent=%llu\n"
 		   "dev_read_count=%llu\n"
 		   "dev_ring_pending=%u\n",
-		   enable_radar ? 1 : 0,
+		   READ_ONCE(enable_radar) ? 1 : 0,
 		   g_nl_unit,
 		   READ_ONCE(g_nl_client_portid),
 		   g_hook_registered ? 1 : 0,
-		   report_async_txns ? 1 : 0,
-		   cooldown_ms,
-		   snap.events_emitted,
-		   snap.sync_wakeups,
-		   snap.async_wakeups,
-		   snap.dedup_suppressed,
-		   snap.ring_overflows,
+		   READ_ONCE(report_async_txns) ? 1 : 0,
+		   READ_ONCE(cooldown_ms),
+		   emitted,
+		   sync_w,
+		   async_w,
+		   dedup,
+		   overflow,
 		   nl_s,
 		   dev_r,
 		   pend);
@@ -453,6 +523,7 @@ static int __init dijun_rekernel_hmos_init(void)
 		}
 	}
 
+	g_rk_misc.minor = MISC_DYNAMIC_MINOR;
 	rc = misc_register(&g_rk_misc);
 	if (rc != 0) {
 		pr_err("dijun_rekernel_hmos: misc_register failed (%d)\n", rc);
@@ -484,12 +555,12 @@ static void __exit dijun_rekernel_hmos_exit(void)
 		tracepoint_synchronize_unregister();
 		g_hook_registered = false;
 	}
-	cancel_work_sync(&g_nl_work);
 	if (g_rk_proc) {
 		proc_remove(g_rk_proc);
 		g_rk_proc = NULL;
 	}
 	misc_deregister(&g_rk_misc);
+	cancel_work_sync(&g_nl_work);
 	if (g_nl_sock) {
 		netlink_kernel_release(g_nl_sock);
 		g_nl_sock = NULL;
@@ -505,4 +576,4 @@ module_exit(dijun_rekernel_hmos_exit);
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("uniohos-bsp");
 MODULE_DESCRIPTION("HarmonyOS cgroup freezer and binder 1ms wakeup radar");
-MODULE_VERSION("1.0-opt4");
+MODULE_VERSION("1.1-opt4");
