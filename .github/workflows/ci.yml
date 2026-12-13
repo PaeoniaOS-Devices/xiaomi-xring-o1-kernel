@@ -16,17 +16,17 @@ jobs:
   audit:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - name: Checkout upstream Hi-Jiajun/xiaomi-dijun-devicetree
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: Hi-Jiajun/xiaomi-dijun-devicetree
           ref: main
           path: .devicetree
       - name: Checkout UniOHOS/gki-sdk (single-source GKI verification tools)
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: UniOHOS/gki-sdk
           ref: main
