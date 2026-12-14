@@ -212,7 +212,9 @@ static ssize_t epfs_read(struct file *file, char __user *buf, size_t count,
 	struct file *origin_file;
 	struct epfs_range *range;
 	ssize_t ret = 0;
-	loff_t pos = *ppos;
+	ssize_t total = 0;
+	loff_t start_pos = *ppos;
+	loff_t pos = start_pos;
 	loff_t file_size;
 	int current_range_index = 0;
 
@@ -265,6 +267,8 @@ static ssize_t epfs_read(struct file *file, char __user *buf, size_t count,
 					pos, count);
 			ret = epfs_origin_read_user(origin_file, buf, count,
 						    &pos);
+			if (ret > 0)
+				total += ret;
 			break;
 		}
 		current_begin = range->range[current_range_index].begin;
@@ -272,19 +276,24 @@ static ssize_t epfs_read(struct file *file, char __user *buf, size_t count,
 		if (current_begin <= pos) {
 			// Clear user memory
 			unsigned long clear_len = current_end - pos;
+			unsigned long not_cleared;
+			unsigned long cleared;
 
 			clear_len = clear_len < count ? clear_len : count;
 			if (IS_ENABLED(CONFIG_EPFS_DEBUG))
 				epfs_debug(
 					"clear user memory from %llu with len %lu",
 					pos, clear_len);
-			if (clear_user(buf, clear_len)) {
+			not_cleared = clear_user(buf, clear_len);
+			cleared = clear_len - not_cleared;
+			buf += cleared;
+			pos += cleared;
+			count -= cleared;
+			total += cleared;
+			if (not_cleared) {
 				ret = -EFAULT;
 				break;
 			}
-			buf += clear_len;
-			pos += clear_len;
-			count -= clear_len;
 			current_range_index++;
 		} else {
 			// Read from pos to (next)current_begin
@@ -297,7 +306,9 @@ static ssize_t epfs_read(struct file *file, char __user *buf, size_t count,
 					pos, read_len);
 			ret = epfs_origin_read_user(origin_file, buf, read_len,
 						    &pos);
-			if (ret < 0 || ret < read_len) {
+			if (ret > 0)
+				total += ret;
+			if (ret < 0 || (unsigned long)ret < read_len) {
 				// Could not read enough bytes;
 				break;
 			}
@@ -306,9 +317,12 @@ static ssize_t epfs_read(struct file *file, char __user *buf, size_t count,
 		}
 	}
 
-	if (ret >= 0) {
-		ret = pos - *ppos;
+	if (total > 0) {
+		*ppos = start_pos + total;
+		ret = total;
+	} else if (ret >= 0) {
 		*ppos = pos;
+		ret = 0;
 	}
 out_read:
 	mutex_unlock(&info->lock);

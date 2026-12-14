@@ -44,6 +44,7 @@ typedef uint64_t u64;
 #define DIJUN_REKERNEL_FLAG_ONEWAY    (1U << 0)
 #define DIJUN_REKERNEL_FLAG_FROZEN    (1U << 1)
 #define DIJUN_REKERNEL_FLAG_SYNTHETIC (1U << 2)
+#define DIJUN_REKERNEL_FLAG_SIGNAL    (1U << 3)
 
 struct dijun_rekernel_event {
 	int caller_pid;
@@ -70,9 +71,18 @@ struct dijun_rekernel_stats {
 	u32 cooldown_ms;
 };
 
+struct dijun_rekernel_stats_v2 {
+	struct dijun_rekernel_stats base;
+	u64 dev_ring_overflows;
+	u64 dev_requeue_drops;
+	u32 dev_stashed_pending;
+	u32 reserved;
+};
+
 #define DIJUN_REKERNEL_IOC_GET_STATS    _IOR(DIJUN_REKERNEL_MAGIC, 1, struct dijun_rekernel_stats)
 #define DIJUN_REKERNEL_IOC_SET_COOLDOWN _IOW(DIJUN_REKERNEL_MAGIC, 2, u32)
 #define DIJUN_REKERNEL_IOC_INJECT_PROBE _IOW(DIJUN_REKERNEL_MAGIC, 3, struct dijun_rekernel_event)
+#define DIJUN_REKERNEL_IOC_GET_STATS_V2 _IOR(DIJUN_REKERNEL_MAGIC, 4, struct dijun_rekernel_stats_v2)
 
 struct dijun_rekernel_cd_slot {
 	int target_pid;
@@ -84,6 +94,8 @@ struct dijun_rekernel_core {
 	u32 head;
 	u32 tail;
 	u32 count;
+	struct dijun_rekernel_event requeue_stash;
+	bool has_requeue_stash;
 	struct dijun_rekernel_cd_slot cd[DIJUN_REKERNEL_COOLDOWN_SLOTS];
 	u32 cd_next;
 	u64 cooldown_ns;
@@ -94,6 +106,7 @@ struct dijun_rekernel_core {
 	u64 async_wakeups;
 	u64 dedup_suppressed;
 	u64 ring_overflows;
+	u64 requeue_drops;
 };
 
 static inline void dijun_rekernel_core_init(struct dijun_rekernel_core *c)
@@ -194,13 +207,26 @@ static inline int dijun_rekernel_record_txn(
 	return 1;
 }
 
+static inline u32 dijun_rekernel_pending_count(const struct dijun_rekernel_core *c)
+{
+	if (!c)
+		return 0U;
+	return c->count + (c->has_requeue_stash ? 1U : 0U);
+}
+
 static inline bool dijun_rekernel_peek_event(
 	const struct dijun_rekernel_core *c,
 	struct dijun_rekernel_event *out)
 {
 	u32 tail_idx;
 
-	if (!c || !out || c->count == 0U)
+	if (!c || !out)
+		return false;
+	if (c->has_requeue_stash) {
+		*out = c->requeue_stash;
+		return true;
+	}
+	if (c->count == 0U)
 		return false;
 	tail_idx = c->tail & DIJUN_REKERNEL_RING_MASK;
 	*out = c->ring[tail_idx];
@@ -213,7 +239,14 @@ static inline bool dijun_rekernel_pop_event(
 {
 	u32 tail_idx;
 
-	if (!c || !out || c->count == 0U)
+	if (!c || !out)
+		return false;
+	if (c->has_requeue_stash) {
+		*out = c->requeue_stash;
+		c->has_requeue_stash = false;
+		return true;
+	}
+	if (c->count == 0U)
 		return false;
 	tail_idx = c->tail & DIJUN_REKERNEL_RING_MASK;
 	*out = c->ring[tail_idx];
@@ -222,18 +255,41 @@ static inline bool dijun_rekernel_pop_event(
 	return true;
 }
 
-static inline void dijun_rekernel_push_front_event(
+/*
+ * Requeue a popped event back to the front (e.g. after copy_to_user -EFAULT).
+ * Preserves the event in a dedicated single-slot requeue_stash if concurrent
+ * production filled the ring to capacity; returns false and increments
+ * requeue_drops only if both the ring and stash are simultaneously full.
+ */
+static inline bool dijun_rekernel_push_front_event(
 	struct dijun_rekernel_core *c,
 	const struct dijun_rekernel_event *ev)
 {
 	u32 prev_idx;
 
-	if (!c || !ev || c->count >= DIJUN_REKERNEL_RING_CAP)
-		return;
-	prev_idx = (c->tail - 1U) & DIJUN_REKERNEL_RING_MASK;
-	c->ring[prev_idx] = *ev;
-	c->tail = prev_idx;
-	c->count++;
+	if (!c || !ev)
+		return false;
+	if (c->count < DIJUN_REKERNEL_RING_CAP) {
+		prev_idx = (c->tail - 1U) & DIJUN_REKERNEL_RING_MASK;
+		if (c->has_requeue_stash) {
+			c->ring[prev_idx] = c->requeue_stash;
+			c->tail = prev_idx;
+			c->count++;
+			c->requeue_stash = *ev;
+		} else {
+			c->ring[prev_idx] = *ev;
+			c->tail = prev_idx;
+			c->count++;
+		}
+		return true;
+	}
+	if (!c->has_requeue_stash) {
+		c->requeue_stash = *ev;
+		c->has_requeue_stash = true;
+		return true;
+	}
+	c->requeue_drops++;
+	return false;
 }
 
 static inline int dijun_rekernel_format_nl_msg(
@@ -245,6 +301,11 @@ static inline int dijun_rekernel_format_nl_msg(
 
 	if (!ev || !buf || cap < 64U)
 		return -EINVAL;
+	if (ev->flags & DIJUN_REKERNEL_FLAG_SIGNAL) {
+		return snprintf(buf, cap,
+				"type=Signal,signal=%d,from_pid=%d,from=%u,target_pid=%d,target=%u;",
+				ev->node_debug_id, ev->caller_pid, ev->caller_uid, ev->target_pid, ev->target_uid);
+	}
 	oneway = (ev->flags & DIJUN_REKERNEL_FLAG_ONEWAY) ? 1 : 0;
 	return snprintf(buf, cap,
 			"type=Binder,bindertype=transaction,oneway=%d,from_pid=%d,from=%u,target_pid=%d,target=%u;",

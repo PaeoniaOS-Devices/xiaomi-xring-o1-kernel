@@ -1,19 +1,29 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0
 set -euo pipefail
+unset PAHOLE_VERSION
 
 B=${1:?output}
 out=${2:?kernel object directory}
-jobs=$(nproc 2>/dev/null || echo 8)
+jobs=${JOBS:-$(nproc 2>/dev/null || echo 8)}
 module="$out/companion"
-export PATH="$HOME/uniohos-toolchains/llvm/bin:$PATH"
+CLANG_BIN=${CLANG_BIN:-$HOME/uniohos-toolchains/llvm/bin}
+PAHOLE_BIN=${PAHOLE:-$(command -v pahole 2>/dev/null || true)}
+if [ -d "$CLANG_BIN" ]; then
+    export PATH="$CLANG_BIN:$PATH"
+fi
 export TMPDIR="$B/tmp"
 
 mkdir -p "$module" "$B/tmp"
 cp kmod/dijun_hmos_xpm_codesign.{c,h} "$module/"
 echo 'obj-m += dijun_hmos_xpm_codesign.o' > "$module/Kbuild"
 
-make -C "$B/src" ARCH=arm64 LLVM=1 O="$out" M="$module" LOCALVERSION="" -j"$jobs" modules
+make_extra=()
+if [ -n "$PAHOLE_BIN" ]; then
+    make_extra+=("PAHOLE=$PAHOLE_BIN")
+fi
+
+make -C "$B/src" ARCH=arm64 LLVM=1 O="$out" M="$module" LOCALVERSION="" "${make_extra[@]}" -j"$jobs" modules
 ko=$module/dijun_hmos_xpm_codesign.ko
 modinfo "$ko" | grep -E '^version:|^vermagic:'
 modprobe --show-modversions "$ko" > "$module/imports"

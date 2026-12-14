@@ -1,0 +1,85 @@
+diff --git a/block/blk-mq.c b/block/blk-mq.c
+index 813a57d..38bfeee 100644
+--- a/block/blk-mq.c
++++ b/block/blk-mq.c
+@@ -338,13 +338,17 @@ EXPORT_SYMBOL_GPL(blk_mq_unquiesce_queue);
+ void blk_mq_quiesce_tagset(struct blk_mq_tag_set *set)
+ {
+ 	struct request_queue *q;
++	unsigned long flags;
+ 
++	spin_lock_irqsave(&set->quiesce_lock, flags);
++	set->quiesce_depth++;
+ 	rcu_read_lock();
+ 	list_for_each_entry_rcu(q, &set->tag_list, tag_set_list) {
+ 		if (!blk_queue_skip_tagset_quiesce(q))
+ 			blk_mq_quiesce_queue_nowait(q);
+ 	}
+ 	rcu_read_unlock();
++	spin_unlock_irqrestore(&set->quiesce_lock, flags);
+ 
+ 	blk_mq_wait_quiesce_done(set);
+ }
+@@ -353,13 +357,18 @@ EXPORT_SYMBOL_GPL(blk_mq_quiesce_tagset);
+ void blk_mq_unquiesce_tagset(struct blk_mq_tag_set *set)
+ {
+ 	struct request_queue *q;
++	unsigned long flags;
+ 
++	spin_lock_irqsave(&set->quiesce_lock, flags);
++	if (!WARN_ON_ONCE(!set->quiesce_depth))
++		set->quiesce_depth--;
+ 	rcu_read_lock();
+ 	list_for_each_entry_rcu(q, &set->tag_list, tag_set_list) {
+ 		if (!blk_queue_skip_tagset_quiesce(q))
+ 			blk_mq_unquiesce_queue(q);
+ 	}
+ 	rcu_read_unlock();
++	spin_unlock_irqrestore(&set->quiesce_lock, flags);
+ }
+ EXPORT_SYMBOL_GPL(blk_mq_unquiesce_tagset);
+ 
+@@ -4479,7 +4488,20 @@ static void blk_mq_add_queue_tag_set(struct blk_mq_tag_set *set,
+ 	}
+ 	if (set->flags & BLK_MQ_F_TAG_QUEUE_SHARED)
+ 		queue_set_hctx_shared(q, true);
+-	list_add_tail_rcu(&q->tag_set_list, &set->tag_list);
++
++	{
++		unsigned long flags;
++
++		spin_lock_irqsave(&set->quiesce_lock, flags);
++		list_add_tail_rcu(&q->tag_set_list, &set->tag_list);
++		if (!blk_queue_skip_tagset_quiesce(q)) {
++			unsigned int qi;
++
++			for (qi = 0; qi < set->quiesce_depth; qi++)
++				blk_mq_quiesce_queue_nowait(q);
++		}
++		spin_unlock_irqrestore(&set->quiesce_lock, flags);
++	}
+ }
+ 
+ /* All allocations will be freed in release handler of q->mq_kobj */
+@@ -5043,6 +5065,8 @@ int blk_mq_alloc_tag_set(struct blk_mq_tag_set *set)
+ 
+ 	mutex_init(&set->tag_list_lock);
+ 	INIT_LIST_HEAD(&set->tag_list);
++	spin_lock_init(&set->quiesce_lock);
++	set->quiesce_depth = 0;
+ 
+ 	return 0;
+ 
+diff --git a/include/linux/blk-mq.h b/include/linux/blk-mq.h
+index c7b978d..9778edd 100644
+--- a/include/linux/blk-mq.h
++++ b/include/linux/blk-mq.h
+@@ -542,6 +542,8 @@ struct blk_mq_tag_set {
+ 	struct srcu_struct	tags_srcu;
+ 
+ 	struct rw_semaphore	update_nr_hwq_lock;
++	spinlock_t		quiesce_lock;
++	unsigned int		quiesce_depth;
+ 
+ 	ANDROID_KABI_RESERVE(1);
+ };

@@ -1,0 +1,667 @@
+diff --git a/fs/f2fs/Kconfig b/fs/f2fs/Kconfig
+index 765d065..89450e9 100644
+--- a/fs/f2fs/Kconfig
++++ b/fs/f2fs/Kconfig
+@@ -151,3 +151,22 @@ config F2FS_UNFAIR_RWSEM
+ 	help
+ 	  Use unfair rw_semaphore, if system configured IO priority by block
+ 	  cgroup.
++
++config F2FS_FLEXIBLE_SSR
++	bool "F2FS flexible SSR allocation policy"
++	depends on F2FS_FS
++	default y
++	help
++	  Smoothly engage slack-space recycling (SSR) and AT_SSR victim reuse
++	  under moderate dirty-segment fragmentation before free sections hit
++	  the hard cliff, preventing sudden GC write amplification spikes.
++
++config F2FS_HMFS_IOCTL_COMPAT
++	bool "HarmonyOS HMFS ioctl semantic compatibility layer"
++	depends on F2FS_FS && F2FS_FS_XATTR
++	default y
++	help
++	  Translate HarmonyOS HMFS-specific 0xf5xx ioctl commands (hot/nocomp
++	  database stream flags, 16-byte resize, patch extent pinning, and
++	  SDP/EL5 policy xattrs) onto standard F2FS mechanisms with zero KMI
++	  ABI drift.
+diff --git a/fs/f2fs/file.c b/fs/f2fs/file.c
+index 9188ead..e30ebf8 100644
+--- a/fs/f2fs/file.c
++++ b/fs/f2fs/file.c
+@@ -5397,6 +5397,10 @@ out_put:
+ 	return err;
+ }
+ 
++#ifdef CONFIG_F2FS_HMFS_IOCTL_COMPAT
++#include "hmfs_ioctl_compat.h"
++#endif
++
+ static long __f2fs_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+ {
+ 	switch (cmd) {
+@@ -5496,7 +5500,11 @@ static long __f2fs_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+ 	case F2FS_IOC_LOAD_DMABUF:
+ 		return f2fs_ioc_load_dmabuf(filp, arg);
+ 	default:
++#ifdef CONFIG_F2FS_HMFS_IOCTL_COMPAT
++		return f2fs_hmfs_compat_ioctl(filp, cmd, arg);
++#else
+ 		return -ENOTTY;
++#endif
+ 	}
+ }
+ 
+@@ -6314,6 +6322,10 @@ long f2fs_compat_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+ 	case F2FS_IOC_LOAD_DMABUF:
+ 		break;
+ 	default:
++#ifdef CONFIG_F2FS_HMFS_IOCTL_COMPAT
++		if (hmfs_compat_is_supported_cmd(cmd))
++			break;
++#endif
+ 		return -ENOIOCTLCMD;
+ 	}
+ 	return __f2fs_ioctl(file, cmd, (unsigned long) compat_ptr(arg));
+diff --git a/fs/f2fs/hmfs_ioctl_compat.h b/fs/f2fs/hmfs_ioctl_compat.h
+new file mode 100644
+index 0000000..c7faa3f
+--- /dev/null
++++ b/fs/f2fs/hmfs_ioctl_compat.h
+@@ -0,0 +1,562 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * HarmonyOS HMFS ioctl semantic compatibility layer for mainline Linux 6.18 F2FS.
++ *
++ * Maps HarmonyOS user-space HMFS-specific 0xf5xx ioctls (verified against
++ * 207.0.0.115 storage_daemon, libsqlite.z.so, libinstalls.z.so,
++ * libstorage_common_utils.z.so, libel5_filekey_manager_api.z.so,
++ * libinitfiemap_shared.z.so, and libsys_installer.z.so) onto standard F2FS
++ * in-memory/on-disk semantics without altering any exported kernel ABI/KMI
++ * structure or introducing non-standard F2FS superblock/inode layout changes.
++ */
++#ifndef __F2FS_HMFS_IOCTL_COMPAT_H__
++#define __F2FS_HMFS_IOCTL_COMPAT_H__
++
++#ifdef __KERNEL__
++#include <linux/types.h>
++#include <linux/ioctl.h>
++#include <linux/fs.h>
++#include <linux/uaccess.h>
++#include <linux/capability.h>
++#include <uapi/linux/f2fs.h>
++#else
++/* User-space UAPI integer types (__u8, __u16, __u32, __u64) via linux/types.h
++ * compatible across glibc, Android Bionic, and OpenHarmony musl toolchains.
++ */
++#include <linux/types.h>
++#include <stdint.h>
++#include <stdbool.h>
++#include <stddef.h>
++#include <sys/ioctl.h>
++#ifndef F2FS_IOCTL_MAGIC
++#define F2FS_IOCTL_MAGIC 0xf5
++#endif
++#endif
++
++/*
++ * Verified 32-bit HMFS ioctl command numbers in HarmonyOS NEXT 7.0 user space:
++ *
++ * 1. Node stream/compression flags (libsqlite, libinstalls, libstorage_common_utils,
++ *    distributeddata DB_TaskExecutor):
++ *    - GET: 0x8004f546 = _IOR(0xf5, 0x46, __u32)
++ *    - SET: 0x8004f547 = _IOR(0xf5, 0x47, __u32) [emitted as 0x8004f546 + 1]
++ *           0x4004f547 = _IOW(0xf5, 0x47, __u32) [canonical _IOW form]
++ *
++ * 2. Extended 16-byte filesystem resize (libsys_installer, updater_binary_lite):
++ *    - 0x4010f510 = _IOW(0xf5, 0x10, struct hmfs_compat_resize_req)
++ *
++ * 3. Patch/fiemap extent stabilization (init, libinitfiemap_shared, updater):
++ *    - 0x0000f51f = _IO(0xf5, 0x1f)
++ *    - 0xc004f520 = _IOWR(0xf5, 0x20, __u32)
++ *
++ * 4. SDP / ECE 13-byte policy metadata (storage_daemon):
++ *    - SET: 0x400df550 = _IOW(0xf5, 0x50, struct hmfs_compat_sdp_policy)
++ *    - GET: 0x800df551 = _IOR(0xf5, 0x51, struct hmfs_compat_sdp_policy)
++ *
++ * 5. EL5 12-byte directory/file lock policy metadata (el5_filekey_manager, libinstalls):
++ *    - SET: 0x400cf554 = _IOW(0xf5, 0x54, struct hmfs_compat_el5_policy)
++ *    - GET: 0x800cf555 = _IOR(0xf5, 0x55, struct hmfs_compat_el5_policy)
++ *
++ * 6. Installer post-write sync/flush barrier (libsys_installer):
++ *    - 0x0000f55d = _IO(0xf5, 0x5d)
++ */
++
++struct hmfs_compat_resize_req {
++	__u64 target_blocks;
++	__u64 flags;
++};
++
++struct hmfs_compat_sdp_policy {
++	__u8 raw[13];
++} __attribute__((packed));
++
++struct hmfs_compat_el5_policy {
++	__u8 raw[12];
++} __attribute__((packed));
++
++#define HMFS_IOC_RESIZE_FS_EX		_IOW(F2FS_IOCTL_MAGIC, 0x10, struct hmfs_compat_resize_req)
++#define HMFS_IOC_FLUSH_PATCH_META	_IO(F2FS_IOCTL_MAGIC, 0x1f)
++#define HMFS_IOC_PREPARE_PATCH_SPACE	_IOWR(F2FS_IOCTL_MAGIC, 0x20, __u32)
++#define HMFS_IOC_GET_NODE_FLAGS		_IOR(F2FS_IOCTL_MAGIC, 0x46, __u32)
++#define HMFS_IOC_SET_NODE_FLAGS_LEGACY	_IOR(F2FS_IOCTL_MAGIC, 0x47, __u32)
++#define HMFS_IOC_SET_NODE_FLAGS		_IOW(F2FS_IOCTL_MAGIC, 0x47, __u32)
++#define HMFS_IOC_SET_SDP_POLICY		_IOW(F2FS_IOCTL_MAGIC, 0x50, struct hmfs_compat_sdp_policy)
++#define HMFS_IOC_GET_SDP_POLICY		_IOR(F2FS_IOCTL_MAGIC, 0x51, struct hmfs_compat_sdp_policy)
++#define HMFS_IOC_SET_EL5_POLICY		_IOW(F2FS_IOCTL_MAGIC, 0x54, struct hmfs_compat_el5_policy)
++#define HMFS_IOC_GET_EL5_POLICY		_IOR(F2FS_IOCTL_MAGIC, 0x55, struct hmfs_compat_el5_policy)
++#define HMFS_IOC_SYNC_INSTALL_META	_IO(F2FS_IOCTL_MAGIC, 0x5d)
++
++/*
++ * Compile-time F2FS vs HMFS ioctl collision guard (Step K-B #599 [P1-6]):
++ * 6.18.67 uapi/linux/f2fs.h allocates sequential numbers up to 30 (0x1e,
++ * F2FS_IOC_GET_DEV_ALIAS_STATUS), just 1 slot below HMFS_IOC_FLUSH_PATCH_META (0x1f).
++ * Note: HMFS_IOC_RESIZE_FS_EX shares nr=0x10 with F2FS_IOC_RESIZE_FS intentionally,
++ * differentiated strictly by _IOC_SIZE (16 B vs 8 B) -> distinct 32-bit cmd codes.
++ */
++#if defined(F2FS_IOC_GET_DEV_ALIAS_STATUS)
++_Static_assert(_IOC_NR(HMFS_IOC_FLUSH_PATCH_META) > _IOC_NR(F2FS_IOC_GET_DEV_ALIAS_STATUS),
++	       "HMFS_IOC_FLUSH_PATCH_META (0x1f) nr collides with upstream F2FS ioctl range");
++#endif
++#if defined(F2FS_IOC_RESIZE_FS)
++_Static_assert(HMFS_IOC_RESIZE_FS_EX != F2FS_IOC_RESIZE_FS,
++	       "HMFS_IOC_RESIZE_FS_EX 32-bit ioctl cmd collides with F2FS_IOC_RESIZE_FS");
++#endif
++
++#define HMFS_STATIC_ASSERT_DISJOINT_FROM_F2FS(f2fs_cmd)					\
++	_Static_assert((unsigned int)(f2fs_cmd) != (unsigned int)HMFS_IOC_RESIZE_FS_EX && \
++		       (unsigned int)(f2fs_cmd) != (unsigned int)HMFS_IOC_FLUSH_PATCH_META && \
++		       (unsigned int)(f2fs_cmd) != (unsigned int)HMFS_IOC_PREPARE_PATCH_SPACE && \
++		       (unsigned int)(f2fs_cmd) != (unsigned int)HMFS_IOC_GET_NODE_FLAGS && \
++		       (unsigned int)(f2fs_cmd) != (unsigned int)HMFS_IOC_SET_NODE_FLAGS_LEGACY && \
++		       (unsigned int)(f2fs_cmd) != (unsigned int)HMFS_IOC_SET_NODE_FLAGS && \
++		       (unsigned int)(f2fs_cmd) != (unsigned int)HMFS_IOC_SET_SDP_POLICY && \
++		       (unsigned int)(f2fs_cmd) != (unsigned int)HMFS_IOC_GET_SDP_POLICY && \
++		       (unsigned int)(f2fs_cmd) != (unsigned int)HMFS_IOC_SET_EL5_POLICY && \
++		       (unsigned int)(f2fs_cmd) != (unsigned int)HMFS_IOC_GET_EL5_POLICY && \
++		       (unsigned int)(f2fs_cmd) != (unsigned int)HMFS_IOC_SYNC_INSTALL_META, \
++		       "Upstream F2FS ioctl " #f2fs_cmd " collides with HMFS compat ioctl")
++
++/* Full 31-entry upstream 6.18.67 F2FS_IOCTL_MAGIC (0xf5) compile-time disjointness matrix */
++#ifdef F2FS_IOC_START_ATOMIC_WRITE
++HMFS_STATIC_ASSERT_DISJOINT_FROM_F2FS(F2FS_IOC_START_ATOMIC_WRITE);
++#endif
++#ifdef F2FS_IOC_COMMIT_ATOMIC_WRITE
++HMFS_STATIC_ASSERT_DISJOINT_FROM_F2FS(F2FS_IOC_COMMIT_ATOMIC_WRITE);
++#endif
++#ifdef F2FS_IOC_START_VOLATILE_WRITE
++HMFS_STATIC_ASSERT_DISJOINT_FROM_F2FS(F2FS_IOC_START_VOLATILE_WRITE);
++#endif
++#ifdef F2FS_IOC_RELEASE_VOLATILE_WRITE
++HMFS_STATIC_ASSERT_DISJOINT_FROM_F2FS(F2FS_IOC_RELEASE_VOLATILE_WRITE);
++#endif
++#ifdef F2FS_IOC_ABORT_ATOMIC_WRITE
++HMFS_STATIC_ASSERT_DISJOINT_FROM_F2FS(F2FS_IOC_ABORT_ATOMIC_WRITE);
++#endif
++#ifdef F2FS_IOC_GARBAGE_COLLECT
++HMFS_STATIC_ASSERT_DISJOINT_FROM_F2FS(F2FS_IOC_GARBAGE_COLLECT);
++#endif
++#ifdef F2FS_IOC_WRITE_CHECKPOINT
++HMFS_STATIC_ASSERT_DISJOINT_FROM_F2FS(F2FS_IOC_WRITE_CHECKPOINT);
++#endif
++#ifdef F2FS_IOC_DEFRAGMENT
++HMFS_STATIC_ASSERT_DISJOINT_FROM_F2FS(F2FS_IOC_DEFRAGMENT);
++#endif
++#ifdef F2FS_IOC_MOVE_RANGE
++HMFS_STATIC_ASSERT_DISJOINT_FROM_F2FS(F2FS_IOC_MOVE_RANGE);
++#endif
++#ifdef F2FS_IOC_FLUSH_DEVICE
++HMFS_STATIC_ASSERT_DISJOINT_FROM_F2FS(F2FS_IOC_FLUSH_DEVICE);
++#endif
++#ifdef F2FS_IOC_GARBAGE_COLLECT_RANGE
++HMFS_STATIC_ASSERT_DISJOINT_FROM_F2FS(F2FS_IOC_GARBAGE_COLLECT_RANGE);
++#endif
++#ifdef F2FS_IOC_GET_FEATURES
++HMFS_STATIC_ASSERT_DISJOINT_FROM_F2FS(F2FS_IOC_GET_FEATURES);
++#endif
++#ifdef F2FS_IOC_SET_PIN_FILE
++HMFS_STATIC_ASSERT_DISJOINT_FROM_F2FS(F2FS_IOC_SET_PIN_FILE);
++#endif
++#ifdef F2FS_IOC_GET_PIN_FILE
++HMFS_STATIC_ASSERT_DISJOINT_FROM_F2FS(F2FS_IOC_GET_PIN_FILE);
++#endif
++#ifdef F2FS_IOC_PRECACHE_EXTENTS
++HMFS_STATIC_ASSERT_DISJOINT_FROM_F2FS(F2FS_IOC_PRECACHE_EXTENTS);
++#endif
++#ifdef F2FS_IOC_RESIZE_FS
++HMFS_STATIC_ASSERT_DISJOINT_FROM_F2FS(F2FS_IOC_RESIZE_FS);
++#endif
++#ifdef F2FS_IOC_GET_COMPRESS_BLOCKS
++HMFS_STATIC_ASSERT_DISJOINT_FROM_F2FS(F2FS_IOC_GET_COMPRESS_BLOCKS);
++#endif
++#ifdef F2FS_IOC_RELEASE_COMPRESS_BLOCKS
++HMFS_STATIC_ASSERT_DISJOINT_FROM_F2FS(F2FS_IOC_RELEASE_COMPRESS_BLOCKS);
++#endif
++#ifdef F2FS_IOC_RESERVE_COMPRESS_BLOCKS
++HMFS_STATIC_ASSERT_DISJOINT_FROM_F2FS(F2FS_IOC_RESERVE_COMPRESS_BLOCKS);
++#endif
++#ifdef F2FS_IOC_SEC_TRIM_FILE
++HMFS_STATIC_ASSERT_DISJOINT_FROM_F2FS(F2FS_IOC_SEC_TRIM_FILE);
++#endif
++#ifdef F2FS_IOC_GET_COMPRESS_OPTION
++HMFS_STATIC_ASSERT_DISJOINT_FROM_F2FS(F2FS_IOC_GET_COMPRESS_OPTION);
++#endif
++#ifdef F2FS_IOC_SET_COMPRESS_OPTION
++HMFS_STATIC_ASSERT_DISJOINT_FROM_F2FS(F2FS_IOC_SET_COMPRESS_OPTION);
++#endif
++#ifdef F2FS_IOC_DECOMPRESS_FILE
++HMFS_STATIC_ASSERT_DISJOINT_FROM_F2FS(F2FS_IOC_DECOMPRESS_FILE);
++#endif
++#ifdef F2FS_IOC_COMPRESS_FILE
++HMFS_STATIC_ASSERT_DISJOINT_FROM_F2FS(F2FS_IOC_COMPRESS_FILE);
++#endif
++#ifdef F2FS_IOC_START_ATOMIC_REPLACE
++HMFS_STATIC_ASSERT_DISJOINT_FROM_F2FS(F2FS_IOC_START_ATOMIC_REPLACE);
++#endif
++#ifdef F2FS_IOC_GET_DEV_ALIAS_FILE
++HMFS_STATIC_ASSERT_DISJOINT_FROM_F2FS(F2FS_IOC_GET_DEV_ALIAS_FILE);
++#endif
++#ifdef F2FS_IOC_IO_PRIO
++HMFS_STATIC_ASSERT_DISJOINT_FROM_F2FS(F2FS_IOC_IO_PRIO);
++#endif
++#ifdef F2FS_IOC_RESERVE_DEV_ALIAS
++HMFS_STATIC_ASSERT_DISJOINT_FROM_F2FS(F2FS_IOC_RESERVE_DEV_ALIAS);
++#endif
++#ifdef F2FS_IOC_RELEASE_DEV_ALIAS
++HMFS_STATIC_ASSERT_DISJOINT_FROM_F2FS(F2FS_IOC_RELEASE_DEV_ALIAS);
++#endif
++#ifdef F2FS_IOC_GET_DEV_ALIAS_STATUS
++HMFS_STATIC_ASSERT_DISJOINT_FROM_F2FS(F2FS_IOC_GET_DEV_ALIAS_STATUS);
++#endif
++#ifdef F2FS_IOC_LOAD_DMABUF
++HMFS_STATIC_ASSERT_DISJOINT_FROM_F2FS(F2FS_IOC_LOAD_DMABUF);
++#endif
++
++/* HMFS logical node flag bits observed in HarmonyOS user space */
++#define HMFS_NODE_FL_COLD_STREAM	0x00000001U
++#define HMFS_NODE_FL_HOT_NOCOMP		0x00000002U
++#define HMFS_NODE_FL_COMPRESSED		0x00000004U
++#define HMFS_NODE_FL_PINNED		0x00000008U
++#define HMFS_NODE_FL_INLINE_PROTECT	0x00000010U
++#define HMFS_NODE_FL_VALID_MASK		0x0000ffffU
++
++#define HMFS_XATTR_NAME_SDP		"hmfs.sdp"
++#define HMFS_XATTR_NAME_EL5		"hmfs.el5"
++
++/*
++ * Pure semantic helpers shared between kernel F2FS and host sanitizer tests.
++ */
++static inline bool hmfs_compat_is_supported_cmd(unsigned int cmd)
++{
++	switch (cmd) {
++	case HMFS_IOC_RESIZE_FS_EX:
++	case HMFS_IOC_FLUSH_PATCH_META:
++	case HMFS_IOC_PREPARE_PATCH_SPACE:
++	case HMFS_IOC_GET_NODE_FLAGS:
++	case HMFS_IOC_SET_NODE_FLAGS_LEGACY:
++	case HMFS_IOC_SET_NODE_FLAGS:
++	case HMFS_IOC_SET_SDP_POLICY:
++	case HMFS_IOC_GET_SDP_POLICY:
++	case HMFS_IOC_SET_EL5_POLICY:
++	case HMFS_IOC_GET_EL5_POLICY:
++	case HMFS_IOC_SYNC_INSTALL_META:
++		return true;
++	default:
++		return false;
++	}
++}
++
++static inline __u32 hmfs_compat_encode_node_flags(bool is_hot, bool is_nocomp,
++						  bool is_cold, bool is_compressed,
++						  bool is_pinned)
++{
++	__u32 out = 0;
++
++	if (is_hot || is_nocomp)
++		out |= HMFS_NODE_FL_HOT_NOCOMP;
++	if (is_cold && !(out & HMFS_NODE_FL_HOT_NOCOMP))
++		out |= HMFS_NODE_FL_COLD_STREAM;
++	if (is_compressed)
++		out |= HMFS_NODE_FL_COMPRESSED;
++	if (is_pinned)
++		out |= HMFS_NODE_FL_PINNED;
++	return out;
++}
++
++static inline int hmfs_compat_validate_node_flags(__u32 req_flags,
++						  bool *want_hot_nocomp,
++						  bool *want_cold)
++{
++	if (req_flags & ~HMFS_NODE_FL_VALID_MASK)
++		return -22; /* -EINVAL */
++	if ((req_flags & HMFS_NODE_FL_HOT_NOCOMP) &&
++	    (req_flags & HMFS_NODE_FL_COMPRESSED))
++		return -22; /* -EINVAL: mutually exclusive hot-db vs compressed */
++
++	*want_hot_nocomp = !!(req_flags & HMFS_NODE_FL_HOT_NOCOMP);
++	*want_cold = !!(req_flags & HMFS_NODE_FL_COLD_STREAM) && !(*want_hot_nocomp);
++	return 0;
++}
++
++static inline bool hmfs_compat_flexible_ssr_should_engage(unsigned int free_secs,
++							  unsigned int base_thresh_secs,
++							  unsigned int dirty_segs,
++							  unsigned int total_segs,
++							  unsigned int free_segs)
++{
++	if (free_secs <= base_thresh_secs)
++		return true;
++	if (total_segs == 0)
++		return false;
++	/*
++	 * Smoothly engage SSR before hitting the hard cliff when dirty data/node
++	 * segments exceed 25% of volume capacity and free segments drop below 50%.
++	 */
++	if (dirty_segs >= (total_segs >> 2) && free_segs < (total_segs >> 1))
++		return true;
++	return false;
++}
++
++#ifdef __KERNEL__
++
++static int f2fs_hmfs_ioc_get_node_flags(struct file *filp, unsigned long arg)
++{
++	struct inode *inode = file_inode(filp);
++	struct f2fs_inode_info *fi = F2FS_I(inode);
++	__u32 flags;
++
++	if (!S_ISREG(inode->i_mode) && !S_ISDIR(inode->i_mode))
++		return -EINVAL;
++	if (!arg)
++		return -EFAULT;
++
++	inode_lock_shared(inode);
++	flags = hmfs_compat_encode_node_flags(
++		is_inode_flag_set(inode, FI_HOT_DATA) || file_is_hot(inode),
++		(fi->i_flags & F2FS_NOCOMP_FL) != 0,
++		file_is_cold(inode),
++		f2fs_compressed_file(inode),
++		f2fs_is_pinned_file(inode));
++	inode_unlock_shared(inode);
++
++	return put_user(flags, (__u32 __user *)arg);
++}
++
++static int f2fs_hmfs_ioc_set_node_flags(struct file *filp, unsigned long arg)
++{
++	struct mnt_idmap *idmap = file_mnt_idmap(filp);
++	struct inode *inode = file_inode(filp);
++	struct f2fs_sb_info *sbi = F2FS_I_SB(inode);
++	struct f2fs_inode_info *fi = F2FS_I(inode);
++	__u32 req_flags;
++	bool want_hot_nocomp = false;
++	bool want_cold = false;
++	bool dirty = false;
++	int ret;
++
++	if (!S_ISREG(inode->i_mode) && !S_ISDIR(inode->i_mode))
++		return -EINVAL;
++	if (!arg || get_user(req_flags, (__u32 __user *)arg))
++		return -EFAULT;
++	if (hmfs_compat_validate_node_flags(req_flags, &want_hot_nocomp, &want_cold))
++		return -EINVAL;
++	if (!inode_owner_or_capable(idmap, inode))
++		return -EACCES;
++	if (IS_NOQUOTA(inode))
++		return -EPERM;
++	if (f2fs_readonly(sbi->sb))
++		return -EROFS;
++
++	ret = mnt_want_write_file(filp);
++	if (ret)
++		return ret;
++
++	inode_lock(inode);
++	if (want_hot_nocomp) {
++		set_inode_flag(inode, FI_HOT_DATA);
++		if (file_is_cold(inode)) {
++			file_clear_cold(inode);
++			dirty = true;
++		}
++		if (!file_is_hot(inode)) {
++			file_set_hot(inode);
++			dirty = true;
++		}
++		if (S_ISREG(inode->i_mode) && f2fs_sb_has_compression(sbi) &&
++		    !f2fs_compressed_file(inode) && !F2FS_HAS_BLOCKS(inode) &&
++		    !(fi->i_flags & F2FS_NOCOMP_FL)) {
++			fi->i_flags |= F2FS_NOCOMP_FL;
++			f2fs_set_inode_flags(inode);
++			dirty = true;
++		}
++	} else if (want_cold && S_ISREG(inode->i_mode)) {
++		clear_inode_flag(inode, FI_HOT_DATA);
++		if (file_is_hot(inode)) {
++			file_clear_hot(inode);
++			dirty = true;
++		}
++		if (!file_is_cold(inode)) {
++			file_set_cold(inode);
++			dirty = true;
++		}
++	}
++
++	if (dirty) {
++		inode_set_ctime_current(inode);
++		f2fs_mark_inode_dirty_sync(inode, true);
++	}
++	inode_unlock(inode);
++	mnt_drop_write_file(filp);
++	return 0;
++}
++
++static int f2fs_hmfs_ioc_resize_fs_ex(struct file *filp, unsigned long arg)
++{
++	struct f2fs_sb_info *sbi = F2FS_I_SB(file_inode(filp));
++	struct hmfs_compat_resize_req req;
++
++	if (!capable(CAP_SYS_ADMIN))
++		return -EPERM;
++	if (f2fs_readonly(sbi->sb))
++		return -EROFS;
++	if (!arg || copy_from_user(&req, (const void __user *)arg, sizeof(req)))
++		return -EFAULT;
++	if (!req.target_blocks)
++		return -EINVAL;
++
++	return f2fs_resize_fs(filp, req.target_blocks);
++}
++
++static int f2fs_hmfs_ioc_prepare_patch_space(struct file *filp, unsigned int cmd,
++					     unsigned long arg)
++{
++	struct inode *inode = file_inode(filp);
++	struct f2fs_sb_info *sbi = F2FS_I_SB(inode);
++	__u32 val = 0;
++	int ret;
++
++	if (!S_ISREG(inode->i_mode))
++		return -EINVAL;
++	if (!(filp->f_mode & FMODE_WRITE) && !capable(CAP_SYS_ADMIN))
++		return -EBADF;
++	if (f2fs_readonly(sbi->sb))
++		return -EROFS;
++
++	if (cmd == HMFS_IOC_PREPARE_PATCH_SPACE) {
++		if (!arg || get_user(val, (__u32 __user *)arg))
++			return -EFAULT;
++	}
++
++	ret = mnt_want_write_file(filp);
++	if (ret)
++		return ret;
++
++	inode_lock(inode);
++	ret = filemap_write_and_wait_range(inode->i_mapping, 0, LLONG_MAX);
++	if (!ret && !f2fs_is_atomic_file(inode) && !f2fs_compressed_file(inode)) {
++		set_inode_flag(inode, FI_PIN_FILE);
++		f2fs_mark_inode_dirty_sync(inode, true);
++	}
++	inode_unlock(inode);
++	mnt_drop_write_file(filp);
++
++	if (!ret && cmd == HMFS_IOC_PREPARE_PATCH_SPACE) {
++		if (put_user(val, (__u32 __user *)arg))
++			return -EFAULT;
++	}
++	return ret;
++}
++
++static int f2fs_hmfs_ioc_set_xattr_policy(struct file *filp, unsigned long arg,
++					  const char *xname, size_t xlen)
++{
++	struct mnt_idmap *idmap = file_mnt_idmap(filp);
++	struct inode *inode = file_inode(filp);
++	struct f2fs_sb_info *sbi = F2FS_I_SB(inode);
++	__u8 kbuf[16];
++	int ret;
++
++	if (WARN_ON_ONCE(xlen > sizeof(kbuf)))
++		return -EINVAL;
++	if (!S_ISREG(inode->i_mode) && !S_ISDIR(inode->i_mode))
++		return -EINVAL;
++	if (!arg || copy_from_user(kbuf, (const void __user *)arg, xlen))
++		return -EFAULT;
++	if (!inode_owner_or_capable(idmap, inode))
++		return -EACCES;
++	if (IS_NOQUOTA(inode))
++		return -EPERM;
++	if (f2fs_readonly(sbi->sb))
++		return -EROFS;
++
++	ret = mnt_want_write_file(filp);
++	if (ret)
++		return ret;
++
++	inode_lock(inode);
++	ret = f2fs_setxattr(inode, F2FS_XATTR_INDEX_TRUSTED, xname,
++			    kbuf, xlen, NULL, 0);
++	inode_unlock(inode);
++	mnt_drop_write_file(filp);
++	return ret;
++}
++
++static int f2fs_hmfs_ioc_get_xattr_policy(struct file *filp, unsigned long arg,
++					  const char *xname, size_t xlen)
++{
++	struct inode *inode = file_inode(filp);
++	__u8 kbuf[16];
++	int ret;
++
++	if (WARN_ON_ONCE(xlen > sizeof(kbuf)))
++		return -EINVAL;
++	if (!S_ISREG(inode->i_mode) && !S_ISDIR(inode->i_mode))
++		return -EINVAL;
++	if (!arg)
++		return -EFAULT;
++
++	memset(kbuf, 0, sizeof(kbuf));
++	inode_lock_shared(inode);
++	ret = f2fs_getxattr(inode, F2FS_XATTR_INDEX_TRUSTED, xname,
++			    kbuf, xlen, NULL);
++	inode_unlock_shared(inode);
++
++	if (ret < 0)
++		return ret;
++	if ((size_t)ret != xlen)
++		return -ENODATA;
++	if (copy_to_user((void __user *)arg, kbuf, xlen))
++		return -EFAULT;
++	return 0;
++}
++
++static int f2fs_hmfs_ioc_sync_install_meta(struct file *filp)
++{
++	struct inode *inode = file_inode(filp);
++
++	if (!S_ISREG(inode->i_mode) && !S_ISDIR(inode->i_mode))
++		return -EINVAL;
++	if (S_ISREG(inode->i_mode))
++		return filemap_write_and_wait_range(inode->i_mapping, 0, LLONG_MAX);
++	return 0;
++}
++
++static long f2fs_hmfs_compat_ioctl(struct file *filp, unsigned int cmd,
++				   unsigned long arg)
++{
++	switch (cmd) {
++	case HMFS_IOC_GET_NODE_FLAGS:
++		return f2fs_hmfs_ioc_get_node_flags(filp, arg);
++	case HMFS_IOC_SET_NODE_FLAGS_LEGACY:
++	case HMFS_IOC_SET_NODE_FLAGS:
++		return f2fs_hmfs_ioc_set_node_flags(filp, arg);
++	case HMFS_IOC_RESIZE_FS_EX:
++		return f2fs_hmfs_ioc_resize_fs_ex(filp, arg);
++	case HMFS_IOC_FLUSH_PATCH_META:
++	case HMFS_IOC_PREPARE_PATCH_SPACE:
++		return f2fs_hmfs_ioc_prepare_patch_space(filp, cmd, arg);
++	case HMFS_IOC_SET_SDP_POLICY:
++		return f2fs_hmfs_ioc_set_xattr_policy(
++			filp, arg, HMFS_XATTR_NAME_SDP,
++			sizeof(struct hmfs_compat_sdp_policy));
++	case HMFS_IOC_GET_SDP_POLICY:
++		return f2fs_hmfs_ioc_get_xattr_policy(
++			filp, arg, HMFS_XATTR_NAME_SDP,
++			sizeof(struct hmfs_compat_sdp_policy));
++	case HMFS_IOC_SET_EL5_POLICY:
++		return f2fs_hmfs_ioc_set_xattr_policy(
++			filp, arg, HMFS_XATTR_NAME_EL5,
++			sizeof(struct hmfs_compat_el5_policy));
++	case HMFS_IOC_GET_EL5_POLICY:
++		return f2fs_hmfs_ioc_get_xattr_policy(
++			filp, arg, HMFS_XATTR_NAME_EL5,
++			sizeof(struct hmfs_compat_el5_policy));
++	case HMFS_IOC_SYNC_INSTALL_META:
++		return f2fs_hmfs_ioc_sync_install_meta(filp);
++	default:
++		return -ENOTTY;
++	}
++}
++
++#endif /* __KERNEL__ */
++
++#endif /* __F2FS_HMFS_IOCTL_COMPAT_H__ */
+diff --git a/fs/f2fs/segment.c b/fs/f2fs/segment.c
+index afa6662..b24c471 100644
+--- a/fs/f2fs/segment.c
++++ b/fs/f2fs/segment.c
+@@ -173,6 +173,7 @@ bool f2fs_need_SSR(struct f2fs_sb_info *sbi)
+ 	int node_secs = get_blocktype_secs(sbi, F2FS_DIRTY_NODES);
+ 	int dent_secs = get_blocktype_secs(sbi, F2FS_DIRTY_DENTS);
+ 	int imeta_secs = get_blocktype_secs(sbi, F2FS_DIRTY_IMETA);
++	unsigned int base_thresh;
+ 
+ 	if (f2fs_lfs_mode(sbi))
+ 		return false;
+@@ -181,8 +182,19 @@ bool f2fs_need_SSR(struct f2fs_sb_info *sbi)
+ 	if (unlikely(is_sbi_flag_set(sbi, SBI_CP_DISABLED)))
+ 		return true;
+ 
+-	return free_sections(sbi) <= (node_secs + 2 * dent_secs + imeta_secs +
+-			SM_I(sbi)->min_ssr_sections + reserved_sections(sbi));
++	base_thresh = node_secs + 2 * dent_secs + imeta_secs +
++			SM_I(sbi)->min_ssr_sections + reserved_sections(sbi);
++#ifdef CONFIG_F2FS_FLEXIBLE_SSR
++	if (free_sections(sbi) <= base_thresh)
++		return true;
++	if (TOTAL_SEGS(sbi) > 0 &&
++	    dirty_segments(sbi) >= (TOTAL_SEGS(sbi) >> 2) &&
++	    free_segments(sbi) < (TOTAL_SEGS(sbi) >> 1))
++		return true;
++	return false;
++#else
++	return free_sections(sbi) <= base_thresh;
++#endif
+ }
+ 
+ void f2fs_abort_atomic_write(struct inode *inode, bool clean)

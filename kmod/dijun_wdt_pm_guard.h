@@ -22,7 +22,11 @@
 #define DIJUN_WDT_TARGET_DEV_NAME "ec00c000.watchdog"
 #define DIJUN_WDT_GUARD_DEV_NAME  "dijun_wdt_pm_guard"
 
-typedef int (*dijun_wdt_pause_fn_t)(int pause);
+#ifdef __KERNEL__
+typedef int (*dijun_wdt_pause_fn_t)(u32 pause);
+#else
+typedef int (*dijun_wdt_pause_fn_t)(uint32_t pause);
+#endif
 
 struct dijun_wdt_pm_state {
 	unsigned long pause_count;
@@ -53,7 +57,7 @@ static inline int dijun_wdt_sm_suspend_noirq(struct dijun_wdt_pm_state *st,
 	if (st->currently_paused != 0)
 		return 0;
 
-	rc = pause_fn(1);
+	rc = pause_fn(1U);
 	if (rc != 0)
 		return rc;
 
@@ -72,7 +76,7 @@ static inline int dijun_wdt_sm_resume_noirq(struct dijun_wdt_pm_state *st,
 	if (st->currently_paused == 0)
 		return 0;
 
-	rc = pause_fn(0);
+	rc = pause_fn(0U);
 	if (rc == 0) {
 		st->currently_paused = 0;
 		st->resume_count++;
@@ -93,7 +97,7 @@ static inline bool dijun_wdt_sm_failsafe_restore(struct dijun_wdt_pm_state *st,
 	if (!st || !pause_fn || st->currently_paused == 0)
 		return false;
 
-	rc = pause_fn(0);
+	rc = pause_fn(0U);
 	st->currently_paused = 0;
 	if (rc == 0)
 		st->resume_count++;

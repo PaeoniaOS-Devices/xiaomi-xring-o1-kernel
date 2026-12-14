@@ -1,0 +1,152 @@
+diff --git a/fs/exec.c b/fs/exec.c
+index 4773e01..d40b097 100644
+--- a/fs/exec.c
++++ b/fs/exec.c
+@@ -28,6 +28,7 @@
+ #include <linux/file.h>
+ #include <linux/fdtable.h>
+ #include <linux/mm.h>
++#include <linux/mman.h>
+ #include <linux/stat.h>
+ #include <linux/fcntl.h>
+ #include <linux/futex.h>
+@@ -707,23 +708,133 @@ int setup_arg_pages(struct linux_binprm *bprm,
+ 	/* mprotect_fixup is overkill to remove the temporary stack flags */
+ 	vm_flags_clear(vma, VM_STACK_INCOMPLETE_SETUP);
+ 
+-	stack_expand = 131072UL; /* randomly 32*4k (or 2*64k) pages */
+ 	stack_size = vma->vm_end - vma->vm_start;
+ 	/*
+ 	 * Align this down to a page boundary as expand_stack
+ 	 * will align it up.
+ 	 */
+ 	rlim_stack = bprm->rlim_stack.rlim_cur & __PAGE_MASK;
++	current->mm->start_stack = bprm->p;
++
++	/*
++	 * HarmonyOS NEXT 7.0 musl pthread_getattr_np() probes the main-thread
++	 * [stack] VMA via linear per-page mremap(), and callers such as
++	 * libarkweb_engine.so::PAC_Isolate::Throw() cache the first shallow
++	 * result permanently in TLS. With Linux's default 128 KiB initial
++	 * expansion, deep JS exception stacks (>132 KiB) trip brk #0 (SIGTRAP).
++	 *
++	 * Pre-expand native 64-bit tasks up to 8 MiB (clamped by rlim_stack),
++	 * with a 3-tier fail-safe fallback {8 MiB, 2 MiB, 128 KiB}. Because
++	 * load_elf_binary() invokes setup_arg_pages() after begin_new_exec()
++	 * and before elf_load(), reserve virtual/commit headroom on speculative
++	 * tiers (>128 KiB growth) when RLIMIT_AS is finite or overcommit=2 so
++	 * subsequent ELF/interpreter/vDSO mappings do not die with SIGSEGV.
++	 * Keep 32-bit/compat tasks strictly on upstream 128 KiB.
++	 */
++	{
++		static const struct {
++			unsigned long target;
++			unsigned long reserve;
++		} hmos_stack_tiers[] = {
++			{ 8388608UL, 8388608UL }, /* 8 MiB (keep >= 8 MiB) */
++			{ 2097152UL, 1048576UL }, /* 2 MiB (keep >= 1 MiB) */
++			{ 131072UL,  0UL },       /* Linux default 128 KiB */
++		};
++		size_t start_idx = (IS_ENABLED(CONFIG_64BIT) && !is_compat_task()) ?
++				   0 : (ARRAY_SIZE(hmos_stack_tiers) - 1);
++		unsigned long rlim_as = rlimit(RLIMIT_AS);
++		unsigned long rlim_as_pg = rlim_as >> PAGE_SHIFT;
++		unsigned long cur_vm_pg = mm->total_vm;
++		unsigned long last_expand = 0;
++		bool have_last = false;
++		size_t i;
++
++		ret = -ENOMEM;
++		for (i = start_idx; i < ARRAY_SIZE(hmos_stack_tiers); i++) {
++			unsigned long want_size;
++			unsigned long grow_bytes;
++			unsigned long reserve = hmos_stack_tiers[i].reserve;
++
++			if (check_add_overflow(stack_size,
++					       hmos_stack_tiers[i].target,
++					       &want_size))
++				want_size = rlim_stack;
++			stack_expand = min(rlim_stack, want_size);
++
++			grow_bytes = (stack_expand > stack_size) ?
++				     (stack_expand - stack_size) : 0;
++			if (reserve && grow_bytes > 131072UL) {
++				unsigned long grow_pg =
++					DIV_ROUND_UP(grow_bytes, PAGE_SIZE) +
++					(IS_ENABLED(CONFIG_STACK_GROWSUP) ? 1UL : 0UL);
++				unsigned long res_pg = reserve >> PAGE_SHIFT;
++				unsigned long need_pg;
++
++				if (rlim_as != RLIM_INFINITY &&
++				    (check_add_overflow(cur_vm_pg, grow_pg,
++							&need_pg) ||
++				     check_add_overflow(need_pg, res_pg,
++							&need_pg) ||
++				     need_pg > rlim_as_pg)) {
++					ret = -ENOMEM;
++					continue;
++				}
++				if (unlikely(READ_ONCE(sysctl_overcommit_memory) ==
++					     OVERCOMMIT_NEVER)) {
++					unsigned long lim = vm_commit_limit();
++					unsigned long used = vm_memory_committed();
++
++					if (check_add_overflow(used, grow_pg,
++							       &need_pg) ||
++					    check_add_overflow(need_pg, res_pg,
++							       &need_pg) ||
++					    need_pg > lim) {
++						ret = -ENOMEM;
++						continue;
++					}
++				}
++			}
+ 
+-	stack_expand = min(rlim_stack, stack_size + stack_expand);
++			if (have_last && stack_expand == last_expand)
++				continue;
++			last_expand = stack_expand;
++			have_last = true;
+ 
+ #ifdef CONFIG_STACK_GROWSUP
+-	stack_base = vma->vm_start + stack_expand;
++			if (check_add_overflow(vma->vm_start, stack_expand,
++					       &stack_base)) {
++				ret = -ENOMEM;
++				continue;
++			}
++			if (stack_base >= vma->vm_end) {
++				unsigned long up_end;
++
++				if (check_add_overflow(stack_base & PAGE_MASK,
++						       PAGE_SIZE, &up_end) ||
++				    (up_end > vma->vm_end &&
++				     find_vma_intersection(mm, vma->vm_end,
++							   up_end))) {
++					ret = -ENOMEM;
++					continue;
++				}
++			}
+ #else
+-	stack_base = vma->vm_end - stack_expand;
++			if (vma->vm_end < stack_expand) {
++				ret = -ENOMEM;
++				continue;
++			}
++			stack_base = vma->vm_end - stack_expand;
++			if (stack_base < vma->vm_start &&
++			    find_vma_intersection(mm, stack_base, vma->vm_start)) {
++				ret = -ENOMEM;
++				continue;
++			}
+ #endif
+-	current->mm->start_stack = bprm->p;
+-	ret = expand_stack_locked(vma, stack_base);
++			ret = expand_stack_locked(vma, stack_base);
++			if (!ret)
++				break;
++		}
++	}
+ 	if (ret)
+ 		ret = -EFAULT;
+ 

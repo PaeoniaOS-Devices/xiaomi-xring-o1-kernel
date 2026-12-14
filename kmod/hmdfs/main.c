@@ -46,6 +46,7 @@ struct syncfs_item {
 	struct list_head list;
 	struct completion done;
 	bool need_abort;
+	int ret;
 };
 
 static DEFINE_IDA(hmdfs_sb_seq);
@@ -263,6 +264,22 @@ static void hmdfs_evict_inode(struct inode *inode)
 	}
 }
 
+static void hmdfs_free_mount_options(struct hmdfs_sb_info *sbi)
+{
+	kfree(sbi->local_src);
+	sbi->local_src = NULL;
+	kfree(sbi->local_dst);
+	sbi->local_dst = NULL;
+	kfree(sbi->real_dst);
+	sbi->real_dst = NULL;
+	kfree(sbi->cache_dir);
+	sbi->cache_dir = NULL;
+	kfree(sbi->cloud_dir);
+	sbi->cloud_dir = NULL;
+	kfree(sbi->no_delete_name);
+	sbi->no_delete_name = NULL;
+}
+
 static void hmdfs_put_super(struct super_block *sb)
 {
 	struct hmdfs_sb_info *sbi = hmdfs_sb(sb);
@@ -282,12 +299,7 @@ static void hmdfs_put_super(struct super_block *sb)
 	if (sbi->system_cred)
 		put_cred(sbi->system_cred);
 	hmdfs_destroy_writeback(sbi);
-	kfree(sbi->local_src);
-	kfree(sbi->local_dst);
-	kfree(sbi->real_dst);
-	kfree(sbi->cache_dir);
-	kfree(sbi->cloud_dir);
-	kfree(sbi->no_delete_name);
+	hmdfs_free_mount_options(sbi);
 	kfifo_free(&sbi->notify_fifo);
 	sb->s_fs_info = NULL;
 	sbi->lower_sb = NULL;
@@ -429,6 +441,7 @@ static int hmdfs_sync_fs(struct super_block *sb, int wait)
 {
 	int time_left;
 	int err = 0;
+	int remote_ret = 0;
 	struct hmdfs_peer *con = NULL;
 	struct hmdfs_sb_info *sbi = hmdfs_sb(sb);
 	int syncfs_timeout = get_cmd_timeout(sbi, F_SYNCFS);
@@ -439,6 +452,7 @@ static int hmdfs_sync_fs(struct super_block *sb, int wait)
 
 	trace_hmdfs_syncfs_enter(sbi);
 
+	item.ret = 0;
 	spin_lock(&sbi->hsi.list_lock);
 	if (!sbi->hsi.is_executing) {
 		sbi->hsi.is_executing = true;
@@ -451,8 +465,10 @@ static int hmdfs_sync_fs(struct super_block *sb, int wait)
 		wait_for_completion(&item.done);
 	}
 
-	if (item.need_abort)
+	if (item.need_abort) {
+		err = item.ret;
 		goto out;
+	}
 
 	/*
 	 * Syncfs can not concurrent in hmdfs_sync_fs. Because we should make
@@ -518,14 +534,20 @@ static int hmdfs_sync_fs(struct super_block *sb, int wait)
 			continue;
 		}
 
-		err = hmdfs_send_syncfs(con, syncfs_timeout);
-		if (err) {
-			hmdfs_warning("send syncfs failed with %d on node %llu",
-				      err, con->device_id);
-			sbi->hsi.remote_ret = err;
-			peer_put(con);
-			mutex_lock(&sbi->connections.node_lock);
-			continue;
+		{
+			int send_err = hmdfs_send_syncfs(con, syncfs_timeout);
+
+			if (send_err) {
+				hmdfs_warning("send syncfs failed with %d on node %llu",
+					      send_err, con->device_id);
+				spin_lock(&sbi->hsi.v_lock);
+				if (!sbi->hsi.remote_ret)
+					sbi->hsi.remote_ret = send_err;
+				spin_unlock(&sbi->hsi.v_lock);
+				peer_put(con);
+				mutex_lock(&sbi->connections.node_lock);
+				continue;
+			}
 		}
 
 		atomic_inc(&sbi->hsi.wait_count);
@@ -546,11 +568,16 @@ static int hmdfs_sync_fs(struct super_block *sb, int wait)
 		err = -EINTR;
 	}
 
-	if (!err && sbi->hsi.remote_ret)
-		err = sbi->hsi.remote_ret;
+	spin_lock(&sbi->hsi.v_lock);
+	remote_ret = sbi->hsi.remote_ret;
+	spin_unlock(&sbi->hsi.v_lock);
+	if (!err && remote_ret)
+		err = remote_ret;
 
-	/* Abandon syncfs processes in pending_list */
+	/* Propagate this round's final status to all merged waiters */
 	list_for_each_entry_safe(entry, tmp, &sbi->hsi.pending_list, list) {
+		list_del_init(&entry->list);
+		entry->ret = err;
 		entry->need_abort = true;
 		complete(&entry->done);
 	}
@@ -565,6 +592,7 @@ static int hmdfs_sync_fs(struct super_block *sb, int wait)
 					list);
 		list_del_init(&entry->list);
 		list_splice_init(&sbi->hsi.wait_list, &sbi->hsi.pending_list);
+		entry->ret = 0;
 		entry->need_abort = false;
 		complete(&entry->done);
 	}
@@ -921,6 +949,7 @@ static int hmdfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	sbi->local_src = get_full_path(&lower_path);
 	if (!sbi->local_src) {
 		hmdfs_err("get local_src failed!");
+		err = -ENOMEM;
 		goto out_sput;
 	}
 
@@ -985,11 +1014,7 @@ out_freesbi:
 		hmdfs_destroy_server_writeback(sbi);
 		kfifo_free(&sbi->notify_fifo);
 		hmdfs_free_sb_seq(sbi->seq);
-		kfree(sbi->local_src);
-		kfree(sbi->local_dst);
-		kfree(sbi->real_dst);
-		kfree(sbi->cache_dir);
-		kfree(sbi->cloud_dir);
+		hmdfs_free_mount_options(sbi);
 		kfree(sbi->s_server_statis);
 		kfree(sbi->s_client_statis);
 		kfree(sbi);

@@ -1,0 +1,59 @@
+From: Hi-Jiajun <Hi-Jiajun@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 13:33:00 +0800
+Subject: [PATCH] ipc: export init_ipc_ns and put_ipc_ns for modular rust_binder (6.18.67 KMI-6)
+
+When CONFIG_IPC_NS=y (enabled by k1-bbml2-docker-podman.config) is paired
+with modular CONFIG_ANDROID_BINDER_IPC_RUST=m (drivers/android/binder/rust_binder.ko),
+rust_binderfs.c references init_ipc_ns and put_ipc_ns under #if defined(CONFIG_IPC_NS).
+
+Under KMI-5 (6.18.32), those two EXPORT_SYMBOL_GPL lines were bundled inside
+patches/10-xring-opt/0009-docker-podman-net-sysvipc-kabi-fused-with-mptcp.patch.
+Since KMI-6 drops all KMI-5 struct-layout shims, isolate only the two clean
+GPL exports here for 6.18-lts-hmos without touching any KMI-5 patch.
+
+Signed-off-by: Hi-Jiajun <Hi-Jiajun@users.noreply.github.com>
+---
+ ipc/msgutil.c   | 2 ++
+ ipc/namespace.c | 2 ++
+ 2 files changed, 4 insertions(+)
+
+diff --git a/ipc/msgutil.c b/ipc/msgutil.c
+index 2b93abb..e2ee1ef 100644
+--- a/ipc/msgutil.c
++++ b/ipc/msgutil.c
+@@ -16,6 +16,7 @@
+ #include <linux/uaccess.h>
+ #include <linux/sched.h>
+ #include <linux/nstree.h>
++#include <linux/export.h>
+ 
+ #include "util.h"
+ 
+@@ -35,6 +36,7 @@ struct ipc_namespace init_ipc_ns = {
+ #endif
+ 	.ns.ns_type = ns_common_type(&init_ipc_ns),
+ };
++EXPORT_SYMBOL_GPL(init_ipc_ns);
+ 
+ struct msg_msgseg {
+ 	struct msg_msgseg *next;
+diff --git a/ipc/namespace.c b/ipc/namespace.c
+index b69da8c..14aaa8e 100644
+--- a/ipc/namespace.c
++++ b/ipc/namespace.c
+@@ -17,6 +17,7 @@
+ #include <linux/proc_ns.h>
+ #include <linux/nstree.h>
+ #include <linux/sched/task.h>
++#include <linux/export.h>
+ 
+ #include "util.h"
+ 
+@@ -209,6 +210,7 @@ void put_ipc_ns(struct ipc_namespace *ns)
+ 			schedule_work(&free_ipc_work);
+ 	}
+ }
++EXPORT_SYMBOL_GPL(put_ipc_ns);
+ 
+ static struct ns_common *ipcns_get(struct task_struct *task)
+ {

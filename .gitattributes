@@ -3,3 +3,8 @@
 *.dtbo binary
 *.img binary
 *.symvers -whitespace
+patches/*.patch -whitespace
+patches/*/*.patch -whitespace
+kmod/dijun_hmos_ipc/access_tokenid.c whitespace=-blank-at-eof
+kmod/dijun_hmos_ipc/binder_alloc.c whitespace=-blank-at-eof
+kmod/dijun_hmos_ipc/binder_alloc.h whitespace=-blank-at-eof

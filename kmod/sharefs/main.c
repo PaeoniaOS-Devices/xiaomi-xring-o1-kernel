@@ -117,20 +117,20 @@ static int sharefs_fill_super(struct super_block *sb, struct fs_context *fc)
 	inode = sharefs_iget(sb, d_inode(lower_path.dentry));
 	if (IS_ERR(inode)) {
 		err = PTR_ERR(inode);
-		goto out_pput;
+		goto out_sput;
 	}
 	sharefs_root_inode_perm_init(inode);
 	sb->s_root = d_make_root(inode);
 	if (!sb->s_root) {
 		err = -ENOMEM;
-		goto out_pput;
+		goto out_sput;
 	}
 
 	/* link the upper and lower dentries */
 	sb->s_root->d_fsdata = NULL;
 	err = new_dentry_private_data(sb->s_root);
 	if (err)
-		goto out_pput;
+		goto out_freeroot;
 
 	/* set the lower dentries for s_root */
 	sharefs_set_lower_path(sb->s_root, &lower_path);
@@ -141,6 +141,14 @@ static int sharefs_fill_super(struct super_block *sb, struct fs_context *fc)
 		       dev_name, lower_sb->s_type->name);
 	goto out; /* all is well */
 
+out_freeroot:
+	dput(sb->s_root);
+	sb->s_root = NULL;
+out_sput:
+	sharefs_set_lower_super(sb, NULL);
+	atomic_dec(&lower_sb->s_active);
+	kfree(sb->s_fs_info);
+	sb->s_fs_info = NULL;
 out_pput:
 	path_put(&lower_path);
 out:
@@ -182,7 +190,7 @@ static struct file_system_type sharefs_fs_type = {
 	.owner		= THIS_MODULE,
 	.name		= SHAREFS_NAME,
 	.init_fs_context = sharefs_init_fs_context,
-	.kill_sb	= generic_shutdown_super,
+	.kill_sb	= kill_anon_super,
 	.fs_flags	= 0,
 };
 

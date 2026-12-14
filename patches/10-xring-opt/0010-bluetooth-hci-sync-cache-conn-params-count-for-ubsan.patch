@@ -1,0 +1,36 @@
+diff --git a/net/bluetooth/hci_sync.c b/net/bluetooth/hci_sync.c
+index c4c9fd6..8fc2c7a 100644
+--- a/net/bluetooth/hci_sync.c
++++ b/net/bluetooth/hci_sync.c
+@@ -2686,18 +2686,19 @@ static struct conn_params *conn_params_copy(struct list_head *list, size_t *n)
+ {
+ 	struct hci_conn_params *params;
+ 	struct conn_params *p;
+-	size_t i;
++	size_t count, i;
+ 
+ 	rcu_read_lock();
+ 
+ 	i = 0;
+ 	list_for_each_entry_rcu(params, list, action)
+ 		++i;
+-	*n = i;
++	count = i;
++	*n = count;
+ 
+ 	rcu_read_unlock();
+ 
+-	p = kvcalloc(*n, sizeof(struct conn_params), GFP_KERNEL);
++	p = kvcalloc(count, sizeof(struct conn_params), GFP_KERNEL);
+ 	if (!p)
+ 		return NULL;
+ 
+@@ -2706,7 +2707,7 @@ static struct conn_params *conn_params_copy(struct list_head *list, size_t *n)
+ 	i = 0;
+ 	list_for_each_entry_rcu(params, list, action) {
+ 		/* Racing adds are handled in next scan update */
+-		if (i >= *n)
++		if (i >= count)
+ 			break;
+ 
+ 		/* No hdev->lock, but: addr, addr_type are immutable.

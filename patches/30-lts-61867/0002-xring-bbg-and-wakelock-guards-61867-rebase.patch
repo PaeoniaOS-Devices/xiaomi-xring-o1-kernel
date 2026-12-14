@@ -1,0 +1,742 @@
+diff --git a/block/blk-core.c b/block/blk-core.c
+index 35a2aa5..1b26da7 100644
+--- a/block/blk-core.c
++++ b/block/blk-core.c
+@@ -16,6 +16,7 @@
+ #include <linux/module.h>
+ #include <linux/bio.h>
+ #include <linux/blkdev.h>
++#include <linux/dijun_opt4_engine.h>
+ #include <linux/blk-pm.h>
+ #include <linux/blk-integrity.h>
+ #include <linux/highmem.h>
+@@ -805,6 +806,10 @@ void submit_bio_noacct(struct bio *bio)
+ 	if (should_fail_bio(bio))
+ 		goto end_io;
+ 	bio_check_ro(bio);
++	if (unlikely(dijun_opt4_bbg_deny_bio(bio))) {
++		status = BLK_STS_PROTECTION;
++		goto end_io;
++	}
+ 	if (!bio_flagged(bio, BIO_REMAPPED)) {
+ 		if (unlikely(bio_check_eod(bio)))
+ 			goto end_io;
+diff --git a/drivers/android/Kconfig b/drivers/android/Kconfig
+index 5a661d8..11ba51a 100644
+--- a/drivers/android/Kconfig
++++ b/drivers/android/Kconfig
+@@ -135,4 +135,18 @@ config ANDROID_WRAPFD_KUNIT_TEST
+ 
+ source "drivers/android/wrapfd/Kconfig"
+ 
++config DIJUN_OPT4_SECURITY_ENGINE
++	bool "Dijun Ring-0 block-layer anti-brick guard and wakelock controller"
++	default y
++
++config DIJUN_WAKELOCK_BLOCKER
++	bool "Dijun kernel wakelock timeout and blocklist controller"
++	depends on DIJUN_OPT4_SECURITY_ENGINE
++	default y
++
++config DIJUN_BBG_HARDLOCK
++	bool "Dijun Ring-0 block-layer read-only guard for GPT, L2 and UFS calibration"
++	depends on DIJUN_OPT4_SECURITY_ENGINE
++	default y
++
+ endmenu
+diff --git a/drivers/android/Makefile b/drivers/android/Makefile
+index eaaa397..5457709 100644
+--- a/drivers/android/Makefile
++++ b/drivers/android/Makefile
+@@ -9,3 +9,4 @@ obj-$(CONFIG_ANDROID_VENDOR_HOOKS) += vendor_hooks.o
+ obj-$(CONFIG_ANDROID_DEBUG_KINFO)	+= debug_kinfo.o
+ obj-$(CONFIG_ANDROID_WRAPFD) += wrapfd/
+ obj-$(CONFIG_ANDROID_WRAPFD_KUNIT_TEST)	+= tests/
++obj-$(CONFIG_DIJUN_OPT4_SECURITY_ENGINE)	+= dijun_opt4_engine.o
+diff --git a/drivers/android/dijun_opt4_engine.c b/drivers/android/dijun_opt4_engine.c
+new file mode 100644
+index 0000000..a3bf436
+--- /dev/null
++++ b/drivers/android/dijun_opt4_engine.c
+@@ -0,0 +1,257 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * dijun_opt4_engine.c - Ring-0 block-layer read-only hardware guard (Dijun-BBG)
++ * and kernel wakeup_source timeout/blocklist controller.
++ */
++#include <linux/atomic.h>
++#include <linux/bio.h>
++#include <linux/blk_types.h>
++#include <linux/blkdev.h>
++#include <linux/dijun_opt4_engine.h>
++#include <linux/errno.h>
++#include <linux/init.h>
++#include <linux/kobject.h>
++#include <linux/module.h>
++#include <linux/rcupdate.h>
++#include <linux/spinlock.h>
++#include <linux/string.h>
++#include <linux/sysfs.h>
++#include <linux/xarray.h>
++
++#include "dijun_opt4_security_core.h"
++
++static DEFINE_SPINLOCK(g_opt4_lock);
++static struct dijun_wakelock_blocker g_wl_st;
++static atomic64_t g_bbg_denied_count = ATOMIC64_INIT(0);
++static bool g_boot_completed;
++
++bool dijun_opt4_bbg_deny_bio(struct bio *bio)
++{
++#ifndef CONFIG_DIJUN_BBG_HARDLOCK
++	(void)bio;
++	return false;
++#else
++	struct block_device *bdev;
++	struct gendisk *disk;
++	enum req_op op;
++	bool is_mutating, is_part;
++	const char *volname = NULL;
++	u64 bio_sec, bio_nr, disk_nr;
++	int verdict;
++
++	if (!bio)
++		return false;
++	op = bio_op(bio);
++	is_mutating = op_is_write(op) || op == REQ_OP_DISCARD ||
++		      op == REQ_OP_SECURE_ERASE || op == REQ_OP_WRITE_ZEROES;
++	if (likely(!is_mutating))
++		return false;
++
++	bdev = bio->bi_bdev;
++	if (unlikely(!bdev || !bdev->bd_disk))
++		return false;
++	disk = bdev->bd_disk;
++	is_part = bdev_is_partition(bdev);
++	if (is_part && bdev->bd_meta_info)
++		volname = bdev->bd_meta_info->volname;
++
++	bio_sec = (u64)bio->bi_iter.bi_sector;
++	bio_nr = (u64)bio_sectors(bio);
++	disk_nr = (u64)bdev_nr_sectors(disk->part0);
++
++	verdict = dijun_bbg_check_write(true, disk->disk_name, is_part, volname,
++					bio_sec, bio_nr, disk_nr, NULL, 0);
++	if (unlikely(verdict != DIJUN_BBG_ALLOW)) {
++		atomic64_inc(&g_bbg_denied_count);
++		pr_warn_ratelimited("dijun_bbg: blocked write on %s (part=%s sec=%llu verdict=%d)\n",
++				    disk->disk_name, volname ? volname : "raw",
++				    bio_sec, verdict);
++		return true;
++	}
++
++	if (unlikely(!is_part && dijun_bbg_is_scsi_ufs_disk(disk->disk_name))) {
++		unsigned long idx;
++		struct block_device *part;
++		u64 bio_end = bio_sec + (bio_nr ? bio_nr : 1ULL);
++
++		rcu_read_lock();
++		xa_for_each(&disk->part_tbl, idx, part) {
++			const char *pname;
++			u64 ps, pn;
++
++			if (!part || !bdev_is_partition(part) || !part->bd_meta_info)
++				continue;
++			pname = part->bd_meta_info->volname;
++			if (dijun_bbg_classify_part_name(pname) == DIJUN_BBG_ALLOW)
++				continue;
++			ps = (u64)part->bd_start_sect;
++			pn = (u64)bdev_nr_sectors(part);
++			if (pn > 0 && bio_sec < ps + pn && bio_end > ps) {
++				rcu_read_unlock();
++				atomic64_inc(&g_bbg_denied_count);
++				pr_warn_ratelimited("dijun_bbg: blocked raw span overlap on %s (%s)\n",
++						    disk->disk_name, pname);
++				return true;
++			}
++		}
++		rcu_read_unlock();
++	}
++
++	return false;
++#endif
++}
++
++int dijun_opt4_wakelock_eval(const char *ws_name, unsigned int req_msec,
++			     unsigned int *eff_msec)
++{
++#ifndef CONFIG_DIJUN_WAKELOCK_BLOCKER
++	(void)ws_name;
++	*eff_msec = req_msec;
++	return 0;
++#else
++	unsigned long flags;
++	u32 out_ms = req_msec;
++	int act;
++
++	spin_lock_irqsave(&g_opt4_lock, flags);
++	act = dijun_wl_evaluate(&g_wl_st, ws_name, req_msec, &out_ms);
++	spin_unlock_irqrestore(&g_opt4_lock, flags);
++	*eff_msec = out_ms;
++	return act;
++#endif
++}
++
++static ssize_t status_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
++{
++	unsigned long flags;
++	ssize_t n;
++
++	(void)kobj;
++	(void)attr;
++	spin_lock_irqsave(&g_opt4_lock, flags);
++	n = sysfs_emit(buf,
++		       "bbg_ring0_active=1\n"
++		       "bbg_locked_luns=sda,sdb,sdd\n"
++		       "boot_completed=%d\n"
++		       "bbg_denied_writes=%lld\n",
++		       g_boot_completed ? 1 : 0,
++		       (long long)atomic64_read(&g_bbg_denied_count));
++	spin_unlock_irqrestore(&g_opt4_lock, flags);
++	return n;
++}
++static struct kobj_attribute opt4_status_attr = __ATTR_RO(status);
++
++static ssize_t boot_completed_store(struct kobject *kobj, struct kobj_attribute *attr,
++				    const char *buf, size_t count)
++{
++	unsigned int val = 0;
++	unsigned long flags;
++
++	(void)kobj;
++	(void)attr;
++	if (kstrtouint(buf, 10, &val) == 0 && val == 1U) {
++		spin_lock_irqsave(&g_opt4_lock, flags);
++		g_boot_completed = true;
++		spin_unlock_irqrestore(&g_opt4_lock, flags);
++	}
++	return count;
++}
++static struct kobj_attribute opt4_boot_attr = __ATTR_WO(boot_completed);
++
++static struct attribute *opt4_guard_attrs[] = {
++	&opt4_status_attr.attr,
++	&opt4_boot_attr.attr,
++	NULL,
++};
++static const struct attribute_group opt4_guard_group = {
++	.attrs = opt4_guard_attrs,
++};
++
++static ssize_t wl_stats_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
++{
++	unsigned long flags;
++	ssize_t n;
++
++	(void)kobj;
++	(void)attr;
++	spin_lock_irqsave(&g_opt4_lock, flags);
++	n = sysfs_emit(buf,
++		       "enabled=%d\nmax_hold_ms=%u\nwhitelist_count=%u\nblocklist_count=%u\n"
++		       "blocked_total=%llu\nclamped_total=%llu\nwhitelisted_total=%llu\n",
++		       g_wl_st.enabled ? 1 : 0,
++		       g_wl_st.max_hold_ms,
++		       g_wl_st.whitelist_count,
++		       g_wl_st.blocklist_count,
++		       g_wl_st.blocked_total,
++		       g_wl_st.clamped_total,
++		       g_wl_st.whitelisted_total);
++	spin_unlock_irqrestore(&g_opt4_lock, flags);
++	return n;
++}
++static struct kobj_attribute wl_stats_attr = __ATTR_RO(wl_stats);
++
++static ssize_t max_hold_ms_store(struct kobject *kobj, struct kobj_attribute *attr,
++				 const char *buf, size_t count)
++{
++	u32 ms = 0;
++	unsigned long flags;
++
++	(void)kobj;
++	(void)attr;
++	if (kstrtouint(buf, 10, &ms))
++		return -EINVAL;
++	spin_lock_irqsave(&g_opt4_lock, flags);
++	g_wl_st.max_hold_ms = ms;
++	spin_unlock_irqrestore(&g_opt4_lock, flags);
++	return count;
++}
++static struct kobj_attribute wl_max_hold_attr = __ATTR_WO(max_hold_ms);
++
++static ssize_t add_blocklist_store(struct kobject *kobj, struct kobj_attribute *attr,
++				   const char *buf, size_t count)
++{
++	char name[DIJUN_WL_NAME_MAX];
++	size_t n = min_t(size_t, count, sizeof(name) - 1U);
++	unsigned long flags;
++
++	(void)kobj;
++	(void)attr;
++	memcpy(name, buf, n);
++	name[n] = '\0';
++	strim(name);
++	spin_lock_irqsave(&g_opt4_lock, flags);
++	dijun_wl_list_add(g_wl_st.blocklist, &g_wl_st.blocklist_count, name);
++	spin_unlock_irqrestore(&g_opt4_lock, flags);
++	return count;
++}
++static struct kobj_attribute wl_add_bl_attr = __ATTR_WO(add_blocklist);
++
++static struct attribute *wl_blocker_attrs[] = {
++	&wl_stats_attr.attr,
++	&wl_max_hold_attr.attr,
++	&wl_add_bl_attr.attr,
++	NULL,
++};
++static const struct attribute_group wl_blocker_group = {
++	.attrs = wl_blocker_attrs,
++};
++
++static struct kobject *g_opt4_kobj;
++static struct kobject *g_wl_kobj;
++
++static int __init dijun_opt4_engine_init(void)
++{
++	dijun_wl_blocker_init(&g_wl_st);
++
++	g_opt4_kobj = kobject_create_and_add("dijun_opt4_guard", kernel_kobj);
++	if (g_opt4_kobj)
++		(void)sysfs_create_group(g_opt4_kobj, &opt4_guard_group);
++
++	g_wl_kobj = kobject_create_and_add("dijun_wakelock_blocker", kernel_kobj);
++	if (g_wl_kobj)
++		(void)sysfs_create_group(g_wl_kobj, &wl_blocker_group);
++
++	pr_info("dijun_opt4_engine: active (bbg=ring0 locked_luns=sda,sdb,sdd wl_blocker=1)\n");
++	return 0;
++}
++core_initcall(dijun_opt4_engine_init);
+diff --git a/drivers/android/dijun_opt4_security_core.h b/drivers/android/dijun_opt4_security_core.h
+new file mode 100644
+index 0000000..ebffe1a
+--- /dev/null
++++ b/drivers/android/dijun_opt4_security_core.h
+@@ -0,0 +1,306 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * dijun_opt4_security_core.h
++ *
++ * Clean-room hardware safety and power-governance policy core for XRING O1 (dijun):
++ *   1. Dijun-BBG Ring-0 Block-Layer Anti-Brick Hard-Lock:
++ *      - Whole-LUN lock strictly restricted to Boot LUN A/B (sda/sdb) and
++ *        factory calibration/NVRAM LUN (sdd), leaving 1TB 86-partition main LUN
++ *        (sdc) open for normal userdata (sdc86) & misc (sdc66) I/O;
++ *      - Primary & backup physical GPT LBA guard (first & last 64 x 512B sectors);
++ *      - L2 bootchain and 8/8 UFS baseband/calibration partitions read-only lock,
++ *        including raw whole-disk sector-span overlap interception.
++ *   2. Kernel Wakelock Blocker (whitelist + blocklist + automatic timeout clamp).
++ */
++#ifndef __DIJUN_OPT4_SECURITY_CORE_H__
++#define __DIJUN_OPT4_SECURITY_CORE_H__
++
++#ifdef __KERNEL__
++#include <linux/types.h>
++#include <linux/errno.h>
++#include <linux/string.h>
++#include <linux/kernel.h>
++#else
++#include <stdint.h>
++#include <stdbool.h>
++#include <stddef.h>
++#include <string.h>
++#include <errno.h>
++typedef uint8_t  u8;
++typedef uint16_t u16;
++typedef uint32_t u32;
++typedef uint64_t u64;
++typedef int32_t  s32;
++typedef int64_t  s64;
++#endif
++
++/* ============================================================================
++ * 1. Dijun-BBG Ring-0 Block-Layer Anti-Brick Hard-Lock
++ * ============================================================================
++ */
++#define DIJUN_BBG_GPT_GUARD_SECTORS     64ULL /* 32 KiB = 8 x 4KB LBAs at head & tail */
++
++enum dijun_bbg_verdict {
++	DIJUN_BBG_ALLOW               = 0,
++	DIJUN_BBG_DENY_WHOLE_BOOT_LUN = 1,
++	DIJUN_BBG_DENY_GPT_TABLE      = 2,
++	DIJUN_BBG_DENY_L2_BOOTCHAIN   = 3,
++	DIJUN_BBG_DENY_UFS_CALIB_8OF8 = 4,
++	DIJUN_BBG_DENY_RAW_PART_SPAN  = 5,
++};
++
++struct dijun_bbg_part_span {
++	char part_name[40];
++	u64  start_sector;
++	u64  nr_sectors;
++};
++
++static inline bool dijun_bbg_strip_slot_eq(const char *name, const char *base)
++{
++	size_t nlen, blen;
++
++	if (!name || !base)
++		return false;
++	nlen = strlen(name);
++	blen = strlen(base);
++	if (nlen == blen && strcmp(name, base) == 0)
++		return true;
++	if (nlen == blen + 2 && strncmp(name, base, blen) == 0 &&
++	    name[blen] == '_' && (name[blen + 1] == 'a' || name[blen + 1] == 'b'))
++		return true;
++	return false;
++}
++
++static inline int dijun_bbg_classify_part_name(const char *part_name)
++{
++	static const char * const l2_bootchain[] = {
++		"xloader", "bl2", "bl31", "uefi", "tee",
++		"xrse", "xhee", "xspm", "xsps", "vbmeta",
++		"ddr_param", "xctrl_cpu", "xctrl_ddr",
++		"sec_dtbo", "hdcp", "pvmfw",
++	};
++	static const char * const ufs_calib_8of8[] = {
++		"nvdata", "nvcfg", "protect_f", "protect_s",
++		"persist", "modem", "sap", "mcf_ota",
++		"protect1", "protect2", "frp", "proinfo", "devinfo", "sec_efs",
++		"nvmem", "nvram", "gsort",
++	};
++	size_t i;
++
++	if (!part_name || !part_name[0])
++		return DIJUN_BBG_ALLOW;
++
++	if (strncmp(part_name, "xctrl_", 6) == 0)
++		return DIJUN_BBG_DENY_L2_BOOTCHAIN;
++
++	for (i = 0; i < sizeof(l2_bootchain) / sizeof(l2_bootchain[0]); i++) {
++		if (dijun_bbg_strip_slot_eq(part_name, l2_bootchain[i]))
++			return DIJUN_BBG_DENY_L2_BOOTCHAIN;
++	}
++	for (i = 0; i < sizeof(ufs_calib_8of8) / sizeof(ufs_calib_8of8[0]); i++) {
++		if (dijun_bbg_strip_slot_eq(part_name, ufs_calib_8of8[i]))
++			return DIJUN_BBG_DENY_UFS_CALIB_8OF8;
++	}
++	return DIJUN_BBG_ALLOW;
++}
++
++static inline bool dijun_bbg_is_scsi_ufs_disk(const char *disk_name)
++{
++	if (!disk_name)
++		return false;
++	return disk_name[0] == 's' && disk_name[1] == 'd' &&
++	       disk_name[2] >= 'a' && disk_name[2] <= 'h' &&
++	       disk_name[3] == '\0';
++}
++
++static inline bool dijun_bbg_is_whole_locked_lun(const char *disk_name)
++{
++	if (!dijun_bbg_is_scsi_ufs_disk(disk_name))
++		return false;
++	/* UFS Boot LUN A/B (sda/sdb) & Factory Calibration/NVRAM LUN (sdd); sdc is the 1TB 86-part main LUN */
++	return disk_name[2] == 'a' || disk_name[2] == 'b' || disk_name[2] == 'd';
++}
++
++static inline int dijun_bbg_check_write(bool is_write_or_erase,
++					const char *disk_name,
++					bool is_partition,
++					const char *part_volname,
++					u64 bio_sector,
++					u64 bio_nr_sectors,
++					u64 whole_disk_nr_sectors,
++					const struct dijun_bbg_part_span *spans,
++					size_t span_count)
++{
++	u64 bio_end;
++	int pverdict;
++	size_t i;
++
++	if (!is_write_or_erase)
++		return DIJUN_BBG_ALLOW;
++
++	if (is_partition) {
++		pverdict = dijun_bbg_classify_part_name(part_volname);
++		if (pverdict != DIJUN_BBG_ALLOW)
++			return pverdict;
++		if (dijun_bbg_is_whole_locked_lun(disk_name))
++			return DIJUN_BBG_DENY_WHOLE_BOOT_LUN;
++		return DIJUN_BBG_ALLOW;
++	}
++
++	if (dijun_bbg_is_whole_locked_lun(disk_name))
++		return DIJUN_BBG_DENY_WHOLE_BOOT_LUN;
++
++	if (!dijun_bbg_is_scsi_ufs_disk(disk_name))
++		return DIJUN_BBG_ALLOW;
++
++	if (bio_nr_sectors == 0)
++		bio_end = bio_sector + 1ULL;
++	else if (bio_sector > (~(u64)0) - bio_nr_sectors)
++		return DIJUN_BBG_DENY_GPT_TABLE;
++	else
++		bio_end = bio_sector + bio_nr_sectors;
++
++	if (bio_sector < DIJUN_BBG_GPT_GUARD_SECTORS)
++		return DIJUN_BBG_DENY_GPT_TABLE;
++	if (whole_disk_nr_sectors <= DIJUN_BBG_GPT_GUARD_SECTORS * 2ULL ||
++	    bio_end > whole_disk_nr_sectors - DIJUN_BBG_GPT_GUARD_SECTORS)
++		return DIJUN_BBG_DENY_GPT_TABLE;
++
++	for (i = 0; i < span_count; i++) {
++		u64 p_start = spans[i].start_sector;
++		u64 p_end = p_start + spans[i].nr_sectors;
++
++		if (spans[i].nr_sectors == 0)
++			continue;
++		if (dijun_bbg_classify_part_name(spans[i].part_name) == DIJUN_BBG_ALLOW)
++			continue;
++		if (bio_sector < p_end && bio_end > p_start)
++			return DIJUN_BBG_DENY_RAW_PART_SPAN;
++	}
++
++	return DIJUN_BBG_ALLOW;
++}
++
++/* ============================================================================
++ * 2. Kernel Wakelock Blocker (Whitelist + Blocklist + Auto Timeout Cutoff)
++ * ============================================================================
++ */
++#define DIJUN_WL_MAX_ENTRIES            32U
++#define DIJUN_WL_NAME_MAX               64U
++#define DIJUN_WL_DEFAULT_MAX_HOLD_MS    30000U
++#define DIJUN_WL_BLOCKED_CLAMP_MS       0U
++
++enum dijun_wl_action {
++	DIJUN_WL_ACT_PASSTHROUGH = 0,
++	DIJUN_WL_ACT_CLAMP_TIME  = 1,
++	DIJUN_WL_ACT_BLOCK_NOW   = 2,
++};
++
++struct dijun_wakelock_blocker {
++	bool enabled;
++	u32  max_hold_ms;
++	u32  whitelist_count;
++	u32  blocklist_count;
++	u64  blocked_total;
++	u64  clamped_total;
++	u64  whitelisted_total;
++	char whitelist[DIJUN_WL_MAX_ENTRIES][DIJUN_WL_NAME_MAX];
++	char blocklist[DIJUN_WL_MAX_ENTRIES][DIJUN_WL_NAME_MAX];
++};
++
++static inline void dijun_wl_list_add(char list[DIJUN_WL_MAX_ENTRIES][DIJUN_WL_NAME_MAX],
++				     u32 *cnt, const char *name)
++{
++	u32 i;
++	size_t n;
++
++	if (!name || !name[0] || *cnt >= DIJUN_WL_MAX_ENTRIES)
++		return;
++	n = strnlen(name, DIJUN_WL_NAME_MAX);
++	if (n >= DIJUN_WL_NAME_MAX)
++		n = DIJUN_WL_NAME_MAX - 1U;
++	for (i = 0; i < *cnt; i++) {
++		if (strncmp(list[i], name, n) == 0 && list[i][n] == '\0')
++			return;
++	}
++	memcpy(list[*cnt], name, n);
++	list[*cnt][n] = '\0';
++	(*cnt)++;
++}
++
++static inline bool dijun_wl_list_match(const char list[DIJUN_WL_MAX_ENTRIES][DIJUN_WL_NAME_MAX],
++				       u32 cnt, const char *ws_name)
++{
++	u32 i;
++
++	if (!ws_name || !ws_name[0])
++		return false;
++	for (i = 0; i < cnt; i++) {
++		size_t plen = strlen(list[i]);
++
++		if (plen == 0)
++			continue;
++		if (list[i][plen - 1] == '*') {
++			if (strncmp(ws_name, list[i], plen - 1) == 0)
++				return true;
++		} else if (strcmp(ws_name, list[i]) == 0) {
++			return true;
++		}
++	}
++	return false;
++}
++
++static inline void dijun_wl_blocker_init(struct dijun_wakelock_blocker *wb)
++{
++	static const char * const default_wl[] = {
++		"dw_wdt*", "alarmtimer*", "e1ac0000.dwc3*", "usb_udc_guard*",
++		"dijun_pd_jeita*", "PowerManager*", "ril_bridge*", "SidecarAudio*",
++	};
++	static const char * const default_bl[] = {
++		"qcom_rx_wakelock", "wlan_ipa_ws", "IPA_WS",
++		"netlink_wakelock_rogue*", "*_untrusted_keepawake",
++	};
++	size_t i;
++
++	memset(wb, 0, sizeof(*wb));
++	wb->enabled = true;
++	wb->max_hold_ms = DIJUN_WL_DEFAULT_MAX_HOLD_MS;
++	for (i = 0; i < sizeof(default_wl) / sizeof(default_wl[0]); i++)
++		dijun_wl_list_add(wb->whitelist, &wb->whitelist_count, default_wl[i]);
++	for (i = 0; i < sizeof(default_bl) / sizeof(default_bl[0]); i++)
++		dijun_wl_list_add(wb->blocklist, &wb->blocklist_count, default_bl[i]);
++}
++
++static inline int dijun_wl_evaluate(struct dijun_wakelock_blocker *wb,
++				    const char *ws_name,
++				    u32 req_msec,
++				    u32 *effective_msec)
++{
++	if (!wb || !effective_msec)
++		return DIJUN_WL_ACT_PASSTHROUGH;
++	*effective_msec = req_msec;
++
++	if (!wb->enabled)
++		return DIJUN_WL_ACT_PASSTHROUGH;
++
++	if (dijun_wl_list_match(wb->whitelist, wb->whitelist_count, ws_name)) {
++		wb->whitelisted_total++;
++		return DIJUN_WL_ACT_PASSTHROUGH;
++	}
++
++	if (dijun_wl_list_match(wb->blocklist, wb->blocklist_count, ws_name)) {
++		wb->blocked_total++;
++		*effective_msec = DIJUN_WL_BLOCKED_CLAMP_MS;
++		return DIJUN_WL_ACT_BLOCK_NOW;
++	}
++
++	if (wb->max_hold_ms > 0 && (req_msec == 0 || req_msec > wb->max_hold_ms)) {
++		wb->clamped_total++;
++		*effective_msec = wb->max_hold_ms;
++		return DIJUN_WL_ACT_CLAMP_TIME;
++	}
++
++	return DIJUN_WL_ACT_PASSTHROUGH;
++}
++
++#endif /* __DIJUN_OPT4_SECURITY_CORE_H__ */
+diff --git a/drivers/base/power/wakeup.c b/drivers/base/power/wakeup.c
+index 876ad40..afd76ea 100644
+--- a/drivers/base/power/wakeup.c
++++ b/drivers/base/power/wakeup.c
+@@ -12,6 +12,7 @@
+ #include <linux/capability.h>
+ #include <linux/export.h>
+ #include <linux/suspend.h>
++#include <linux/dijun_opt4_engine.h>
+ #include <linux/seq_file.h>
+ #include <linux/debugfs.h>
+ #include <linux/pm_wakeirq.h>
+@@ -611,8 +612,24 @@ void __pm_stay_awake(struct wakeup_source *ws)
+ 		return;
+ 
+ 	spin_lock_irqsave(&ws->lock, flags);
+-
+-	wakeup_source_report_event(ws, false);
++	{
++		unsigned int eff_ms = 0;
++		int wl_act = dijun_opt4_wakelock_eval(ws->name, 0, &eff_ms);
++		if (wl_act == 2) {
++			spin_unlock_irqrestore(&ws->lock, flags);
++			return;
++		}
++		wakeup_source_report_event(ws, false);
++		if (wl_act == 1 && eff_ms > 0) {
++			unsigned long exp = jiffies + msecs_to_jiffies(eff_ms);
++			if (!exp)
++				exp = 1;
++			mod_timer(&ws->timer, exp);
++			ws->timer_expires = exp;
++			spin_unlock_irqrestore(&ws->lock, flags);
++			return;
++		}
++	}
+ 	timer_delete(&ws->timer);
+ 	ws->timer_expires = 0;
+ 
+@@ -799,7 +816,16 @@ void pm_wakeup_ws_event(struct wakeup_source *ws, unsigned int msec, bool hard)
+ 		return;
+ 
+ 	spin_lock_irqsave(&ws->lock, flags);
+-
++	if (msec > 0) {
++		unsigned int eff_ms = msec;
++		int wl_act = dijun_opt4_wakelock_eval(ws->name, msec, &eff_ms);
++		if (wl_act == 2) {
++			spin_unlock_irqrestore(&ws->lock, flags);
++			return;
++		}
++		if (wl_act == 1)
++			msec = eff_ms;
++	}
+ 	wakeup_source_report_event(ws, hard);
+ 
+ 	if (!msec) {
+diff --git a/include/linux/dijun_opt4_engine.h b/include/linux/dijun_opt4_engine.h
+new file mode 100644
+index 0000000..ba7e315
+--- /dev/null
++++ b/include/linux/dijun_opt4_engine.h
+@@ -0,0 +1,35 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * dijun_opt4_engine.h - Ring-0 block-layer partition read-only guard (Dijun-BBG)
++ * and kernel wakeup_source timeout/blocklist controller.
++ */
++#ifndef _LINUX_DIJUN_OPT4_ENGINE_H
++#define _LINUX_DIJUN_OPT4_ENGINE_H
++
++#include <linux/types.h>
++
++struct bio;
++
++#ifdef CONFIG_DIJUN_OPT4_SECURITY_ENGINE
++
++bool dijun_opt4_bbg_deny_bio(struct bio *bio);
++int dijun_opt4_wakelock_eval(const char *ws_name, unsigned int req_msec,
++			     unsigned int *eff_msec);
++
++#else
++
++static inline bool dijun_opt4_bbg_deny_bio(struct bio *bio)
++{
++	return false;
++}
++static inline int dijun_opt4_wakelock_eval(const char *ws_name,
++					   unsigned int req_msec,
++					   unsigned int *eff_msec)
++{
++	*eff_msec = req_msec;
++	return 0;
++}
++
++#endif /* CONFIG_DIJUN_OPT4_SECURITY_ENGINE */
++
++#endif /* _LINUX_DIJUN_OPT4_ENGINE_H */
+diff --git a/kernel/trace/trace.c b/kernel/trace/trace.c
+index e39f776..77a3644 100644
+--- a/kernel/trace/trace.c
++++ b/kernel/trace/trace.c
+@@ -254,6 +254,9 @@ int ftrace_dump_on_oops_enabled(void)
+ 
+ static int __init set_ftrace_dump_on_oops(char *str)
+ {
++	/* Keep slow serial ftrace dump off at boot so panic writes pstore in <=10ms */
++	strscpy(ftrace_dump_on_oops, "0", MAX_TRACER_SIZE);
++	return 1;
+ 	if (!*str) {
+ 		strscpy(ftrace_dump_on_oops, "1", MAX_TRACER_SIZE);
+ 		return 1;

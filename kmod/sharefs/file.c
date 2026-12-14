@@ -91,15 +91,17 @@ out_err:
 static int sharefs_flush(struct file *file, fl_owner_t id)
 {
 	int err = 0;
+	int write_err = 0;
 	struct file *lower_file = NULL;
 
 	lower_file = sharefs_lower_file(file);
 	if (lower_file && lower_file->f_op && lower_file->f_op->flush) {
-		filemap_write_and_wait_range(file->f_mapping, 0, LLONG_MAX);
+		write_err = filemap_write_and_wait_range(file->f_mapping, 0,
+							 LLONG_MAX);
 		err = lower_file->f_op->flush(lower_file, id);
 	}
 
-	return err;
+	return write_err ? write_err : err;
 }
 
 /* release all lower object references & free the file info structure */
@@ -167,63 +169,94 @@ static loff_t sharefs_file_llseek(struct file *file, loff_t offset, int whence)
 	return err;
 }
 
+static void sharefs_init_sync_lower_iocb(struct kiocb *lower_iocb,
+					 struct kiocb *iocb,
+					 struct file *lower_file)
+{
+	kiocb_clone(lower_iocb, iocb, lower_file);
+	lower_iocb->ki_write_stream = iocb->ki_write_stream;
+	/*
+	 * Execute lower I/O synchronously on an isolated kiocb so caller
+	 * iocb->ki_filp is never mutated in place and lower_file cannot
+	 * remain referenced asynchronously after fput(lower_file).
+	 */
+	lower_iocb->ki_flags &= ~(IOCB_HIPRI | IOCB_WAITQ |
+				  IOCB_DIO_CALLER_COMP | IOCB_ALLOC_CACHE |
+				  IOCB_AIO_RW);
+}
+
 /*
- * Sharefs read_iter, redirect modified iocb to lower read_iter
+ * Sharefs read_iter, redirect via isolated synchronous lower kiocb
  */
 static ssize_t sharefs_read_iter(struct kiocb *iocb, struct iov_iter *iter)
 {
-	int err;
+	ssize_t err;
 	struct file *file = iocb->ki_filp;
 	struct file *lower_file;
+	struct kiocb lower_iocb;
+
+	if (iocb->ki_flags & IOCB_HIPRI)
+		return -EOPNOTSUPP;
 
 	lower_file = sharefs_lower_file(file);
-	if (!lower_file->f_op->read_iter) {
+	if (!lower_file || !lower_file->f_op || !lower_file->f_op->read_iter) {
 		err = -EINVAL;
 		goto out;
 	}
 
+	sharefs_init_sync_lower_iocb(&lower_iocb, iocb, lower_file);
+
 	/* prevent lower_file from being released */
 	get_file(lower_file);
-	iocb->ki_filp = lower_file;
-	err = lower_file->f_op->read_iter(iocb, iter);
-	iocb->ki_filp = file;
-	fput(lower_file);
+	err = lower_file->f_op->read_iter(&lower_iocb, iter);
+	if (WARN_ON_ONCE(err == -EIOCBQUEUED))
+		err = -EIO;
+	iocb->ki_pos = lower_iocb.ki_pos;
 
-	/* update upper inode atime as needed */
-	if (err >= 0 || err == -EIOCBQUEUED)
+	/* update upper inode atime before dropping lower_file reference */
+	if (err >= 0)
 		fsstack_copy_attr_atime(d_inode(file->f_path.dentry),
 					file_inode(lower_file));
+	fput(lower_file);
 out:
 	return err;
 }
 
 /*
- * Sharefs write_iter, redirect modified iocb to lower write_iter
+ * Sharefs write_iter, redirect via isolated synchronous lower kiocb
  */
 static ssize_t sharefs_write_iter(struct kiocb *iocb, struct iov_iter *iter)
 {
-	int err;
+	ssize_t err;
 	struct file *file = iocb->ki_filp;
 	struct file *lower_file;
+	struct kiocb lower_iocb;
+
+	if (iocb->ki_flags & IOCB_HIPRI)
+		return -EOPNOTSUPP;
 
 	lower_file = sharefs_lower_file(file);
-	if (!lower_file->f_op->write_iter) {
+	if (!lower_file || !lower_file->f_op || !lower_file->f_op->write_iter) {
 		err = -EINVAL;
 		goto out;
 	}
 
+	sharefs_init_sync_lower_iocb(&lower_iocb, iocb, lower_file);
+
 	get_file(lower_file); /* prevent lower_file from being released */
-	iocb->ki_filp = lower_file;
-	err = lower_file->f_op->write_iter(iocb, iter);
-	iocb->ki_filp = file;
-	fput(lower_file);
-	/* update upper inode times/sizes as needed */
-	if (err >= 0 || err == -EIOCBQUEUED) {
+	err = lower_file->f_op->write_iter(&lower_iocb, iter);
+	if (WARN_ON_ONCE(err == -EIOCBQUEUED))
+		err = -EIO;
+	iocb->ki_pos = lower_iocb.ki_pos;
+
+	/* update upper inode times/sizes before dropping lower_file */
+	if (err >= 0) {
 		fsstack_copy_inode_size(d_inode(file->f_path.dentry),
 					file_inode(lower_file));
 		fsstack_copy_attr_times(d_inode(file->f_path.dentry),
 					file_inode(lower_file));
 	}
+	fput(lower_file);
 out:
 	return err;
 }
