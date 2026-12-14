@@ -13,3 +13,13 @@ hmdfs-y += inode_cloud_merge.o
 hmdfs-y += comm/device_node.o comm/message_verify.o comm/node_cb.o
 hmdfs-y += comm/connection.o comm/socket_adapter.o comm/transport.o
 hmdfs-y += authority/authentication.o authority/config.o
+
+ifeq ($(CONFIG_HMDFS_FS_ENCRYPTION),y)
+ifneq ($(CONFIG_TLS),y)
+ifneq ($(CONFIG_TLS),m)
+$(error CONFIG_HMDFS_FS_ENCRYPTION requires CONFIG_TLS=y or CONFIG_TLS=m in target kernel)
+endif
+endif
+ccflags-y += -DCONFIG_HMDFS_FS_ENCRYPTION=1 -DHMDFS_CRYPTO_OBJ_BUILT=1
+hmdfs-y += comm/crypto.o
+endif

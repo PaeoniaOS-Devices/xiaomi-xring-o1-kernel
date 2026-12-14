@@ -1033,7 +1033,8 @@ void hmdfs_recv_syncfs_cb(struct hmdfs_peer *peer, const struct hmdfs_req *req,
 	struct hmdfs_sb_info *sbi = peer->sbi;
 	struct syncfs_request *syncfs_req = (struct syncfs_request *)req->data;
 
-	WARN_ON(!syncfs_req);
+	if (WARN_ON(!syncfs_req))
+		return;
 	spin_lock(&sbi->hsi.v_lock);
 	if (le64_to_cpu(syncfs_req->version) != sbi->hsi.version) {
 		hmdfs_info(

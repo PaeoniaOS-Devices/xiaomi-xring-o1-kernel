@@ -1,0 +1,872 @@
+diff --git a/fs/proc/base.c b/fs/proc/base.c
+index 9da384a..9eeaa2b 100644
+--- a/fs/proc/base.c
++++ b/fs/proc/base.c
+@@ -48,6 +48,7 @@
+  *  Overall revision about smaps.
+  */
+ 
++#include <linux/dijun_xpm.h>
+ #include <linux/uaccess.h>
+ 
+ #include <linux/errno.h>
+@@ -3575,20 +3576,15 @@ static const struct file_operations proc_dijun_rtg_ops = {
+ 	.release	= proc_dijun_sched_release,
+ };
+ 
+-/*
+- * Safe zero-range /proc/<pid>/xpm_region contract (C3 anti-bootloop guard):
+- * HarmonyOS NEXT 7.0 ArkCompiler (libarkverifier.so::OpenPandaFileFromSecureMemory
+- * and sibling libark*.so libraries) parses /proc/self/xpm_region with
+- * sscanf_s(buf, "%lx-%lx", &start, &end). Whenever (start | end) != 0, it
+- * hard-rejects any .abc buffer outside [start, end). Until a real .abc mmap
+- * placement hook is in place, strictly emit "0-0\n" so sscanf_s yields (0, 0),
+- * no .abc is rejected, and zero cross-PID VA layout information is leaked.
+- */
+ static int proc_pid_xpm_region(struct seq_file *m, struct pid_namespace *ns,
+ 			       struct pid *pid, struct task_struct *task)
+ {
++#ifdef CONFIG_DIJUN_XPM
++	return xpm_show(m, task);
++#else
+ 	seq_puts(m, "0-0\n");
+ 	return 0;
++#endif
+ }
+ 
+ static const struct pid_entry tgid_base_stuff[] = {
+diff --git a/fs/verity/fsverity_private.h b/fs/verity/fsverity_private.h
+index 027fe2d..65f62f7 100644
+--- a/fs/verity/fsverity_private.h
++++ b/fs/verity/fsverity_private.h
+@@ -90,6 +90,9 @@ struct fsverity_info {
+ 	u8 file_digest[FS_VERITY_MAX_DIGEST_SIZE];
+ 	struct inode *inode;
+ 	unsigned long *hash_block_verified;
++#ifdef CONFIG_DIJUN_XPM
++	bool xpm_signature_verified;
++#endif
+ };
+ 
+ #define FS_VERITY_MAX_SIGNATURE_SIZE	(FS_VERITY_MAX_DESCRIPTOR_SIZE - \
+diff --git a/fs/verity/open.c b/fs/verity/open.c
+index 54a83b6..31f2be5 100644
+--- a/fs/verity/open.c
++++ b/fs/verity/open.c
+@@ -6,6 +6,7 @@
+  */
+ 
+ #include "fsverity_private.h"
++#include <linux/dijun_xpm.h>
+ 
+ #include <linux/export.h>
+ #include <linux/mm.h>
+@@ -214,6 +215,10 @@ struct fsverity_info *fsverity_create_info(struct inode *inode,
+ 	if (err)
+ 		goto fail;
+ 
++#ifdef CONFIG_DIJUN_XPM
++	vi->xpm_signature_verified = le32_to_cpu(desc->sig_size) != 0;
++#endif
++
+ 	if (vi->tree_params.block_size != PAGE_SIZE) {
+ 		/*
+ 		 * When the Merkle tree block size and page size differ, we use
+@@ -440,3 +445,39 @@ void __init fsverity_init_info_cache(void)
+ 					SLAB_RECLAIM_ACCOUNT | SLAB_PANIC,
+ 					file_digest);
+ }
++
++#ifdef CONFIG_DIJUN_XPM
++enum xpm_role xpm_signed(struct inode *inode)
++{
++#ifdef CONFIG_DIJUN_XPM_TEST
++	/*
++	 * Exact synthetic ZIP/ELF fixtures including boundary pages and
++	 * metadata. The final partial page is zero-filled beyond EOF.
++	 */
++	static const u8 pin[] = {
++		0x55, 0x0f, 0x7e, 0x6b, 0xab, 0x70, 0x08, 0x90,
++		0x86, 0xfc, 0xe3, 0x2b, 0x4e, 0x4a, 0x55, 0x22,
++		0x2b, 0x0a, 0xd9, 0x13, 0x48, 0x0c, 0x67, 0x09,
++		0x6f, 0x41, 0x5b, 0x45, 0x6c, 0xe6, 0xf9, 0xef,
++	};
++	static const u8 text_pin[] = {
++		0x2e, 0xbb, 0xe3, 0x07, 0xaf, 0x96, 0x80, 0x2b,
++		0x79, 0x00, 0x6a, 0x1e, 0x27, 0xc8, 0xb5, 0xea,
++		0x43, 0x2b, 0xf6, 0x30, 0x50, 0x38, 0x6c, 0x4f,
++		0x39, 0x82, 0x02, 0xe3, 0xfb, 0x2e, 0xd2, 0x0e,
++	};
++	const struct fsverity_info *vi = fsverity_get_info(inode);
++
++	if (!vi || !vi->xpm_signature_verified ||
++	    vi->tree_params.digest_size != sizeof(pin))
++		return XPM_NONE;
++	if (i_size_read(inode) == 4232 &&
++	    !memcmp(vi->file_digest, pin, sizeof(pin)))
++		return XPM_DATA;
++	if (i_size_read(inode) == 8408 &&
++	    !memcmp(vi->file_digest, text_pin, sizeof(text_pin)))
++		return XPM_TEXT;
++#endif
++	return XPM_NONE;
++}
++#endif
+diff --git a/include/linux/dijun_xpm.h b/include/linux/dijun_xpm.h
+new file mode 100644
+index 0000000..533f8ea
+--- /dev/null
++++ b/include/linux/dijun_xpm.h
+@@ -0,0 +1,61 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _LINUX_DIJUN_XPM_H
++#define _LINUX_DIJUN_XPM_H
++
++#include <linux/mm.h>
++
++enum xpm_admit_kind {
++	XPM_ADMIT_NONE = 0,
++	XPM_ADMIT_SIGNED = 1,
++	XPM_ADMIT_JIT = 2,
++};
++
++enum xpm_role {
++	XPM_NONE,
++	XPM_DATA,
++	XPM_TEXT,
++};
++
++#ifdef CONFIG_DIJUN_XPM
++bool xpm_guard(const struct vm_area_struct *vma);
++bool xpm_payload(const struct vm_area_struct *vma);
++bool xpm_jit(const struct vm_area_struct *vma);
++bool xpm_madvise_denied(const struct vm_area_struct *vma, int behavior);
++bool xpm_may_replace_guard(const struct vm_area_struct *vma, struct file *file,
++			   unsigned long addr, unsigned long len,
++			   vm_flags_t vm_flags, unsigned long pgoff);
++bool xpm_jit_seal_rx(struct vm_area_struct *vma, unsigned long start,
++		     unsigned long end, vm_flags_t *newflags);
++int xpm_show(struct seq_file *m, struct task_struct *task);
++int xpm_admit(struct file *file, unsigned long addr, unsigned long len,
++	      unsigned long prot, unsigned long flags, unsigned long pgoff);
++enum xpm_role xpm_signed(struct inode *inode);
++#else
++static inline bool xpm_guard(const struct vm_area_struct *vma)
++{
++	return false;
++}
++
++static inline bool xpm_madvise_denied(const struct vm_area_struct *vma,
++				      int behavior)
++{
++	return false;
++}
++
++static inline bool xpm_may_replace_guard(const struct vm_area_struct *vma,
++					 struct file *file, unsigned long addr,
++					 unsigned long len, vm_flags_t vm_flags,
++					 unsigned long pgoff)
++{
++	return false;
++}
++
++static inline bool xpm_jit_seal_rx(struct vm_area_struct *vma,
++				   unsigned long start, unsigned long end,
++				   vm_flags_t *newflags)
++{
++	return false;
++}
++#endif
++
++#endif
+diff --git a/mm/Kconfig b/mm/Kconfig
+index 53c046d..89c2796 100644
+--- a/mm/Kconfig
++++ b/mm/Kconfig
+@@ -1452,3 +1452,21 @@ config FIND_NORMAL_PAGE
+ source "mm/damon/Kconfig"
+ 
+ endmenu
++
++config DIJUN_XPM
++	bool "Dijun sealed XPM address window"
++	depends on ARM64 && ARM64_4K_PAGES && FS_VERITY_BUILTIN_SIGNATURES && PROC_FS
++	help
++	  Own /dev/xpm and reserve an immutable window per mm. Without an
++	  approved policy all enrollments and protected mappings fail closed.
++	  Rebuild the companion code_sign module against this configuration.
++	  Leave this disabled for the original compatibility interface.
++
++config DIJUN_XPM_TEST
++	bool "Isolated XPM synthetic fixture policy"
++	depends on DIJUN_XPM && DEBUG_KERNEL && !ANDROID_BINDER_IPC
++	help
++	  Only for a disposable QEMU kernel. Never enable on devices.
++	  This permits the privileged guest test to enroll its own mm and
++	  map the exact signed synthetic fixtures pinned by this tree.
++	  It does not provide a platform trust root or an application ABI.
+diff --git a/mm/Makefile b/mm/Makefile
+index 176c85e..af82cc9 100644
+--- a/mm/Makefile
++++ b/mm/Makefile
+@@ -154,3 +154,5 @@ obj-$(CONFIG_SHRINKER_DEBUG) += shrinker_debug.o
+ obj-$(CONFIG_EXECMEM) += execmem.o
+ obj-$(CONFIG_TMPFS_QUOTA) += shmem_quota.o
+ obj-$(CONFIG_PT_RECLAIM) += pt_reclaim.o
++
++obj-$(CONFIG_DIJUN_XPM) += dijun_xpm.o
+diff --git a/mm/dijun_xpm.c b/mm/dijun_xpm.c
+new file mode 100644
+index 0000000..6282b53
+--- /dev/null
++++ b/mm/dijun_xpm.c
+@@ -0,0 +1,439 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Sealed per-mm XPM protection window, fs-verity code/data admission,
++ * and single-transition W^X JIT staging support.
++ */
++#include <linux/dijun_xpm.h>
++#include <linux/fsnotify.h>
++#include <linux/fsverity.h>
++#include <linux/magic.h>
++#include <linux/miscdevice.h>
++#include <linux/mman.h>
++#include <linux/sched/mm.h>
++#include <linux/security.h>
++#include <linux/seq_file.h>
++#include <linux/sizes.h>
++#include <linux/uaccess.h>
++#include <linux/userfaultfd_k.h>
++
++struct xpm_request {
++	__u64 base, length;
++	__u32 id_type;
++	char owner[64];
++	__u32 api;
++};
++
++#define XPM_SET		_IOW('x', 1, struct xpm_request)
++#define XPM_JIT_ENABLE	_IOW('x', 3, unsigned long)
++#define XPM_JIT_DISABLE	_IOW('x', 4, unsigned long)
++
++static_assert(XPM_SET == 0x40587801);
++static_assert(XPM_JIT_ENABLE == 0x40087803);
++static_assert(XPM_JIT_DISABLE == 0x40087804);
++
++#define XPM_MAX_JIT_STAGE_LEN	(64UL * PAGE_SIZE)
++
++static vm_fault_t guard_fault(struct vm_fault *vmf)
++{
++	return VM_FAULT_SIGBUS;
++}
++
++/*
++ * Two static vm_operations_struct descriptors encode per-mm JIT authorization
++ * without altering struct mm_struct or struct vm_area_struct (zero KMI drift),
++ * and naturally inherit across fork and retire on exec/exit_mmap.
++ */
++static const struct vm_operations_struct guard_ops = {
++	.fault = guard_fault,
++};
++
++static const struct vm_operations_struct guard_jit_ops = {
++	.fault = guard_fault,
++};
++
++bool xpm_guard(const struct vm_area_struct *vma)
++{
++	const struct vm_operations_struct *ops;
++
++	if (!vma)
++		return false;
++	ops = READ_ONCE(vma->vm_ops);
++	return ops == &guard_ops || ops == &guard_jit_ops;
++}
++
++static bool xpm_guard_jit_armed(const struct vm_area_struct *vma)
++{
++	return vma && READ_ONCE(vma->vm_ops) == &guard_jit_ops;
++}
++
++/* Only do_mmap from xpm_ioctl supplies VM_SEALED at guard creation. */
++static int guard_mmap(struct file *file, struct vm_area_struct *vma)
++{
++	if (!(vma->vm_flags & VM_SEALED) || vma->vm_pgoff ||
++	    (vma->vm_flags & (VM_ACCESS_FLAGS | VM_SHARED)))
++		return -EPERM;
++	vm_flags_clear(vma, VM_MAYREAD | VM_MAYWRITE | VM_MAYEXEC);
++	vm_flags_set(vma, VM_IO | VM_DONTEXPAND | VM_DONTDUMP);
++	vma->vm_ops = &guard_ops;
++	return 0;
++}
++
++/*
++ * Fork and split copy vm_ops and preserve the linear page offset.
++ * No pointer into module memory or external per-PID lifetime is needed.
++ */
++static void window_info(struct mm_struct *mm, unsigned long *lo,
++			unsigned long *hi, bool *jit_enabled)
++{
++	struct vm_area_struct *vma;
++
++	VMA_ITERATOR(it, mm, 0);
++
++	mmap_assert_locked(mm);
++	*lo = *hi = 0;
++	if (jit_enabled)
++		*jit_enabled = false;
++	for_each_vma(it, vma) {
++		if (xpm_guard(vma)) {
++			*lo = vma->vm_start - (vma->vm_pgoff << PAGE_SHIFT);
++			*hi = vma->vm_end;
++			if (jit_enabled && xpm_guard_jit_armed(vma))
++				*jit_enabled = true;
++		}
++	}
++}
++
++int xpm_show(struct seq_file *m, struct task_struct *task)
++{
++	struct mm_struct *mm = get_task_mm(task);
++	unsigned long lo, hi;
++
++	if (!mm)
++		return -ESRCH;
++	if (current->mm != mm) {
++		mmput(mm);
++		return -EACCES;
++	}
++	mmap_read_lock(mm);
++	window_info(mm, &lo, &hi, NULL);
++	mmap_read_unlock(mm);
++	mmput(mm);
++	seq_printf(m, "%lx-%lx\n", lo, hi);
++	return 0;
++}
++
++static bool authorized(void)
++{
++	/*
++	 * Production builds without commercial signing/policy trust material
++	 * fail closed. Isolated synthetic fixtures require CONFIG_DIJUN_XPM_TEST.
++	 */
++	return IS_ENABLED(CONFIG_DIJUN_XPM_TEST) &&
++		uid_eq(current_euid(), GLOBAL_ROOT_UID) && capable(CAP_SYS_ADMIN);
++}
++
++static long xpm_ioctl_set_region(struct file *file, unsigned long arg)
++{
++	struct mm_struct *mm = current->mm;
++	struct xpm_request req;
++	unsigned long lo, hi, populate, addr, flags = MAP_PRIVATE;
++	LIST_HEAD(uf);
++	int err;
++
++	if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
++		return -EFAULT;
++	if (req.id_type || req.api || memchr_inv(req.owner, 0, sizeof(req.owner)))
++		return -EOPNOTSUPP;
++	if (!PAGE_ALIGNED(req.base | req.length) || req.length < 3 * PAGE_SIZE ||
++	    req.length > SZ_4G || req.base > TASK_SIZE - req.length)
++		return -EINVAL;
++	if (req.base)
++		flags |= MAP_FIXED_NOREPLACE;
++	err = security_mmap_file(file, PROT_NONE, flags);
++	if (!err)
++		err = fsnotify_mmap_perm(file, PROT_NONE, 0, req.length);
++	if (err)
++		return err;
++	if (mmap_write_lock_killable(mm))
++		return -EINTR;
++	window_info(mm, &lo, &hi, NULL);
++	if (hi) {
++		err = ((!req.base || lo == req.base) && hi - lo == req.length) ?
++		      0 : -EEXIST;
++		goto out;
++	}
++	if (req.base) {
++		struct vm_area_struct *prev, *next;
++
++		next = find_vma_prev(mm, req.base, &prev);
++		if ((next && vm_start_gap(next) < req.base + req.length) ||
++		    (prev && vm_end_gap(prev) > req.base)) {
++			err = -EEXIST;
++			goto out;
++		}
++	}
++	addr = do_mmap(file, req.base, req.length, PROT_NONE, flags,
++		       VM_SEALED, 0, &populate, &uf);
++	err = IS_ERR_VALUE(addr) ? (long)addr : 0;
++out:
++	mmap_write_unlock(mm);
++	userfaultfd_unmap_complete(mm, &uf);
++	return err;
++}
++
++static long xpm_ioctl_jit_toggle(bool enable, unsigned long arg)
++{
++	struct mm_struct *mm = current->mm;
++	const struct vm_operations_struct *target_ops =
++		enable ? &guard_jit_ops : &guard_ops;
++	struct vm_area_struct *vma;
++	unsigned long val = 0;
++	bool found = false;
++
++	if (arg > 1UL) {
++		if (arg < PAGE_SIZE)
++			return -EINVAL;
++		if (copy_from_user(&val, (const void __user *)arg, sizeof(val)))
++			return -EFAULT;
++		if (val > 1UL)
++			return -EINVAL;
++	}
++
++	if (mmap_write_lock_killable(mm))
++		return -EINTR;
++
++	{
++		VMA_ITERATOR(it, mm, 0);
++
++		for_each_vma(it, vma) {
++			if (!xpm_guard(vma))
++				continue;
++			found = true;
++			if (READ_ONCE(vma->vm_ops) != target_ops) {
++				vma_start_write(vma);
++				WRITE_ONCE(vma->vm_ops, target_ops);
++			}
++		}
++	}
++
++	mmap_write_unlock(mm);
++	return found ? 0 : -ENOENT;
++}
++
++static long xpm_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
++{
++	struct mm_struct *mm = current->mm;
++
++	if (cmd != XPM_SET && cmd != XPM_JIT_ENABLE && cmd != XPM_JIT_DISABLE)
++		return -ENOTTY;
++	if (!mm || !authorized())
++		return -EACCES;
++	if (cmd == XPM_SET)
++		return xpm_ioctl_set_region(file, arg);
++	return xpm_ioctl_jit_toggle(cmd == XPM_JIT_ENABLE, arg);
++}
++
++bool xpm_payload(const struct vm_area_struct *vma)
++{
++	return vma && (vma->vm_flags & VM_SEALED) &&
++		(vma->vm_flags & VM_DONTEXPAND) && vma->vm_file &&
++		!(vma->vm_flags & (VM_MAYWRITE | VM_PT_SHARED)) &&
++		xpm_signed(file_inode(vma->vm_file));
++}
++
++bool xpm_jit(const struct vm_area_struct *vma)
++{
++	return vma && !vma->vm_file && !READ_ONCE(vma->vm_ops) &&
++		(vma->vm_flags & (VM_SEALED | VM_DONTEXPAND | VM_DONTDUMP)) ==
++			(VM_SEALED | VM_DONTEXPAND | VM_DONTDUMP) &&
++		!(vma->vm_flags & (VM_SHARED | VM_IO | VM_PFNMAP | VM_MIXEDMAP | VM_PT_SHARED));
++}
++
++bool xpm_madvise_denied(const struct vm_area_struct *vma, int behavior)
++{
++	if (xpm_guard(vma) || xpm_jit(vma))
++		return true;
++	if (!xpm_payload(vma))
++		return false;
++	switch (behavior) {
++	case MADV_DONTNEED:
++	case MADV_COLD:
++	case MADV_PAGEOUT:
++	case MADV_WILLNEED:
++		return false;
++	default:
++		return true;
++	}
++}
++
++/*
++ * Verify contiguous guard coverage across [addr, addr + len) — including
++ * consecutive fragments left behind after an aborted mmap split — while
++ * preserving at least one trailing guard page for window lifetime tracking.
++ */
++static int check_guard_span(struct mm_struct *mm, unsigned long addr,
++			    unsigned long len, bool need_jit)
++{
++	struct vm_area_struct *vma;
++	unsigned long cur = addr;
++	unsigned long target_end;
++
++	if (!len || !PAGE_ALIGNED(addr | len) || addr > TASK_SIZE - len)
++		return -EINVAL;
++	target_end = addr + len;
++
++	vma = vma_lookup(mm, addr);
++	if (!xpm_guard(vma) || vma->vm_start != addr)
++		return -EACCES;
++
++	while (cur < target_end) {
++		vma = vma_lookup(mm, cur);
++		if (!xpm_guard(vma) || vma->vm_start != cur)
++			return -EACCES;
++		if (need_jit && !xpm_guard_jit_armed(vma))
++			return -EACCES;
++		if (vma->vm_end <= cur)
++			return -EACCES;
++		cur = vma->vm_end;
++	}
++
++	if (cur == target_end) {
++		struct vm_area_struct *tail = vma_lookup(mm, target_end);
++
++		if (!xpm_guard(tail) || tail->vm_start != target_end)
++			return -ENOSPC;
++		if (need_jit && !xpm_guard_jit_armed(tail))
++			return -EACCES;
++	}
++	return 0;
++}
++
++/*
++ * A hint at the current guard frontier is an explicit request in the isolated
++ * test profile only. Never reinterpret an arbitrary fixed mapping as trusted.
++ */
++int xpm_admit(struct file *file, unsigned long addr, unsigned long len,
++	      unsigned long prot, unsigned long flags, unsigned long pgoff)
++{
++	struct mm_struct *mm = current->mm;
++	struct vm_area_struct *vma;
++	struct inode *inode;
++	enum xpm_role role;
++	int err;
++
++	if (!mm)
++		return 0;
++	vma = vma_lookup(mm, addr);
++	if (!xpm_guard(vma))
++		return (xpm_payload(vma) || xpm_jit(vma)) ? -EEXIST : XPM_ADMIT_NONE;
++	if (!authorized())
++		return -EACCES;
++
++	if (!file) {
++		if (flags != (MAP_PRIVATE | MAP_ANONYMOUS) ||
++		    prot != (PROT_READ | PROT_WRITE) || pgoff ||
++		    len > XPM_MAX_JIT_STAGE_LEN)
++			return -EACCES;
++		err = check_guard_span(mm, addr, len, true);
++		return err ? err : XPM_ADMIT_JIT;
++	}
++
++	if (flags != MAP_PRIVATE || (file->f_mode & FMODE_WRITE))
++		return -EACCES;
++	err = check_guard_span(mm, addr, len, false);
++	if (err)
++		return err;
++
++	inode = file_inode(file);
++	if (!S_ISREG(inode->i_mode) || IS_DAX(inode) ||
++	    inode->i_sb->s_magic != EXT4_SUPER_MAGIC || !file->f_op->mmap_prepare ||
++	    file->f_mapping != &inode->i_data)
++		return -EKEYREJECTED;
++
++	role = xpm_signed(inode);
++	if (role == XPM_DATA)
++		return prot == PROT_READ && !pgoff && len == 2 * PAGE_SIZE ?
++			XPM_ADMIT_SIGNED : -EACCES;
++	/* Only the exact RX PT_LOAD page, never ELF metadata or W+X. */
++	if (role == XPM_TEXT)
++		return prot == (PROT_READ | PROT_EXEC) && pgoff == 1 &&
++			len == PAGE_SIZE ? XPM_ADMIT_SIGNED : -EACCES;
++	return -EKEYREJECTED;
++}
++
++bool xpm_may_replace_guard(const struct vm_area_struct *vma, struct file *file,
++			   unsigned long addr, unsigned long len,
++			   vm_flags_t vm_flags, unsigned long pgoff)
++{
++	unsigned long prot = 0;
++	unsigned long flags;
++	int expected;
++
++	if (!xpm_guard(vma) || vma->vm_start != addr)
++		return false;
++	if ((vm_flags & (VM_SEALED | VM_DONTEXPAND | VM_DONTDUMP)) !=
++	    (VM_SEALED | VM_DONTEXPAND | VM_DONTDUMP))
++		return false;
++	if (vm_flags & (VM_SHARED | VM_IO | VM_PFNMAP | VM_MIXEDMAP | VM_PT_SHARED))
++		return false;
++
++	if (vm_flags & VM_READ)
++		prot |= PROT_READ;
++	if (vm_flags & VM_WRITE)
++		prot |= PROT_WRITE;
++	if (vm_flags & VM_EXEC)
++		prot |= PROT_EXEC;
++
++	if (!file) {
++		if (pgoff != (addr >> PAGE_SHIFT))
++			return false;
++		pgoff = 0;
++		flags = MAP_PRIVATE | MAP_ANONYMOUS;
++		expected = XPM_ADMIT_JIT;
++	} else {
++		if (vm_flags & (VM_WRITE | VM_MAYWRITE))
++			return false;
++		flags = MAP_PRIVATE;
++		expected = XPM_ADMIT_SIGNED;
++	}
++
++	return xpm_admit(file, addr, len, prot, flags, pgoff) == expected;
++}
++
++bool xpm_jit_seal_rx(struct vm_area_struct *vma, unsigned long start,
++		     unsigned long end, vm_flags_t *newflags)
++{
++	unsigned long lo = 0, hi = 0;
++	bool jit_enabled = false;
++
++	if (!authorized() || !xpm_jit(vma))
++		return false;
++	if (start != vma->vm_start || end != vma->vm_end)
++		return false;
++	if ((vma->vm_flags & VM_ACCESS_FLAGS) != (VM_READ | VM_WRITE))
++		return false;
++	if ((*newflags & VM_ACCESS_FLAGS) != (VM_READ | VM_EXEC))
++		return false;
++
++	window_info(vma->vm_mm, &lo, &hi, &jit_enabled);
++	if (!hi || !jit_enabled ||
++	    vma->vm_start < lo || vma->vm_end > hi)
++		return false;
++
++	*newflags &= ~(VM_WRITE | VM_MAYWRITE);
++	return true;
++}
++
++static const struct file_operations xpm_ops = {
++	.unlocked_ioctl = xpm_ioctl,
++	.mmap = guard_mmap,
++	.llseek = noop_llseek,
++};
++
++static struct miscdevice xpm_dev = {
++	.minor = MISC_DYNAMIC_MINOR,
++	.name = "xpm",
++	.fops = &xpm_ops,
++	.mode = 0600,
++};
++builtin_misc_device(xpm_dev);
+diff --git a/mm/madvise.c b/mm/madvise.c
+index d4c72dd..c499318 100644
+--- a/mm/madvise.c
++++ b/mm/madvise.c
+@@ -6,6 +6,7 @@
+  * Copyright (C) 2002  Christoph Hellwig
+  */
+ 
++#include <linux/dijun_xpm.h>
+ #include <linux/mman.h>
+ #include <linux/pagemap.h>
+ #include <linux/syscalls.h>
+@@ -1409,6 +1410,9 @@ static int madvise_vma_behavior(struct madvise_behavior *madv_behavior)
+ 	struct madvise_behavior_range *range = &madv_behavior->range;
+ 	int error;
+ 
++	if (xpm_madvise_denied(vma, behavior))
++		return -EPERM;
++
+ 	if (unlikely(!can_madvise_modify(madv_behavior)))
+ 		return -EPERM;
+ 
+diff --git a/mm/mmap.c b/mm/mmap.c
+index b4f7ab7..942fbcf 100644
+--- a/mm/mmap.c
++++ b/mm/mmap.c
+@@ -9,6 +9,7 @@
+ 
+ #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
+ 
++#include <linux/dijun_xpm.h>
+ #include <linux/kernel.h>
+ #include <linux/slab.h>
+ #include <linux/backing-dev.h>
+@@ -347,6 +348,9 @@ unsigned long do_mmap(struct file *file, unsigned long addr,
+ 	struct mm_struct *mm = current->mm;
+ 	int pkey = 0;
+ 	int ret;
++#ifdef CONFIG_DIJUN_XPM
++	int xpm = 0;
++#endif
+ 
+ 	*populate = 0;
+ 
+@@ -409,6 +413,15 @@ unsigned long do_mmap(struct file *file, unsigned long addr,
+ 	vm_flags |= calc_vm_prot_bits(prot, pkey) | calc_vm_flag_bits(file, flags) |
+ 			mm->def_flags | VM_MAYREAD | VM_MAYWRITE | VM_MAYEXEC;
+ 
++#ifdef CONFIG_DIJUN_XPM
++	if (addr && !(vm_flags & VM_SEALED)) {
++		xpm = xpm_admit(file, addr, len, prot, flags, pgoff);
++		if (xpm < 0)
++			return xpm;
++		if (xpm)
++			flags |= MAP_FIXED;
++	}
++#endif
+ 	/* Obtain the address to map to. we verify (or select) it and ensure
+ 	 * that it represents a valid section of the address space.
+ 	 */
+@@ -570,6 +583,23 @@ unsigned long do_mmap(struct file *file, unsigned long addr,
+ 	if (ret)
+ 		return ret;
+ 
++#ifdef CONFIG_DIJUN_XPM
++	if (xpm && (vm_flags & VM_PT_SHARED))
++		return -EACCES;
++	if (xpm == XPM_ADMIT_SIGNED) {
++		if ((vm_flags & VM_ACCESS_FLAGS) != calc_vm_prot_bits(prot, pkey))
++			return -EACCES;
++		vm_flags &= ~VM_MAYWRITE;
++		if (!(vm_flags & VM_EXEC))
++			vm_flags &= ~VM_MAYEXEC;
++		vm_flags |= VM_SEALED | VM_DONTEXPAND | VM_DONTDUMP;
++	} else if (xpm == XPM_ADMIT_JIT) {
++		if ((vm_flags & VM_ACCESS_FLAGS) != (VM_READ | VM_WRITE) ||
++		    (vm_flags & VM_SHARED))
++			return -EACCES;
++		vm_flags |= VM_SEALED | VM_DONTEXPAND | VM_DONTDUMP;
++	}
++#endif
+ 	addr = mmap_region(file, addr, len, vm_flags, pgoff, uf);
+ 	if (IS_ERR_VALUE(addr))
+ 		return addr;
+diff --git a/mm/mprotect.c b/mm/mprotect.c
+index d1634d4..baa0312 100644
+--- a/mm/mprotect.c
++++ b/mm/mprotect.c
+@@ -9,6 +9,7 @@
+  *  (C) Copyright 2002 Red Hat Inc, All Rights Reserved
+  */
+ 
++#include <linux/dijun_xpm.h>
+ #include <linux/pagewalk.h>
+ #include <linux/hugetlb.h>
+ #include <linux/shm.h>
+@@ -767,8 +768,10 @@ mprotect_fixup(struct vma_iterator *vmi, struct mmu_gather *tlb,
+ 	unsigned long charged = 0;
+ 	int error;
+ 
+-	if (vma_is_sealed(vma))
+-		return -EPERM;
++	if (vma_is_sealed(vma)) {
++		if (!xpm_jit_seal_rx(vma, start, end, &newflags))
++			return -EPERM;
++	}
+ 
+ 	if (newflags == oldflags) {
+ 		*pprev = vma;
+diff --git a/mm/vma.c b/mm/vma.c
+index b3372a8..0c39a2f 100644
+--- a/mm/vma.c
++++ b/mm/vma.c
+@@ -4,6 +4,7 @@
+  * VMA-specific functions.
+  */
+ 
++#include <linux/dijun_xpm.h>
+ #include <linux/pgsize_migration.h>
+ 
+ #include "vma_internal.h"
+@@ -1433,11 +1434,12 @@ static void reattach_vmas(struct ma_state *mas_detach)
+  *
+  * @vms: The vma munmap struct
+  * @mas_detach: The maple state tracking the detached tree
++ * @allow_xpm_guard: Allow detaching sealed XPM guard VMAs for replacement
+  *
+  * Return: 0 on success, error otherwise
+  */
+ static int vms_gather_munmap_vmas(struct vma_munmap_struct *vms,
+-		struct ma_state *mas_detach)
++		struct ma_state *mas_detach, bool allow_xpm_guard)
+ {
+ 	struct vm_area_struct *next = NULL;
+ 	int error;
+@@ -1480,7 +1482,7 @@ static int vms_gather_munmap_vmas(struct vma_munmap_struct *vms,
+ 	for_each_vma_range(*(vms->vmi), next, vms->end) {
+ 		long nrpages;
+ 
+-		if (vma_is_sealed(next)) {
++		if (vma_is_sealed(next) && !(allow_xpm_guard && xpm_guard(next))) {
+ 			error = -EPERM;
+ 			goto modify_vma_failed;
+ 		}
+@@ -1642,7 +1644,7 @@ int do_vmi_align_munmap(struct vma_iterator *vmi, struct vm_area_struct *vma,
+ 	 */
+ 	uf_unmaps = uf ? &uf_new_unmaps : NULL;
+ 	init_vma_munmap(&vms, vmi, vma, start, end, uf_unmaps, unlock);
+-	error = vms_gather_munmap_vmas(&vms, &mas_detach);
++	error = vms_gather_munmap_vmas(&vms, &mas_detach, false);
+ 	if (error)
+ 		goto gather_failed;
+ 
+@@ -2521,6 +2523,7 @@ static int __mmap_setup(struct mmap_state *map, struct list_head *uf)
+ 	int error;
+ 	struct vma_iterator *vmi = map->vmi;
+ 	struct vma_munmap_struct *vms = &map->vms;
++	bool allow_xpm_guard = false;
+ 
+ 	/* Find the first overlapping VMA and initialise unmap state. */
+ 	vms->vma = vma_find(vmi, map->end);
+@@ -2533,8 +2536,12 @@ static int __mmap_setup(struct mmap_state *map, struct list_head *uf)
+ 			      vmi->mas.tree->ma_flags & MT_FLAGS_LOCK_MASK);
+ 		mt_on_stack(map->mt_detach);
+ 		mas_init(&map->mas_detach, &map->mt_detach, /* addr = */ 0);
++		allow_xpm_guard = xpm_may_replace_guard(vms->vma, map->file,
++					map->addr, map->end - map->addr,
++					map->vm_flags, map->pgoff);
+ 		/* Prepare to unmap any existing mapping in the area */
+-		error = vms_gather_munmap_vmas(vms, &map->mas_detach);
++		error = vms_gather_munmap_vmas(vms, &map->mas_detach,
++					       allow_xpm_guard);
+ 		if (error) {
+ 			/* On error VMAs will already have been reattached. */
+ 			vms->nr_pages = 0;
+@@ -2576,7 +2583,13 @@ static int __mmap_setup(struct mmap_state *map, struct list_head *uf)
+ 	 * This is also needed for mmap_file(), which is why vm_ops
+ 	 * close function is called.
+ 	 */
+-	vms_clean_up_area(vms, &map->mas_detach);
++	/*
++	 * A PROT_NONE XPM guard has no PTEs or close callbacks. Leave it
++	 * reattachable on allocation or ->mmap failure. On success
++	 * vms_complete_munmap_vmas() retires it under the same lock.
++	 */
++	if (!allow_xpm_guard)
++		vms_clean_up_area(vms, &map->mas_detach);
+ 
+ 	return 0;
+ 
+@@ -2773,6 +2786,19 @@ static int call_mmap_prepare(struct mmap_state *map)
+ 	if (err)
+ 		return err;
+ 
++#ifdef CONFIG_DIJUN_XPM
++	/*
++	 * Keep the original verity mapping and normal page-cache paths.
++	 * Check the final descriptor before any merge or insertion.
++	 */
++	if (xpm_guard(map->vms.vma) &&
++	    (desc.vm_file != map->file || desc.pgoff != map->pgoff ||
++	     desc.vm_flags != map->vm_flags ||
++	     pgprot_val(desc.page_prot) != pgprot_val(map->page_prot) ||
++	     !desc.vm_ops || desc.vm_ops->fault != filemap_fault ||
++	     desc.vm_ops->map_pages != filemap_map_pages))
++		return -EACCES;
++#endif
+ 	/* Update fields permitted to be changed. */
+ 	map->pgoff = desc.pgoff;
+ 	map->file = desc.vm_file;

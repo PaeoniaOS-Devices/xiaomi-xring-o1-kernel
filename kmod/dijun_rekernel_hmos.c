@@ -37,6 +37,7 @@
 #include <net/sock.h>
 #include <net/net_namespace.h>
 #include <trace/hooks/binder.h>
+#include <trace/hooks/signal.h>
 
 #include "dijun_rekernel_hmos.h"
 
@@ -45,6 +46,9 @@ module_param(enable_radar, bool, 0644);
 MODULE_PARM_DESC(enable_radar, "Enable frozen binder transaction 1ms wakeup radar");
 
 static bool report_async_txns = false;
+static bool enable_signal_radar = false;
+module_param(enable_signal_radar, bool, 0644);
+MODULE_PARM_DESC(enable_signal_radar, "Optional: also wake frozen targets on critical signals");
 module_param(report_async_txns, bool, 0644);
 MODULE_PARM_DESC(report_async_txns, "Also report oneway/async transactions to frozen targets");
 
@@ -64,6 +68,7 @@ static u32 g_nl_client_portid;
 static u64 g_nl_sent;
 static u64 g_dev_reads;
 static bool g_hook_registered;
+static bool g_sig_hook_registered;
 static struct proc_dir_entry *g_rk_proc;
 
 static inline bool dijun_task_is_frozen_safe(struct task_struct *p)
@@ -235,6 +240,57 @@ static void dijun_rekernel_binder_txn_vh(
 		wake_up_interruptible(&g_dev_waitq);
 }
 
+static void dijun_rekernel_sig_vh(void *data, int sig, struct task_struct *killer,
+				  struct task_struct *dst)
+{
+	unsigned long flags;
+	int caller_pid, target_pid, q1, q2;
+	u32 caller_uid, target_uid;
+	u64 now_ns;
+
+	(void)data;
+	if (!READ_ONCE(enable_radar) || !READ_ONCE(enable_signal_radar))
+		return;
+	if (sig != SIGKILL && sig != SIGTERM && sig != SIGABRT &&
+	    sig != SIGUSR1 && sig != SIGUSR2)
+		return;
+	if (!dst || (dst->flags & PF_KTHREAD) || !dijun_task_is_frozen_safe(dst))
+		return;
+
+	caller_pid = killer ? task_tgid_nr(killer) : task_tgid_nr(current);
+	target_pid = task_tgid_nr(dst);
+	if (caller_pid <= 0 || target_pid <= 0 || caller_pid == target_pid)
+		return;
+
+	caller_uid = dijun_task_uid_safe(killer ? killer : current);
+	target_uid = dijun_task_uid_safe(dst);
+	now_ns = ktime_get_mono_fast_ns();
+
+	spin_lock_irqsave(&g_rk_lock, flags);
+	{
+		unsigned int cd_now = READ_ONCE(cooldown_ms);
+
+		g_rk_core.enabled = READ_ONCE(enable_radar);
+		g_rk_core.cooldown_ns = (u64)(cd_now <= 5000U ? cd_now : 5000U) * 1000000ULL;
+	}
+	g_dev_core.enabled = g_rk_core.enabled;
+	g_dev_core.cooldown_ns = g_rk_core.cooldown_ns;
+	q1 = dijun_rekernel_record_txn(&g_rk_core, caller_pid, caller_uid,
+				       target_pid, target_uid, sig, false, true, false, now_ns);
+	if (q1 > 0)
+		g_rk_core.ring[(g_rk_core.head - 1U) & DIJUN_REKERNEL_RING_MASK].flags |= DIJUN_REKERNEL_FLAG_SIGNAL;
+	q2 = dijun_rekernel_record_txn(&g_dev_core, caller_pid, caller_uid,
+				       target_pid, target_uid, sig, false, true, false, now_ns);
+	if (q2 > 0)
+		g_dev_core.ring[(g_dev_core.head - 1U) & DIJUN_REKERNEL_RING_MASK].flags |= DIJUN_REKERNEL_FLAG_SIGNAL;
+	spin_unlock_irqrestore(&g_rk_lock, flags);
+
+	if (q1 > 0)
+		queue_work(system_highpri_wq, &g_nl_work);
+	if (q2 > 0)
+		wake_up_interruptible(&g_dev_waitq);
+}
+
 static void dijun_rekernel_nl_recv(struct sk_buff *skb)
 {
 	u32 portid;
@@ -254,7 +310,7 @@ static bool dijun_rk_dev_pending(void)
 	bool pending;
 
 	spin_lock_irqsave(&g_rk_lock, flags);
-	pending = (g_dev_core.count > 0U);
+	pending = (dijun_rekernel_pending_count(&g_dev_core) > 0U);
 	spin_unlock_irqrestore(&g_rk_lock, flags);
 	return pending;
 }
@@ -301,9 +357,14 @@ static ssize_t dijun_rk_dev_read(struct file *file, char __user *buf, size_t cou
 
 	msg[len] = '\n';
 	if (copy_to_user(buf, msg, (size_t)len + 1U)) {
+		bool requeued;
+
 		spin_lock_irqsave(&g_rk_lock, flags);
-		dijun_rekernel_push_front_event(&g_dev_core, &ev);
+		requeued = dijun_rekernel_push_front_event(&g_dev_core, &ev);
 		spin_unlock_irqrestore(&g_rk_lock, flags);
+		if (!requeued)
+			pr_warn_ratelimited("dijun_rekernel_hmos: dev requeue dropped event target_pid=%d (ring+stash full)\n",
+					    ev.target_pid);
 		wake_up_interruptible(&g_dev_waitq);
 		return -EFAULT;
 	}
@@ -346,7 +407,7 @@ static long dijun_rk_dev_ioctl(struct file *file, unsigned int cmd, unsigned lon
 		st.ring_overflows = g_rk_core.ring_overflows;
 		st.netlink_sent = g_nl_sent;
 		st.dev_read_count = g_dev_reads;
-		st.ring_pending = g_dev_core.count;
+		st.ring_pending = dijun_rekernel_pending_count(&g_dev_core);
 		st.netlink_unit = g_nl_unit;
 		st.enabled = READ_ONCE(enable_radar) ? 1U : 0U;
 		st.report_async = READ_ONCE(report_async_txns) ? 1U : 0U;
@@ -354,6 +415,34 @@ static long dijun_rk_dev_ioctl(struct file *file, unsigned int cmd, unsigned lon
 		spin_unlock_irqrestore(&g_rk_lock, flags);
 
 		if (copy_to_user(uarg, &st, sizeof(st)))
+			return -EFAULT;
+		return 0;
+	}
+	case DIJUN_REKERNEL_IOC_GET_STATS_V2: {
+		struct dijun_rekernel_stats_v2 st2;
+
+		if (!uarg)
+			return -EFAULT;
+		memset(&st2, 0, sizeof(st2));
+		spin_lock_irqsave(&g_rk_lock, flags);
+		st2.base.events_emitted = g_rk_core.events_emitted;
+		st2.base.sync_wakeups = g_rk_core.sync_wakeups;
+		st2.base.async_wakeups = g_rk_core.async_wakeups;
+		st2.base.dedup_suppressed = g_rk_core.dedup_suppressed;
+		st2.base.ring_overflows = g_rk_core.ring_overflows;
+		st2.base.netlink_sent = g_nl_sent;
+		st2.base.dev_read_count = g_dev_reads;
+		st2.base.ring_pending = dijun_rekernel_pending_count(&g_dev_core);
+		st2.base.netlink_unit = g_nl_unit;
+		st2.base.enabled = READ_ONCE(enable_radar) ? 1U : 0U;
+		st2.base.report_async = READ_ONCE(report_async_txns) ? 1U : 0U;
+		st2.base.cooldown_ms = READ_ONCE(cooldown_ms);
+		st2.dev_ring_overflows = g_dev_core.ring_overflows;
+		st2.dev_requeue_drops = g_dev_core.requeue_drops;
+		st2.dev_stashed_pending = g_dev_core.has_requeue_stash ? 1U : 0U;
+		spin_unlock_irqrestore(&g_rk_lock, flags);
+
+		if (copy_to_user(uarg, &st2, sizeof(st2)))
 			return -EFAULT;
 		return 0;
 	}
@@ -444,8 +533,8 @@ static int dijun_rk_proc_show(struct seq_file *m, void *v)
 {
 	unsigned long flags;
 	u64 emitted, sync_w, async_w, dedup, overflow;
-	u64 nl_s, dev_r;
-	u32 pend;
+	u64 nl_s, dev_r, dev_ovf, dev_rq_drops;
+	u32 pend, stashed;
 
 	(void)v;
 	spin_lock_irqsave(&g_rk_lock, flags);
@@ -456,7 +545,10 @@ static int dijun_rk_proc_show(struct seq_file *m, void *v)
 	overflow = g_rk_core.ring_overflows;
 	nl_s = g_nl_sent;
 	dev_r = g_dev_reads;
-	pend = g_dev_core.count;
+	pend = dijun_rekernel_pending_count(&g_dev_core);
+	dev_ovf = g_dev_core.ring_overflows;
+	dev_rq_drops = g_dev_core.requeue_drops;
+	stashed = g_dev_core.has_requeue_stash ? 1U : 0U;
 	spin_unlock_irqrestore(&g_rk_lock, flags);
 
 	seq_printf(m,
@@ -473,7 +565,10 @@ static int dijun_rk_proc_show(struct seq_file *m, void *v)
 		   "ring_overflows=%llu\n"
 		   "netlink_sent=%llu\n"
 		   "dev_read_count=%llu\n"
-		   "dev_ring_pending=%u\n",
+		   "dev_ring_pending=%u\n"
+		   "dev_ring_overflows=%llu\n"
+		   "dev_requeue_drops=%llu\n"
+		   "dev_stashed_pending=%u\n",
 		   READ_ONCE(enable_radar) ? 1 : 0,
 		   g_nl_unit,
 		   READ_ONCE(g_nl_client_portid),
@@ -487,7 +582,10 @@ static int dijun_rk_proc_show(struct seq_file *m, void *v)
 		   overflow,
 		   nl_s,
 		   dev_r,
-		   pend);
+		   pend,
+		   dev_ovf,
+		   dev_rq_drops,
+		   stashed);
 	return 0;
 }
 
@@ -542,19 +640,30 @@ static int __init dijun_rekernel_hmos_init(void)
 		pr_warn("dijun_rekernel_hmos: binder vendor hook unavailable (%d), probe-only mode\n", rc);
 	}
 
+	if (register_trace_android_vh_do_send_sig_info(dijun_rekernel_sig_vh, NULL) == 0)
+		g_sig_hook_registered = true;
 	g_rk_proc = proc_create("dijun_rekernel_hmos", 0444, NULL, &g_rk_proc_ops);
-	pr_info("dijun_rekernel_hmos: loaded (nl_unit=%d hook=%d cooldown_ms=%u)\n",
-		g_nl_unit, g_hook_registered ? 1 : 0, cooldown_ms);
+	pr_info("dijun_rekernel_hmos: loaded (nl_unit=%d hook=%d sig_hook=%d cooldown_ms=%u)\n",
+		g_nl_unit, g_hook_registered ? 1 : 0, g_sig_hook_registered ? 1 : 0, cooldown_ms);
 	return 0;
 }
 
 static void __exit dijun_rekernel_hmos_exit(void)
 {
+	bool need_sync = false;
+
+	if (g_sig_hook_registered) {
+		unregister_trace_android_vh_do_send_sig_info(dijun_rekernel_sig_vh, NULL);
+		g_sig_hook_registered = false;
+		need_sync = true;
+	}
 	if (g_hook_registered) {
 		unregister_trace_android_vh_binder_proc_transaction(dijun_rekernel_binder_txn_vh, NULL);
-		tracepoint_synchronize_unregister();
 		g_hook_registered = false;
+		need_sync = true;
 	}
+	if (need_sync)
+		tracepoint_synchronize_unregister();
 	if (g_rk_proc) {
 		proc_remove(g_rk_proc);
 		g_rk_proc = NULL;

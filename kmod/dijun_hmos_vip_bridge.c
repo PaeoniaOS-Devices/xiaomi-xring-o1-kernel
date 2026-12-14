@@ -233,6 +233,7 @@ static int k_apply_sched(int tid, const struct dijun_vip_sched_req *req, void *c
 	struct sched_attr attr;
 	int vip_rc;
 	int s_rc;
+	bool nice_fallback = false;
 
 	(void)ctx;
 	if (!req)
@@ -279,10 +280,11 @@ static int k_apply_sched(int tid, const struct dijun_vip_sched_req *req, void *c
 	if (s_rc != 0) {
 		/* Fallback to nice-only if task cannot accept uclamp/RT transition */
 		set_user_nice(task, req->reset_default ? 0L : (long)req->nice);
+		nice_fallback = true;
 	}
 
 	put_task_struct(task);
-	return vip_rc;
+	return dijun_vip_combine_apply_rc(vip_rc, s_rc, nice_fallback);
 }
 
 static int k_signal_hwc_fence(u64 ts_ns, int fence_type, void *ctx)
@@ -1075,6 +1077,8 @@ static int dijun_vip_proc_show(struct seq_file *m, void *v)
 		   "vip_direct_calls=%llu\n"
 		   "vip_fallback_calls=%llu\n"
 		   "sched_attr_calls=%llu\n"
+		   "sched_nice_fallback_calls=%llu\n"
+		   "sched_apply_failures=%llu\n"
 		   "rtg_cmd_ok=%llu\n"
 		   "rtg_grp_created=%llu\n"
 		   "rtg_grp_destroyed=%llu\n"
@@ -1106,6 +1110,8 @@ static int dijun_vip_proc_show(struct seq_file *m, void *v)
 		   g_vip_state.vip_direct_calls,
 		   g_vip_state.vip_fallback_calls,
 		   g_vip_state.sched_attr_calls,
+		   g_vip_state.sched_nice_fallback_calls,
+		   g_vip_state.sched_apply_failures,
 		   g_vip_state.rtg_cmd_ok,
 		   g_vip_state.rtg_grp_created,
 		   g_vip_state.rtg_grp_destroyed,

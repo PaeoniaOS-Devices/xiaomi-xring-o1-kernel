@@ -77,8 +77,10 @@ static void sharefs_put_super(struct super_block *sb)
 
 	/* decrement lower super references */
 	s = sharefs_lower_super(sb);
-	sharefs_set_lower_super(sb, NULL);
-	atomic_dec(&s->s_active);
+	if (s) {
+		sharefs_set_lower_super(sb, NULL);
+		atomic_dec(&s->s_active);
+	}
 
 	kfree(spd);
 	sb->s_fs_info = NULL;

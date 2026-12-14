@@ -1,0 +1,845 @@
+diff --git a/drivers/block/zram/Kconfig b/drivers/block/zram/Kconfig
+index caa0040..c8eda80 100644
+--- a/drivers/block/zram/Kconfig
++++ b/drivers/block/zram/Kconfig
+@@ -26,6 +26,15 @@ config ZRAM_BACKEND_LZ4HC
+ 	select LZ4HC_COMPRESS
+ 	select LZ4_DECOMPRESS
+ 
++config ZRAM_BACKEND_LZ4P
++	bool "lz4p (AArch64 accelerated) compression support"
++	depends on ZRAM
++	select CRYPTO_LZ4P
++	select LZ4_COMPRESS
++	select LZ4_DECOMPRESS
++	select LZ4P_COMPRESS
++	select LZ4P_DECOMPRESS
++
+ config ZRAM_BACKEND_ZSTD
+ 	bool "zstd compression support"
+ 	depends on ZRAM
+@@ -47,8 +56,8 @@ config ZRAM_BACKEND_842
+ config ZRAM_BACKEND_FORCE_LZO
+ 	depends on ZRAM
+ 	def_bool !ZRAM_BACKEND_LZ4 && !ZRAM_BACKEND_LZ4HC && \
+-		!ZRAM_BACKEND_ZSTD && !ZRAM_BACKEND_DEFLATE && \
+-		!ZRAM_BACKEND_842
++		!ZRAM_BACKEND_LZ4P && !ZRAM_BACKEND_ZSTD && \
++		!ZRAM_BACKEND_DEFLATE && !ZRAM_BACKEND_842
+ 
+ config ZRAM_BACKEND_LZO
+ 	bool "lzo and lzo-rle compression support" if !ZRAM_BACKEND_FORCE_LZO
+@@ -78,6 +87,10 @@ config ZRAM_DEF_COMP_LZ4HC
+ 	bool "lz4hc"
+ 	depends on ZRAM_BACKEND_LZ4HC
+ 
++config ZRAM_DEF_COMP_LZ4P
++	bool "lz4p"
++	depends on ZRAM_BACKEND_LZ4P
++
+ config ZRAM_DEF_COMP_ZSTD
+ 	bool "zstd"
+ 	depends on ZRAM_BACKEND_ZSTD
+@@ -99,6 +112,7 @@ config ZRAM_DEF_COMP
+ 	default "lzo" if ZRAM_DEF_COMP_LZO
+ 	default "lz4" if ZRAM_DEF_COMP_LZ4
+ 	default "lz4hc" if ZRAM_DEF_COMP_LZ4HC
++	default "lz4p" if ZRAM_DEF_COMP_LZ4P
+ 	default "zstd" if ZRAM_DEF_COMP_ZSTD
+ 	default "deflate" if ZRAM_DEF_COMP_DEFLATE
+ 	default "842" if ZRAM_DEF_COMP_842
+diff --git a/drivers/block/zram/Makefile b/drivers/block/zram/Makefile
+index 8465855..d704cb4 100644
+--- a/drivers/block/zram/Makefile
++++ b/drivers/block/zram/Makefile
+@@ -5,6 +5,7 @@ zram-y	:=	zcomp.o zram_drv.o
+ zram-$(CONFIG_ZRAM_BACKEND_LZO)		+= backend_lzorle.o backend_lzo.o
+ zram-$(CONFIG_ZRAM_BACKEND_LZ4)		+= backend_lz4.o
+ zram-$(CONFIG_ZRAM_BACKEND_LZ4HC)	+= backend_lz4hc.o
++zram-$(CONFIG_ZRAM_BACKEND_LZ4P)	+= backend_lz4p.o
+ zram-$(CONFIG_ZRAM_BACKEND_ZSTD)	+= backend_zstd.o
+ zram-$(CONFIG_ZRAM_BACKEND_DEFLATE)	+= backend_deflate.o
+ zram-$(CONFIG_ZRAM_BACKEND_842)		+= backend_842.o
+diff --git a/drivers/block/zram/backend_lz4p.c b/drivers/block/zram/backend_lz4p.c
+new file mode 100644
+index 0000000..556b0fb
+--- /dev/null
++++ b/drivers/block/zram/backend_lz4p.c
+@@ -0,0 +1,234 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ * ZRAM native compression backend for XRing ARM64 assembly LZ4P ("lz4p"),
++ * ported to Linux 6.18.67 zcomp_cstrm / zcomp_dstrm API:
++ *   1. Order-1 8 KiB physically linear kmalloc hash table (zero dTLB miss)
++ *      with fail-safe vmalloc fallback and paired kfree/vfree cleanup;
++ *   2. Monotonic 32-bit epoch_base eliminating 8 KiB HASH_FILL per 4 KiB page;
++ *   3. Zero double-compression tax on incompressible pages (returns PAGE_SIZE
++ *      directly to ZRAM_HUGE without running slow C LZ4_compress_generic);
++ *   4. Lockless/non-sleeping ksimd-active single-page helper for outer-loop
++ *      16-page (64 KiB mTHP) L1d-packed batched kernel NEON execution;
++ *   5. Stateless decompression (.create_dctx = NULL / .destroy_dctx = NULL) using
++ *      LZ4P_decompress_safe / LZ4_decompress_safe_usingDict so zcomp_shared_decomp()
++ *      is enabled for lockless multi-core ZCOMP_DSTRM_SHARED read path.
++ */
++
++#include <linux/kernel.h>
++#include <linux/lz4.h>
++#include <linux/lz4p.h>
++#include <linux/mm.h>
++#include <linux/slab.h>
++#include <linux/vmalloc.h>
++#ifdef CONFIG_ARM64
++#include <asm/simd.h>
++#endif
++
++#include "backend_lz4p.h"
++#include "../../../lib/lz4p/lz4p_internal.h"
++
++struct lz4p_zram_cctx {
++	void *mem;
++	void *fallback_mem;
++	LZ4_stream_t *cstrm;
++	u32 epoch_base;
++	bool mem_is_vmalloc;
++};
++
++static void lz4p_zram_release_params(struct zcomp_params *params)
++{
++	LZ4_stream_t *dict_stream = params->drv_data;
++
++	params->drv_data = NULL;
++	if (!dict_stream)
++		return;
++
++	vfree(dict_stream);
++}
++
++static int lz4p_zram_setup_params(struct zcomp_params *params)
++{
++	LZ4_stream_t *dict_stream;
++	int ret;
++
++	if (params->level == ZCOMP_PARAM_NOT_SET)
++		params->level = LZ4_ACCELERATION_DEFAULT;
++
++	if (!params->dict || !params->dict_sz)
++		return 0;
++
++	dict_stream = vzalloc(sizeof(*dict_stream));
++	if (!dict_stream)
++		return -ENOMEM;
++
++	ret = LZ4_loadDict(dict_stream, params->dict, params->dict_sz);
++	if (ret != params->dict_sz) {
++		vfree(dict_stream);
++		return -EINVAL;
++	}
++	params->drv_data = dict_stream;
++
++	return 0;
++}
++
++static void lz4p_zram_destroy_cctx(struct zcomp_ctx *ctx)
++{
++	struct lz4p_zram_cctx *zctx = ctx->context;
++
++	if (!zctx)
++		return;
++
++	if (zctx->mem_is_vmalloc)
++		vfree(zctx->mem);
++	else
++		kfree(zctx->mem);
++	kvfree(zctx->fallback_mem);
++	kfree(zctx->cstrm);
++	kfree(zctx);
++	ctx->context = NULL;
++}
++
++static int lz4p_zram_create_cctx(struct zcomp_params *params,
++				 struct zcomp_ctx *ctx)
++{
++	struct lz4p_zram_cctx *zctx;
++
++	BUILD_BUG_ON(LZ4P_HASH_MEM_SIZE !=
++		     LZ4_COMPRESS_HASH_ENTRIES * sizeof(struct lz4_hash_entry_t));
++
++	zctx = kzalloc(sizeof(*zctx), GFP_KERNEL);
++	if (!zctx)
++		return -ENOMEM;
++
++	ctx->context = zctx;
++	if (!params->drv_data) {
++		zctx->mem = kmalloc(LZ4_COMPRESS_HASH_ENTRIES *
++				    sizeof(struct lz4_hash_entry_t),
++				    GFP_KERNEL | __GFP_NOWARN);
++		if (!zctx->mem) {
++			zctx->mem = vmalloc(LZ4_COMPRESS_HASH_ENTRIES *
++					    sizeof(struct lz4_hash_entry_t));
++			if (!zctx->mem)
++				goto error;
++			zctx->mem_is_vmalloc = true;
++		}
++		LZ4P_epoch_reset(zctx->mem, &zctx->epoch_base);
++
++		zctx->fallback_mem = kvzalloc(LZ4P_MEM_COMPRESS, GFP_KERNEL);
++		if (!zctx->fallback_mem)
++			goto error;
++	} else {
++		zctx->cstrm = kzalloc(sizeof(*zctx->cstrm), GFP_KERNEL);
++		if (!zctx->cstrm)
++			goto error;
++	}
++
++	return 0;
++
++error:
++	lz4p_zram_destroy_cctx(ctx);
++	return -ENOMEM;
++}
++
++bool lz4p_zram_can_batch_simd(struct zcomp *comp)
++{
++#if defined(CONFIG_ARM64) && defined(CONFIG_KERNEL_MODE_NEON)
++	return comp->ops == &backend_lz4p &&
++	       comp->params->dict_sz == 0 &&
++	       comp->params->level == LZ4_ACCELERATION_DEFAULT;
++#else
++	return false;
++#endif
++}
++
++unsigned int lz4p_zram_compress_page_ksimd_active(struct zcomp_ctx *ctx,
++						  const void *src, void *dst,
++						  size_t max_out)
++{
++	struct lz4p_zram_cctx *zctx = ctx->context;
++	int ret;
++
++	ret = LZ4P_compress_fast_epoch(src, dst, PAGE_SIZE, (int)max_out,
++				       zctx->mem, &zctx->epoch_base, true);
++	if (ret <= 0)
++		return PAGE_SIZE;
++	return (unsigned int)ret;
++}
++
++static int lz4p_zram_compress(struct zcomp_params *params,
++			      struct zcomp_ctx *ctx,
++			      struct zcomp_req *req)
++{
++	struct lz4p_zram_cctx *zctx = ctx->context;
++	int ret;
++
++	if (!params->drv_data) {
++#if defined(CONFIG_ARM64) && defined(CONFIG_KERNEL_MODE_NEON)
++		if (likely(req->src_len == PAGE_SIZE &&
++			   req->dst_len >= PAGE_SIZE &&
++			   params->level == LZ4_ACCELERATION_DEFAULT &&
++			   may_use_simd())) {
++			ret = LZ4P_compress_fast_epoch(req->src, req->dst,
++						       PAGE_SIZE, PAGE_SIZE,
++						       zctx->mem,
++						       &zctx->epoch_base,
++						       false);
++			if (ret <= 0) {
++				req->dst_len = PAGE_SIZE;
++				return 0;
++			}
++			req->dst_len = ret;
++			return 0;
++		}
++#endif
++		ret = LZ4P_compress_fast(req->src, req->dst, req->src_len,
++					 req->dst_len, params->level,
++					 zctx->fallback_mem);
++		if (!ret && req->src_len == PAGE_SIZE &&
++		    req->dst_len >= PAGE_SIZE) {
++			req->dst_len = PAGE_SIZE;
++			return 0;
++		}
++	} else {
++		/* Cstrm needs to be reset from pre-loaded dictionary */
++		memcpy(zctx->cstrm, params->drv_data, sizeof(LZ4_stream_t));
++		ret = LZ4_compress_fast_continue(zctx->cstrm, req->src,
++						 req->dst, req->src_len,
++						 req->dst_len, params->level);
++	}
++	if (!ret)
++		return -EINVAL;
++	req->dst_len = ret;
++	return 0;
++}
++
++static int lz4p_zram_decompress(struct zcomp_params *params,
++				struct zcomp_ctx *ctx,
++				struct zcomp_req *req)
++{
++	int ret;
++
++	(void)ctx;
++	if (!params->drv_data)
++		ret = LZ4P_decompress_safe(req->src, req->dst, req->src_len,
++					   req->dst_len);
++	else
++		ret = LZ4_decompress_safe_usingDict(req->src, req->dst,
++						    req->src_len, req->dst_len,
++						    params->dict,
++						    params->dict_sz);
++	if (ret < 0)
++		return -EINVAL;
++	return 0;
++}
++
++const struct zcomp_ops backend_lz4p = {
++	.compress	= lz4p_zram_compress,
++	.decompress	= lz4p_zram_decompress,
++	.create_cctx	= lz4p_zram_create_cctx,
++	.destroy_cctx	= lz4p_zram_destroy_cctx,
++	/* .create_dctx / .destroy_dctx intentionally NULL for ZCOMP_DSTRM_SHARED */
++	.setup_params	= lz4p_zram_setup_params,
++	.release_params	= lz4p_zram_release_params,
++	.name		= "lz4p",
++};
+diff --git a/drivers/block/zram/backend_lz4p.h b/drivers/block/zram/backend_lz4p.h
+new file mode 100644
+index 0000000..904fb24
+--- /dev/null
++++ b/drivers/block/zram/backend_lz4p.h
+@@ -0,0 +1,15 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++
++#ifndef __BACKEND_LZ4P_H__
++#define __BACKEND_LZ4P_H__
++
++#include "zcomp.h"
++
++extern const struct zcomp_ops backend_lz4p;
++
++bool lz4p_zram_can_batch_simd(struct zcomp *comp);
++unsigned int lz4p_zram_compress_page_ksimd_active(struct zcomp_ctx *ctx,
++						  const void *src, void *dst,
++						  size_t max_out);
++
++#endif /* __BACKEND_LZ4P_H__ */
+diff --git a/drivers/block/zram/zcomp.c b/drivers/block/zram/zcomp.c
+index 4296f50..b4affdf 100644
+--- a/drivers/block/zram/zcomp.c
++++ b/drivers/block/zram/zcomp.c
+@@ -18,6 +18,7 @@
+ #include "backend_lzorle.h"
+ #include "backend_lz4.h"
+ #include "backend_lz4hc.h"
++#include "backend_lz4p.h"
+ #include "backend_zstd.h"
+ #include "backend_deflate.h"
+ #include "backend_842.h"
+@@ -33,6 +34,9 @@ static const struct zcomp_ops *backends[] = {
+ #if IS_ENABLED(CONFIG_ZRAM_BACKEND_LZ4HC)
+ 	&backend_lz4hc,
+ #endif
++#if IS_ENABLED(CONFIG_ZRAM_BACKEND_LZ4P)
++	&backend_lz4p,
++#endif
+ #if IS_ENABLED(CONFIG_ZRAM_BACKEND_ZSTD)
+ 	&backend_zstd,
+ #endif
+@@ -49,7 +53,7 @@ static void zcomp_cstrm_free(struct zcomp *comp, struct zcomp_cstrm *zstrm)
+ {
+ 	if (comp->ops->destroy_cctx)
+ 		comp->ops->destroy_cctx(&zstrm->ctx);
+-	vfree(zstrm->buffer);
++	kvfree(zstrm->buffer);
+ 	zstrm->buffer = NULL;
+ 	zstrm->ctx.context = NULL;
+ }
+@@ -68,10 +72,15 @@ static int zcomp_cstrm_init(struct zcomp *comp, struct zcomp_cstrm *zstrm)
+ 	}
+ 
+ 	/*
+-	 * allocate 2 pages. 1 for compressed data, plus 1 extra for the
+-	 * case when compressed size is larger than the original one
++	 * Allocate 16 pages (64 KiB) per CPU compression stream via physically
++	 * contiguous kzalloc (order-4 linear map, zero vmalloc 4KB PTE dTLB misses)
++	 * with vzalloc fallback: satisfies both single-page 2 * PAGE_SIZE worst-case
++	 * output and 16-page (order-4 mTHP) L1d-packed single-ksimd staging.
+ 	 */
+-	zstrm->buffer = vzalloc(2 * PAGE_SIZE);
++	zstrm->buffer = kzalloc(ZCOMP_MTHP_BATCH_PAGES * PAGE_SIZE,
++				GFP_KERNEL | __GFP_NOWARN);
++	if (!zstrm->buffer)
++		zstrm->buffer = vzalloc(ZCOMP_MTHP_BATCH_PAGES * PAGE_SIZE);
+ 	if (!zstrm->buffer) {
+ 		zcomp_cstrm_free(comp, zstrm);
+ 		return -ENOMEM;
+@@ -83,7 +92,7 @@ static void zcomp_dstrm_free(struct zcomp *comp, struct zcomp_dstrm *zstrm)
+ {
+ 	if (comp->ops->destroy_dctx)
+ 		comp->ops->destroy_dctx(&zstrm->ctx);
+-	vfree(zstrm->local_copy);
++	kvfree(zstrm->local_copy);
+ 	zstrm->local_copy = NULL;
+ 	zstrm->ctx.context = NULL;
+ }
+@@ -101,7 +110,9 @@ static int zcomp_dstrm_init(struct zcomp *comp, struct zcomp_dstrm *zstrm)
+ 		}
+ 	}
+ 
+-	zstrm->local_copy = vzalloc(PAGE_SIZE);
++	zstrm->local_copy = kzalloc(PAGE_SIZE, GFP_KERNEL | __GFP_NOWARN);
++	if (!zstrm->local_copy)
++		zstrm->local_copy = vzalloc(PAGE_SIZE);
+ 	if (!zstrm->local_copy) {
+ 		zcomp_dstrm_free(comp, zstrm);
+ 		return -ENOMEM;
+diff --git a/drivers/block/zram/zcomp.h b/drivers/block/zram/zcomp.h
+index af4a2c5..1ab74ee 100644
+--- a/drivers/block/zram/zcomp.h
++++ b/drivers/block/zram/zcomp.h
+@@ -10,6 +10,7 @@
+ struct scatterlist;
+ 
+ #define ZCOMP_PARAM_NOT_SET	INT_MIN
++#define ZCOMP_MTHP_BATCH_PAGES	16U
+ 
+ enum zcomp_dstrm_mode {
+ 	ZCOMP_DSTRM_SHARED,
+diff --git a/drivers/block/zram/zram_drv.c b/drivers/block/zram/zram_drv.c
+index b83ffad..051431f 100644
+--- a/drivers/block/zram/zram_drv.c
++++ b/drivers/block/zram/zram_drv.c
+@@ -37,6 +37,13 @@
+ #include <linux/kernel_read_file.h>
+ 
+ #include "zram_drv.h"
++#if IS_ENABLED(CONFIG_ZRAM_BACKEND_LZ4P)
++#include <linux/lz4p.h>
++#include "backend_lz4p.h"
++#if defined(CONFIG_ARM64) && defined(CONFIG_KERNEL_MODE_NEON)
++#include <asm/simd.h>
++#endif
++#endif
+ #include "zram_ioctl.h"
+ 
+ static DEFINE_IDR(zram_index_idr);
+@@ -3091,6 +3098,37 @@ end_bio:
+ 	bio_endio(bio);
+ }
+ 
++#define ZRAM_MTHP_BATCH_MAX_PAGES	16U	/* Up to 64 KiB (order-4 mTHP folio) */
++
++static int zram_read_full_page_fused(struct zram *zram, struct page *page,
++				     u32 index, struct bio *parent)
++{
++	int ret;
++
++	slot_lock(zram, index);
++	if (!test_slot_flag(zram, index, ZRAM_WB)) {
++		ret = read_from_zspool(zram, page, index);
++		if (likely(!ret))
++			mark_slot_accessed(zram, index);
++		slot_unlock(zram, index);
++	} else {
++		unsigned long blk_idx = get_slot_handle(zram, index);
++
++		slot_unlock(zram, index);
++		ret = read_from_bdev(zram, page, index, blk_idx, parent);
++		if (likely(!ret)) {
++			slot_lock(zram, index);
++			mark_slot_accessed(zram, index);
++			slot_unlock(zram, index);
++		}
++	}
++
++	if (WARN_ON(ret < 0))
++		pr_err("Decompression failed! err=%d, page=%u\n", ret, index);
++
++	return ret;
++}
++
+ static void zram_bio_read(struct zram *zram, struct bio *bio)
+ {
+ 	unsigned long start_time = bio_start_io_acct(bio);
+@@ -3101,20 +3139,29 @@ static void zram_bio_read(struct zram *zram, struct bio *bio)
+ 		u32 offset = (iter.bi_sector & (SECTORS_PER_PAGE - 1)) <<
+ 				SECTOR_SHIFT;
+ 		struct bio_vec bv = bio_iter_iovec(bio, iter);
++		int ret;
+ 
+ 		bv.bv_len = min_t(u32, bv.bv_len, PAGE_SIZE - offset);
+ 
+-		if (zram_bvec_read(zram, &bv, index, offset, bio) < 0) {
++		if (likely(!offset && !is_partial_io(&bv))) {
++			ret = zram_read_full_page_fused(zram, bv.bv_page,
++							index, bio);
++		} else {
++			ret = zram_bvec_read(zram, &bv, index, offset, bio);
++			if (likely(ret >= 0)) {
++				slot_lock(zram, index);
++				mark_slot_accessed(zram, index);
++				slot_unlock(zram, index);
++			}
++		}
++
++		if (unlikely(ret < 0)) {
+ 			atomic64_inc(&zram->stats.failed_reads);
+ 			bio->bi_status = BLK_STS_IOERR;
+ 			break;
+ 		}
+ 		flush_dcache_page(bv.bv_page);
+ 
+-		slot_lock(zram, index);
+-		mark_slot_accessed(zram, index);
+-		slot_unlock(zram, index);
+-
+ 		bio_advance_iter_single(bio, &iter, bv.bv_len);
+ 	} while (iter.bi_size);
+ 
+@@ -3122,30 +3169,337 @@ static void zram_bio_read(struct zram *zram, struct bio *bio)
+ 	bio_endio(bio);
+ }
+ 
++/*
++ * Batched multi-page write fastpath for 16 KiB (order-2) / 64 KiB (order-4)
++ * mTHP anonymous folios and contiguous swap clusters (6.18.67 zcomp_cstrm):
++ *   1. Pre-collects <=16 full pages and checks page_same_filled outside ksimd;
++ *   2. Enters a SINGLE outer scoped_ksimd() across all <=16 pages while packing
++ *      compressed outputs contiguously at 64B cacheline alignment (`buf_off`),
++ *      eliminating 4KB-stride L1d cache-set aliasing and keeping the entire
++ *      16-page compressed batch (~15 KiB at 4.3x) hot inside L1d cache;
++ *   3. Allocates zsmalloc handles and copies compressed payloads while holding
++ *      zcomp_cstrm, then ALWAYS releases zcomp_cstrm_put() BEFORE acquiring
++ *      any slot_lock() (matching upstream 6.18.67 zram_write_page() lock order
++ *      and preventing AB-BA lock inversion against recompress_slot());
++ *   4. Executes single-pass per-page compression cleanly when using non-LZ4P
++ *      backends or !may_use_simd(), and frees any unconsumed pre-allocated
++ *      handles on early error.
++ */
++static int zram_bio_write_mthp_batch(struct zram *zram, struct bio *bio,
++				     struct bvec_iter *iter)
++{
++	struct zcomp *comp = zram->comps[ZRAM_PRIMARY_COMP];
++	struct page *pages[ZRAM_MTHP_BATCH_MAX_PAGES];
++	u32 indices[ZRAM_MTHP_BATCH_MAX_PAGES];
++	unsigned long elements[ZRAM_MTHP_BATCH_MAX_PAGES];
++	unsigned long handles[ZRAM_MTHP_BATCH_MAX_PAGES];
++	unsigned int comp_lens[ZRAM_MTHP_BATCH_MAX_PAGES];
++	unsigned int slot_offs[ZRAM_MTHP_BATCH_MAX_PAGES];
++	bool same_flags[ZRAM_MTHP_BATCH_MAX_PAGES];
++	struct bvec_iter scan_iter = *iter;
++	struct zcomp_cstrm *zstrm = NULL;
++	u64 batch_pages_stored = 0;
++	u64 batch_same_pages = 0;
++	u64 batch_huge_pages = 0;
++	u64 batch_compr_bytes = 0;
++	unsigned int nr_pages = 0;
++	unsigned int commit_pages = 0;
++	unsigned int need_comp = 0;
++	bool batch_precompressed = false;
++	unsigned int i;
++	int alloc_err = 0;
++	int ret = 0;
++
++	BUILD_BUG_ON(ZRAM_MTHP_BATCH_MAX_PAGES > ZCOMP_MTHP_BATCH_PAGES);
++
++	while (scan_iter.bi_size >= PAGE_SIZE &&
++	       nr_pages < ZRAM_MTHP_BATCH_MAX_PAGES) {
++		u32 index = scan_iter.bi_sector >> SECTORS_PER_PAGE_SHIFT;
++		u32 offset = (scan_iter.bi_sector & (SECTORS_PER_PAGE - 1)) <<
++				SECTOR_SHIFT;
++		struct bio_vec bv;
++		unsigned long element = 0;
++		bool same_filled;
++		void *mem;
++
++		if (unlikely(offset != 0))
++			break;
++
++		bv = bio_iter_iovec(bio, scan_iter);
++		bv.bv_len = min_t(u32, bv.bv_len, PAGE_SIZE);
++		if (unlikely(is_partial_io(&bv) || bv.bv_offset != 0))
++			break;
++
++		mem = kmap_local_page(bv.bv_page);
++		same_filled = page_same_filled(mem, &element);
++		kunmap_local(mem);
++
++		pages[nr_pages] = bv.bv_page;
++		indices[nr_pages] = index;
++		elements[nr_pages] = element;
++		handles[nr_pages] = 0;
++		same_flags[nr_pages] = same_filled;
++		comp_lens[nr_pages] = 0;
++		slot_offs[nr_pages] = 0;
++		if (!same_filled)
++			need_comp++;
++
++		bio_advance_iter_single(bio, &scan_iter, PAGE_SIZE);
++		nr_pages++;
++	}
++
++	if (unlikely(nr_pages == 0))
++		return 0;
++
++	commit_pages = nr_pages;
++
++#if IS_ENABLED(CONFIG_ZRAM_BACKEND_LZ4P) && defined(CONFIG_ARM64) && defined(CONFIG_KERNEL_MODE_NEON)
++	if (need_comp > 0 &&
++	    likely(lz4p_zram_can_batch_simd(comp) && may_use_simd())) {
++		size_t max_out = PAGE_SIZE;
++		size_t buf_off = 0;
++
++		if (likely(huge_class_size > 0 &&
++			   huge_class_size + 128U < PAGE_SIZE))
++			max_out = max_t(size_t, huge_class_size + 128U, 256U);
++
++		zstrm = zcomp_cstrm_get(comp);
++		scoped_ksimd() {
++			for (i = 0; i < nr_pages; i++) {
++				void *src_mem;
++				void *dst_slot;
++				unsigned int clen;
++
++				if (same_flags[i])
++					continue;
++				if (unlikely(buf_off + max_out >
++					     ZCOMP_MTHP_BATCH_PAGES * PAGE_SIZE)) {
++					comp_lens[i] = PAGE_SIZE;
++					continue;
++				}
++				src_mem = kmap_local_page(pages[i]);
++				dst_slot = (u8 *)zstrm->buffer + buf_off;
++				slot_offs[i] = (unsigned int)buf_off;
++				clen = lz4p_zram_compress_page_ksimd_active(
++					&zstrm->ctx, src_mem, dst_slot, max_out);
++				kunmap_local(src_mem);
++				comp_lens[i] = clen;
++				if (clen < huge_class_size)
++					buf_off += ALIGN((size_t)clen, 64U);
++			}
++		}
++
++		/*
++		 * Stage compressed outputs into zsmalloc before releasing
++		 * zstrm so zcomp_cstrm_put() always precedes slot_lock().
++		 */
++		for (i = 0; i < nr_pages; i++) {
++			unsigned long handle;
++
++			if (same_flags[i] || comp_lens[i] >= huge_class_size)
++				continue;
++
++			handle = zs_malloc(zram->mem_pool, comp_lens[i],
++					   GFP_NOIO | __GFP_NOWARN |
++					   __GFP_HIGHMEM | __GFP_MOVABLE |
++					   __GFP_CMA, page_to_nid(pages[i]));
++			if (IS_ERR_VALUE(handle)) {
++				alloc_err = PTR_ERR((void *)handle);
++				commit_pages = i;
++				break;
++			}
++			if (!zram_can_store_page(zram)) {
++				zs_free(zram->mem_pool, handle);
++				alloc_err = -ENOMEM;
++				commit_pages = i;
++				break;
++			}
++			zs_obj_write(zram->mem_pool, handle,
++				     (u8 *)zstrm->buffer + slot_offs[i],
++				     comp_lens[i]);
++			handles[i] = handle;
++		}
++
++		zcomp_cstrm_put(zstrm);
++		zstrm = NULL;
++		batch_precompressed = true;
++	}
++#endif
++
++	for (i = 0; i < commit_pages; i++) {
++		u32 index = indices[i];
++		struct page *page = pages[i];
++		unsigned int comp_len = comp_lens[i];
++		unsigned long handle;
++		void *mem;
++
++		if (same_flags[i]) {
++			slot_lock(zram, index);
++			slot_free(zram, index);
++			set_slot_flag(zram, index, ZRAM_SAME);
++			set_slot_handle(zram, index, elements[i]);
++			mark_slot_accessed(zram, index);
++			slot_unlock(zram, index);
++
++			batch_same_pages++;
++			batch_pages_stored++;
++			bio_advance_iter_single(bio, iter, PAGE_SIZE);
++			continue;
++		}
++
++		if (!batch_precompressed) {
++			zstrm = zcomp_cstrm_get(comp);
++			mem = kmap_local_page(page);
++			ret = zcomp_compress(comp, zstrm, mem, &comp_len);
++			kunmap_local(mem);
++			if (unlikely(ret)) {
++				zcomp_cstrm_put(zstrm);
++				zstrm = NULL;
++				pr_err("Compression failed! err=%d\n", ret);
++				break;
++			}
++			if (comp_len >= huge_class_size) {
++				zcomp_cstrm_put(zstrm);
++				zstrm = NULL;
++			} else {
++				handle = zs_malloc(zram->mem_pool, comp_len,
++						   GFP_NOIO | __GFP_NOWARN |
++						   __GFP_HIGHMEM | __GFP_MOVABLE |
++						   __GFP_CMA, page_to_nid(page));
++				if (IS_ERR_VALUE(handle)) {
++					zcomp_cstrm_put(zstrm);
++					zstrm = NULL;
++					ret = PTR_ERR((void *)handle);
++					break;
++				}
++				if (!zram_can_store_page(zram)) {
++					zcomp_cstrm_put(zstrm);
++					zstrm = NULL;
++					zs_free(zram->mem_pool, handle);
++					ret = -ENOMEM;
++					break;
++				}
++				zs_obj_write(zram->mem_pool, handle,
++					     zstrm->buffer, comp_len);
++				zcomp_cstrm_put(zstrm);
++				zstrm = NULL;
++				handles[i] = handle;
++				comp_lens[i] = comp_len;
++			}
++		}
++
++		if (comp_len >= huge_class_size) {
++			handle = zs_malloc(zram->mem_pool, PAGE_SIZE,
++					   GFP_NOIO | __GFP_NOWARN |
++					   __GFP_HIGHMEM | __GFP_MOVABLE |
++					   __GFP_CMA, page_to_nid(page));
++			if (IS_ERR_VALUE(handle)) {
++				ret = PTR_ERR((void *)handle);
++				break;
++			}
++			if (!zram_can_store_page(zram)) {
++				zs_free(zram->mem_pool, handle);
++				ret = -ENOMEM;
++				break;
++			}
++			mem = kmap_local_page(page);
++			zs_obj_write(zram->mem_pool, handle, mem, PAGE_SIZE);
++			kunmap_local(mem);
++
++			slot_lock(zram, index);
++			slot_free(zram, index);
++			set_slot_flag(zram, index, ZRAM_HUGE);
++			set_slot_handle(zram, index, handle);
++			set_slot_size(zram, index, PAGE_SIZE);
++			mark_slot_accessed(zram, index);
++			slot_unlock(zram, index);
++
++			batch_compr_bytes += PAGE_SIZE;
++			batch_huge_pages++;
++			batch_pages_stored++;
++			bio_advance_iter_single(bio, iter, PAGE_SIZE);
++			continue;
++		}
++
++		handle = handles[i];
++		handles[i] = 0;
++
++		slot_lock(zram, index);
++		slot_free(zram, index);
++		set_slot_handle(zram, index, handle);
++		set_slot_size(zram, index, comp_len);
++		mark_slot_accessed(zram, index);
++		slot_unlock(zram, index);
++
++		batch_pages_stored++;
++		batch_compr_bytes += comp_len;
++		bio_advance_iter_single(bio, iter, PAGE_SIZE);
++	}
++
++	for (i = 0; i < nr_pages; i++) {
++		if (handles[i]) {
++			zs_free(zram->mem_pool, handles[i]);
++			handles[i] = 0;
++		}
++	}
++
++	if (!ret && alloc_err)
++		ret = alloc_err;
++
++	if (batch_pages_stored)
++		atomic64_add(batch_pages_stored, &zram->stats.pages_stored);
++	if (batch_compr_bytes)
++		atomic64_add(batch_compr_bytes, &zram->stats.compr_data_size);
++	if (batch_same_pages)
++		atomic64_add(batch_same_pages, &zram->stats.same_pages);
++	if (batch_huge_pages) {
++		atomic64_add(batch_huge_pages, &zram->stats.huge_pages);
++		atomic64_add(batch_huge_pages, &zram->stats.huge_pages_since);
++	}
++
++	return ret;
++}
++
+ static void zram_bio_write(struct zram *zram, struct bio *bio)
+ {
+ 	unsigned long start_time = bio_start_io_acct(bio);
+ 	struct bvec_iter iter = bio->bi_iter;
+ 
+ 	do {
+-		u32 index = iter.bi_sector >> SECTORS_PER_PAGE_SHIFT;
+ 		u32 offset = (iter.bi_sector & (SECTORS_PER_PAGE - 1)) <<
+ 				SECTOR_SHIFT;
+-		struct bio_vec bv = bio_iter_iovec(bio, iter);
+ 
+-		bv.bv_len = min_t(u32, bv.bv_len, PAGE_SIZE - offset);
++		if (likely(!offset && iter.bi_size >= 2 * PAGE_SIZE)) {
++			unsigned int prev_size = iter.bi_size;
++			int batch_ret = zram_bio_write_mthp_batch(zram, bio, &iter);
+ 
+-		if (zram_bvec_write(zram, &bv, index, offset, bio) < 0) {
+-			atomic64_inc(&zram->stats.failed_writes);
+-			bio->bi_status = BLK_STS_IOERR;
+-			break;
++			if (unlikely(batch_ret < 0)) {
++				atomic64_inc(&zram->stats.failed_writes);
++				bio->bi_status = BLK_STS_IOERR;
++				break;
++			}
++			if (iter.bi_size < prev_size)
++				continue;
+ 		}
+ 
+-		slot_lock(zram, index);
+-		mark_slot_accessed(zram, index);
+-		slot_unlock(zram, index);
++		{
++			u32 index = iter.bi_sector >> SECTORS_PER_PAGE_SHIFT;
++			struct bio_vec bv = bio_iter_iovec(bio, iter);
+ 
+-		bio_advance_iter_single(bio, &iter, bv.bv_len);
++			bv.bv_len = min_t(u32, bv.bv_len, PAGE_SIZE - offset);
++
++			if (zram_bvec_write(zram, &bv, index, offset, bio) < 0) {
++				atomic64_inc(&zram->stats.failed_writes);
++				bio->bi_status = BLK_STS_IOERR;
++				break;
++			}
++
++			slot_lock(zram, index);
++			mark_slot_accessed(zram, index);
++			slot_unlock(zram, index);
++
++			bio_advance_iter_single(bio, &iter, bv.bv_len);
++		}
+ 	} while (iter.bi_size);
+ 
+ 	bio_end_io_acct(bio, start_time);

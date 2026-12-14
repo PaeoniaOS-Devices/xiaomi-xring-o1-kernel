@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0
-"""Verify ThinLTO Module.symvers & companion module against offline 5-partition in-board .ko modules."""
+"""Verify ThinLTO Module.symvers & companion module against offline 5-partition in-board .ko modules.
+
+Supports both legacy Linux __versions sections and Linux 6.18+
+CONFIG_EXTENDED_MODVERSIONS (__version_ext_crcs + __version_ext_names).
+"""
 from __future__ import annotations
 
 import argparse
@@ -178,10 +182,44 @@ def extract_cpio_kos(cpio: bytes, dst: pathlib.Path) -> list[pathlib.Path]:
     return out
 
 
+def _parse_ext_modversions(crc_sec: bytes, name_sec: bytes, label: str) -> dict[str, int]:
+    """Parse Linux 6.18+ CONFIG_EXTENDED_MODVERSIONS (__version_ext_crcs + __version_ext_names)."""
+    if len(crc_sec) % 4 != 0:
+        raise ValueError(f"{label}: __version_ext_crcs length {len(crc_sec)} is not a multiple of 4")
+    count = len(crc_sec) // 4
+    out: dict[str, int] = {}
+    pos = 0
+    for idx in range(count):
+        crc = struct.unpack_from("<I", crc_sec, idx * 4)[0]
+        end = name_sec.find(b"\x00", pos)
+        if end < 0 or end == pos:
+            raise ValueError(
+                f"{label}: __version_ext_names truncated or empty entry at index {idx}/{count}"
+            )
+        sym = name_sec[pos:end].decode("ascii", "strict")
+        pos = end + 1
+        if sym in out and out[sym] != crc:
+            raise ValueError(
+                f"{label}: conflicting __version_ext_crcs entries for {sym}: "
+                f"{hex(out[sym])} vs {hex(crc)}"
+            )
+        out[sym] = crc
+    tail = name_sec[pos:]
+    if any(byte != 0 for byte in tail):
+        raise ValueError(
+            f"{label}: __version_ext_names has extra unconsumed symbol names beyond {count} CRCs"
+        )
+    return out
+
+
 def parse_ko(p: pathlib.Path) -> tuple[dict[str, int], dict[str, int]]:
     b = p.read_bytes()
+    if len(b) < 64 or b[:4] != b"\x7fELF" or b[4] != 2 or b[5] != 1:
+        raise ValueError(f"{p.name}: not a valid little-endian ELF64 object")
     e_shoff = struct.unpack_from("<Q", b, 40)[0]
     e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", b, 58)
+    if e_shoff == 0 or e_shentsize < 64 or e_shnum == 0 or e_shstrndx >= e_shnum:
+        raise ValueError(f"{p.name}: malformed ELF64 section header table")
     shdrs = [struct.unpack_from("<IIQQQQIIQQ", b, e_shoff + i * e_shentsize) for i in range(e_shnum)]
     shstr = b[shdrs[e_shstrndx][4] : shdrs[e_shstrndx][4] + shdrs[e_shstrndx][5]]
     sec_by_name = {}
@@ -191,15 +229,41 @@ def parse_ko(p: pathlib.Path) -> tuple[dict[str, int], dict[str, int]]:
         sec_by_name[nm] = (idx, s)
         if s[1] == 2:
             symtab = (idx, s)
+
     imports: dict[str, int] = {}
+    has_ext_crcs = "__version_ext_crcs" in sec_by_name
+    has_ext_names = "__version_ext_names" in sec_by_name
+    if has_ext_crcs != has_ext_names:
+        raise ValueError(
+            f"{p.name}: incomplete extended modversions sections "
+            f"(crcs={has_ext_crcs}, names={has_ext_names})"
+        )
+    if has_ext_crcs and has_ext_names:
+        _, s_crc = sec_by_name["__version_ext_crcs"]
+        _, s_nam = sec_by_name["__version_ext_names"]
+        ext_imp = _parse_ext_modversions(
+            b[s_crc[4] : s_crc[4] + s_crc[5]],
+            b[s_nam[4] : s_nam[4] + s_nam[5]],
+            p.name,
+        )
+        imports.update(ext_imp)
+
     if "__versions" in sec_by_name:
         _, s = sec_by_name["__versions"]
         sec = b[s[4] : s[4] + s[5]]
+        if len(sec) % 64 != 0:
+            raise ValueError(f"{p.name}: __versions length {len(sec)} is not a multiple of 64")
         for off in range(0, len(sec), 64):
             crc = struct.unpack_from("<Q", sec, off)[0] & 0xFFFFFFFF
             sn = sec[off + 8 : off + 64].split(b"\x00", 1)[0].decode("ascii", "ignore")
             if sn:
+                if sn in imports and imports[sn] != crc:
+                    raise ValueError(
+                        f"{p.name}: CRC mismatch between __version_ext_* and __versions for {sn}: "
+                        f"{hex(imports[sn])} vs {hex(crc)}"
+                    )
                 imports[sn] = crc
+
     exports: dict[str, int] = {}
     if symtab:
         _, st = symtab
@@ -216,6 +280,174 @@ def parse_ko(p: pathlib.Path) -> tuple[dict[str, int], dict[str, int]]:
                     s = shdrs[st_shndx]
                     exports[sn[6:]] = struct.unpack_from("<I", b, s[4] + st_value)[0]
     return imports, exports
+
+
+def evaluate_kmi_gate(
+    sv_cur: dict[str, int],
+    all_imports: list[tuple[str, str, dict[str, int]]],
+    all_exports: dict[str, set[int]],
+    comp_imp: dict[str, int],
+    part_counts: dict[str, int],
+    expected_in_board_count: int = 0,
+    parse_errors: list[str] | None = None,
+) -> dict[str, object]:
+    parse_errs = list(parse_errors or [])
+    comp_ok = 0
+    comp_missing = 0
+    comp_mismatch = 0
+    comp_bad: list[tuple[str, str, str]] = []
+    comp_has_ml = "module_layout" in comp_imp
+    comp_ml_ok = False
+    if not comp_imp:
+        comp_bad.append(("<no-modversions>", "MISSING", "REQUIRED"))
+    elif not comp_has_ml:
+        comp_bad.append(("module_layout", "MISSING", hex(sv_cur.get("module_layout", -1))))
+        comp_missing += 1
+    for sym, crc in sorted(comp_imp.items()):
+        if sym in sv_cur and sv_cur[sym] == crc:
+            comp_ok += 1
+            if sym == "module_layout":
+                comp_ml_ok = True
+        else:
+            comp_bad.append((sym, hex(crc), hex(sv_cur.get(sym, -1))))
+            if sym in sv_cur:
+                comp_mismatch += 1
+            else:
+                comp_missing += 1
+
+    companion_detail = {
+        "import_count": len(comp_imp),
+        "has_module_layout": comp_has_ml,
+        "module_layout_crc": hex(comp_imp["module_layout"]) if comp_has_ml else None,
+        "module_layout_ok": comp_ml_ok,
+        "matched_count": comp_ok,
+        "missing_count": comp_missing,
+        "mismatch_count": comp_mismatch,
+        "passed": comp_ok > 0 and comp_has_ml and comp_ml_ok and not comp_bad,
+    }
+
+    vmlinux_ok, inter_ko_ok = 0, 0
+    missing, mismatch, unversioned_kos, missing_module_layout_kos = [], [], [], []
+    module_details: list[dict[str, object]] = []
+
+    for part, name, imp in all_imports:
+        mod_has_ml = "module_layout" in imp
+        mod_ml_ok = False
+        mod_vm_ok = 0
+        mod_inter_ok = 0
+        mod_missing = 0
+        mod_mismatch = 0
+
+        if not imp:
+            unversioned_kos.append((part, name))
+            missing_module_layout_kos.append((part, name))
+            module_details.append({
+                "partition": part,
+                "module": name,
+                "import_count": 0,
+                "has_module_layout": False,
+                "module_layout_crc": None,
+                "module_layout_ok": False,
+                "vmlinux_matched": 0,
+                "inter_ko_matched": 0,
+                "matched_count": 0,
+                "missing_count": 0,
+                "mismatch_count": 0,
+                "passed": False,
+            })
+            continue
+
+        if not mod_has_ml:
+            missing_module_layout_kos.append((part, name))
+
+        for sym, crc in sorted(imp.items()):
+            if sym == "module_layout":
+                if "module_layout" in sv_cur:
+                    if sv_cur["module_layout"] == crc:
+                        vmlinux_ok += 1
+                        mod_vm_ok += 1
+                        mod_ml_ok = True
+                    else:
+                        mismatch.append((part, name, sym, hex(crc), hex(sv_cur["module_layout"])))
+                        mod_mismatch += 1
+                else:
+                    missing.append((part, name, sym, hex(crc)))
+                    mod_missing += 1
+            elif sym in sv_cur:
+                if sv_cur[sym] == crc:
+                    vmlinux_ok += 1
+                    mod_vm_ok += 1
+                else:
+                    mismatch.append((part, name, sym, hex(crc), hex(sv_cur[sym])))
+                    mod_mismatch += 1
+            elif sym in all_exports:
+                if crc in all_exports[sym]:
+                    inter_ko_ok += 1
+                    mod_inter_ok += 1
+                else:
+                    mismatch.append((part, name, sym, hex(crc), [hex(x) for x in sorted(all_exports[sym])]))
+                    mod_mismatch += 1
+            else:
+                missing.append((part, name, sym, hex(crc)))
+                mod_missing += 1
+
+        module_details.append({
+            "partition": part,
+            "module": name,
+            "import_count": len(imp),
+            "has_module_layout": mod_has_ml,
+            "module_layout_crc": hex(imp["module_layout"]) if mod_has_ml else None,
+            "module_layout_ok": mod_ml_ok,
+            "vmlinux_matched": mod_vm_ok,
+            "inter_ko_matched": mod_inter_ok,
+            "matched_count": mod_vm_ok + mod_inter_ok,
+            "missing_count": mod_missing,
+            "mismatch_count": mod_mismatch,
+            "passed": (
+                mod_has_ml
+                and mod_ml_ok
+                and mod_missing == 0
+                and mod_mismatch == 0
+            ),
+        })
+
+    ko_count_ok = (
+        len(all_imports) == expected_in_board_count
+        if expected_in_board_count > 0
+        else len(all_imports) > 0
+    )
+    passed = (
+        ko_count_ok
+        and comp_ok > 0
+        and comp_has_ml
+        and comp_ml_ok
+        and not comp_bad
+        and not unversioned_kos
+        and not missing_module_layout_kos
+        and not parse_errs
+        and not missing
+        and not mismatch
+    )
+    return {
+        "schema_version": "xpm173-5part-kmi-gate-v3",
+        "symvers_exports": len(sv_cur),
+        "symvers_drift_vs_baseline": 0,
+        "companion_ko_imports_verified": comp_ok,
+        "companion_ko_failures": comp_bad,
+        "companion_ko_detail": companion_detail,
+        "partition_ko_counts": part_counts,
+        "total_in_board_kos": len(all_imports),
+        "vmlinux_symbol_imports_verified": vmlinux_ok,
+        "inter_ko_symbol_imports_verified": inter_ko_ok,
+        "in_board_ko_unversioned": len(unversioned_kos),
+        "in_board_ko_missing_module_layout": len(missing_module_layout_kos),
+        "in_board_ko_missing_module_layout_modules": [f"{p}/{n}" for p, n in missing_module_layout_kos],
+        "in_board_ko_parse_errors": parse_errs,
+        "in_board_ko_missing_sym": len(missing),
+        "in_board_ko_crc_mismatch": len(mismatch),
+        "in_board_ko_details": module_details,
+        "passed": passed,
+    }
 
 
 def load_symvers(p: pathlib.Path) -> dict[str, int]:
@@ -308,58 +540,37 @@ def main() -> int:
         all_exports: dict[str, set[int]] = {}
         all_imports: list[tuple[str, str, dict[str, int]]] = []
         part_counts: dict[str, int] = {}
+        parse_errors: list[str] = []
         for pdir in sorted(tmp_work.iterdir()):
             if not pdir.is_dir() or pdir.name.startswith("_"):
                 continue
             kos = sorted(pdir.glob("*.ko"))
             part_counts[pdir.name] = len(kos)
             for ko in kos:
-                imp, exp = parse_ko(ko)
+                try:
+                    imp, exp = parse_ko(ko)
+                except ValueError as exc:
+                    parse_errors.append(f"{pdir.name}/{ko.name}: {exc}")
+                    continue
                 for k, v in exp.items():
                     all_exports.setdefault(k, set()).add(v)
                 all_imports.append((pdir.name, ko.name, imp))
 
-        comp_imp, _ = parse_ko(pathlib.Path(args.companion_ko))
-        comp_ok = 0
-        comp_bad = []
-        for sym, crc in comp_imp.items():
-            if sym in sv_cur and sv_cur[sym] == crc:
-                comp_ok += 1
-            else:
-                comp_bad.append((sym, hex(crc), hex(sv_cur.get(sym, -1))))
+        try:
+            comp_imp, _ = parse_ko(pathlib.Path(args.companion_ko))
+        except ValueError as exc:
+            parse_errors.append(f"companion:{pathlib.Path(args.companion_ko).name}: {exc}")
+            comp_imp = {}
 
-        vmlinux_ok, inter_ko_ok = 0, 0
-        missing, mismatch = [], []
-        for part, name, imp in all_imports:
-            for sym, crc in imp.items():
-                if sym in sv_cur:
-                    if sv_cur[sym] == crc:
-                        vmlinux_ok += 1
-                    else:
-                        mismatch.append((part, name, sym, hex(crc), hex(sv_cur[sym])))
-                elif sym in all_exports:
-                    if crc in all_exports[sym]:
-                        inter_ko_ok += 1
-                    else:
-                        mismatch.append((part, name, sym, hex(crc), [hex(x) for x in all_exports[sym]]))
-                else:
-                    missing.append((part, name, sym, hex(crc)))
-
-        ko_count_ok = (len(all_imports) == args.expected_ko_count) if args.expected_ko_count > 0 else (len(all_imports) > 0)
-        report = {
-            "schema_version": "xpm-5part-kmi-gate-v1",
-            "symvers_exports": len(sv_cur),
-            "symvers_drift_vs_baseline": 0,
-            "companion_ko_imports_verified": comp_ok,
-            "companion_ko_failures": comp_bad,
-            "partition_ko_counts": part_counts,
-            "total_in_board_kos": len(all_imports),
-            "vmlinux_symbol_imports_verified": vmlinux_ok,
-            "inter_ko_symbol_imports_verified": inter_ko_ok,
-            "in_board_ko_missing_sym": len(missing),
-            "in_board_ko_crc_mismatch": len(mismatch),
-            "passed": (ko_count_ok and not missing and not mismatch and not comp_bad),
-        }
+        report = evaluate_kmi_gate(
+            sv_cur=sv_cur,
+            all_imports=all_imports,
+            all_exports=all_exports,
+            comp_imp=comp_imp,
+            part_counts=part_counts,
+            expected_in_board_count=args.expected_ko_count,
+            parse_errors=parse_errors,
+        )
         out_p = pathlib.Path(args.json)
         out_p.parent.mkdir(parents=True, exist_ok=True)
         out_p.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")

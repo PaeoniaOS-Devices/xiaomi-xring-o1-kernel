@@ -46,7 +46,8 @@ typedef int32_t s32;
 
 #define DIJUN_VIP_TRACK_CAP         128U
 #define DIJUN_AUTH_TRACK_CAP        64U
-#define DIJUN_RTG_GROUP_CAP         16U
+#define DIJUN_RTG_GROUP_CAP         63U
+#define DIJUN_RTG_LIST_MAX          16U
 #define DIJUN_RTG_BASE_GRP_ID       2
 #define DIJUN_RTG_MAX_TID_NUM       5U
 #define DIJUN_RTG_GRP_THREAD_CAP    16U
@@ -218,10 +219,10 @@ struct dijun_rtg_grp_data {
 	int tids[DIJUN_RTG_MAX_TID_NUM];
 };
 
-/* Query active RTG group IDs (LIST_RTG = 0xab0a) */
+/* Query active RTG group IDs (LIST_RTG = 0xab0a, UAPI size fixed at 68B) */
 struct dijun_rtg_info_data {
 	int rtg_num;
-	int rtg_ids[DIJUN_RTG_GROUP_CAP];
+	int rtg_ids[DIJUN_RTG_LIST_MAX];
 };
 
 /* Extended frame / HWC fence notification payload (legacy & explicit fence cmd 15) */
@@ -274,6 +275,7 @@ typedef char dijun_assert_rtg_str_16b[(sizeof(struct dijun_rtg_str_data) == 16) 
 typedef char dijun_assert_rtg_str32_12b[(sizeof(struct dijun_rtg_str_data32) == 12) ? 1 : -1];
 typedef char dijun_assert_rtg_state_8b[(sizeof(struct dijun_rtg_proc_state_data) == 8) ? 1 : -1];
 typedef char dijun_assert_rtg_grp_40b[(sizeof(struct dijun_rtg_grp_data) == 40) ? 1 : -1];
+typedef char dijun_assert_rtg_info_68b[(sizeof(struct dijun_rtg_info_data) == 68) ? 1 : -1];
 
 struct dijun_vip_sched_req {
 	int vip_prio;
@@ -315,6 +317,7 @@ struct dijun_rtg_group_entry {
 	u64 frame_begin_ns;
 	u64 last_frame_dur_ns;
 	u64 frame_count;
+	bool had_members;
 	unsigned int tid_count;
 	int tids[DIJUN_RTG_GRP_THREAD_CAP];
 };
@@ -370,6 +373,8 @@ struct dijun_vip_bridge_state {
 	u64 vip_direct_calls;
 	u64 vip_fallback_calls;
 	u64 sched_attr_calls;
+	u64 sched_nice_fallback_calls;
+	u64 sched_apply_failures;
 	u64 rtg_cmd_ok;
 	u64 rtg_grp_created;
 	u64 rtg_grp_destroyed;
@@ -381,6 +386,7 @@ struct dijun_vip_bridge_state {
 	u64 rtg_hwc_fallback_calls;
 	u64 reaped_exited_tasks;
 	u64 owner_close_reclaims;
+	u64 rtg_grp_reaped_orphans;
 };
 
 static inline bool dijun_vip_is_privileged(const struct dijun_vip_caller_ctx *caller)
@@ -563,6 +569,7 @@ static inline int dijun_vip_add_tid_to_group_list(
 
 	if (!grp || tid <= 0)
 		return 0;
+	grp->had_members = true;
 	for (i = 0U; i < grp->tid_count; i++) {
 		if (grp->tids[i] == tid)
 			return 0;
@@ -720,6 +727,99 @@ static inline void dijun_vip_compute_effective_req(
 	}
 }
 
+/*
+ * apply_sched() return contract:
+ *   0   : full direct success (VIP prio + sched_setattr_nocheck both succeeded)
+ *   > 0 : degraded success bitmask (operation succeeded via fallback; ioctl returns 0)
+ *   < 0 : failure (-errno; -ENOSYS/-ENOENT means bridge disabled / fallback)
+ */
+#define DIJUN_VIP_APPLY_DEGRADED_SCHED_NICE  (1 << 0)
+#define DIJUN_VIP_APPLY_DEGRADED_VIP_UNAVAIL (1 << 1)
+
+static inline int dijun_vip_combine_apply_rc(int vip_rc, int sched_rc,
+					     bool nice_fallback_applied)
+{
+	bool vip_ok = (vip_rc == 0);
+	bool sched_ok = (sched_rc == 0);
+
+	if (vip_ok && sched_ok)
+		return 0;
+	if (vip_ok && nice_fallback_applied)
+		return DIJUN_VIP_APPLY_DEGRADED_SCHED_NICE;
+	if (!vip_ok && sched_ok) {
+		if (vip_rc == -ENOSYS || vip_rc == -ENOENT)
+			return DIJUN_VIP_APPLY_DEGRADED_VIP_UNAVAIL;
+		return vip_rc;
+	}
+	if (!vip_ok && nice_fallback_applied &&
+	    (vip_rc == -ENOSYS || vip_rc == -ENOENT))
+		return DIJUN_VIP_APPLY_DEGRADED_VIP_UNAVAIL |
+		       DIJUN_VIP_APPLY_DEGRADED_SCHED_NICE;
+	return !vip_ok ? vip_rc : sched_rc;
+}
+
+static inline int dijun_vip_account_apply_rc(
+	struct dijun_vip_bridge_state *st,
+	struct dijun_vip_slot *slot,
+	const struct dijun_vip_sched_req *req,
+	int rc)
+{
+	if (rc == 0) {
+		st->vip_direct_calls++;
+		st->sched_attr_calls++;
+		if (slot && req) {
+			slot->vip_prio = req->reset_default ? 0 : req->vip_prio;
+			slot->nice = req->reset_default ? 0 : req->nice;
+			slot->uclamp_min = req->reset_default ? 0 : req->uclamp_min;
+			slot->uclamp_max = req->reset_default ? 1024 : req->uclamp_max;
+			slot->rt_prio = req->reset_default ? 0 : req->rt_prio;
+		}
+		return 0;
+	}
+	if (rc > 0) {
+		bool vip_degraded = (rc & DIJUN_VIP_APPLY_DEGRADED_VIP_UNAVAIL) != 0;
+		bool nice_degraded = (rc & DIJUN_VIP_APPLY_DEGRADED_SCHED_NICE) != 0;
+
+		if (vip_degraded)
+			st->vip_fallback_calls++;
+		else
+			st->vip_direct_calls++;
+
+		if (nice_degraded)
+			st->sched_nice_fallback_calls++;
+		else
+			st->sched_attr_calls++;
+
+		if (slot && req) {
+			slot->vip_prio = (vip_degraded || req->reset_default) ? 0 : req->vip_prio;
+			slot->nice = req->reset_default ? 0 : req->nice;
+			if (nice_degraded) {
+				slot->uclamp_min = 0;
+				slot->uclamp_max = 1024;
+				slot->rt_prio = 0;
+			} else {
+				slot->uclamp_min = req->reset_default ? 0 : req->uclamp_min;
+				slot->uclamp_max = req->reset_default ? 1024 : req->uclamp_max;
+				slot->rt_prio = req->reset_default ? 0 : req->rt_prio;
+			}
+		}
+		return 0;
+	}
+	if (rc == -ENOSYS || rc == -ENOENT) {
+		st->vip_fallback_calls++;
+		if (slot) {
+			slot->vip_prio = 0;
+			slot->nice = 0;
+			slot->uclamp_min = 0;
+			slot->uclamp_max = 1024;
+			slot->rt_prio = 0;
+		}
+		return 0;
+	}
+	st->sched_apply_failures++;
+	return rc;
+}
+
 static inline int dijun_vip_push_slot_sched(
 	struct dijun_vip_bridge_state *st,
 	struct dijun_vip_slot *slot,
@@ -729,28 +829,19 @@ static inline int dijun_vip_push_slot_sched(
 	int rc;
 
 	dijun_vip_compute_effective_req(st, slot, &req);
-	slot->vip_prio = req.reset_default ? 0 : req.vip_prio;
-	slot->nice = req.reset_default ? 0 : req.nice;
-	slot->uclamp_min = req.reset_default ? 0 : req.uclamp_min;
-	slot->uclamp_max = req.reset_default ? 1024 : req.uclamp_max;
-	slot->rt_prio = req.reset_default ? 0 : req.rt_prio;
 
 	if (!ops || !ops->apply_sched) {
+		slot->vip_prio = req.reset_default ? 0 : req.vip_prio;
+		slot->nice = req.reset_default ? 0 : req.nice;
+		slot->uclamp_min = req.reset_default ? 0 : req.uclamp_min;
+		slot->uclamp_max = req.reset_default ? 1024 : req.uclamp_max;
+		slot->rt_prio = req.reset_default ? 0 : req.rt_prio;
 		st->vip_fallback_calls++;
 		return 0;
 	}
 
 	rc = ops->apply_sched(slot->tid, &req, ops->ctx);
-	if (rc == 0) {
-		st->vip_direct_calls++;
-		st->sched_attr_calls++;
-		return 0;
-	}
-	if (rc == -ENOSYS || rc == -ENOENT) {
-		st->vip_fallback_calls++;
-		return 0;
-	}
-	return rc;
+	return dijun_vip_account_apply_rc(st, slot, &req, rc);
 }
 
 static inline void dijun_vip_free_slot_idx(
@@ -772,16 +863,19 @@ static inline void dijun_vip_free_slot_idx(
 		st->active_count--;
 }
 
-/* Reap exited tasks across slots & RTG groups without leaking references */
+/* Reap exited tasks across slots & orphan RTG groups without leaking references */
 static inline unsigned int dijun_vip_bridge_reap_stale(
 	struct dijun_vip_bridge_state *st,
 	const struct dijun_vip_bridge_ops *ops)
 {
-	unsigned int i;
+	unsigned int i, g;
 	unsigned int reaped = 0U;
+	bool group_lost_member[DIJUN_RTG_GROUP_CAP];
 
 	if (!st || !ops || !ops->query_task)
 		return 0U;
+
+	memset(group_lost_member, 0, sizeof(group_lost_member));
 
 	for (i = 0U; i < DIJUN_VIP_TRACK_CAP; i++) {
 		int cur_tgid = 0;
@@ -792,10 +886,34 @@ static inline unsigned int dijun_vip_bridge_reap_stale(
 			continue;
 		if (!ops->query_task(st->slots[i].tid, &cur_tgid, &cur_uid, &cur_start, ops->ctx) ||
 		    (st->slots[i].start_time != 0ULL && cur_start != st->slots[i].start_time)) {
+			int dead_grp = st->slots[i].rtg_group;
+
 			dijun_vip_free_slot_idx(st, i, ops);
+			if (dead_grp > 0) {
+				for (g = 0U; g < DIJUN_RTG_GROUP_CAP; g++) {
+					if (st->rtg_groups[g].active &&
+					    st->rtg_groups[g].grp_id == dead_grp) {
+						group_lost_member[g] = true;
+						break;
+					}
+				}
+			}
 			st->reaped_exited_tasks++;
 			reaped++;
 		}
+	}
+
+	for (g = 0U; g < DIJUN_RTG_GROUP_CAP; g++) {
+		if (!group_lost_member[g])
+			continue;
+		if (!st->rtg_groups[g].active || !st->rtg_groups[g].had_members ||
+		    st->rtg_groups[g].tid_count != 0U)
+			continue;
+		memset(&st->rtg_groups[g], 0, sizeof(st->rtg_groups[g]));
+		if (st->active_rtg_groups > 0U)
+			st->active_rtg_groups--;
+		st->rtg_grp_destroyed++;
+		st->rtg_grp_reaped_orphans++;
 	}
 	return reaped;
 }
@@ -925,19 +1043,35 @@ static inline int dijun_vip_bridge_handle_qos_basic(
 			}
 		}
 
-		idx = dijun_vip_find_slot_idx(st, target_tid, true, ops);
-		slot = &st->slots[idx];
-		slot->tgid = target_tgid;
-		slot->start_time = target_start;
-		slot->owner_tag = caller->owner_tag;
-		slot->qos_level = eff_level;
-		slot->in_qos = true;
-		if (ops && ops->bind_slot_ref)
-			ops->bind_slot_ref((unsigned int)idx, target_tid, target_start, ops->ctx);
+		{
+			struct dijun_vip_slot cand;
+			int existing_idx = dijun_vip_find_slot_idx(st, target_tid, false, ops);
 
-		rc = dijun_vip_push_slot_sched(st, slot, ops);
-		if (rc != 0)
-			return rc;
+			if (existing_idx >= 0) {
+				cand = st->slots[existing_idx];
+			} else {
+				memset(&cand, 0, sizeof(cand));
+				cand.tid = target_tid;
+				cand.uclamp_max = 1024;
+				cand.active = true;
+			}
+			cand.tgid = target_tgid;
+			cand.start_time = target_start;
+			cand.owner_tag = caller->owner_tag;
+			cand.qos_level = eff_level;
+			cand.in_qos = true;
+
+			rc = dijun_vip_push_slot_sched(st, &cand, ops);
+			if (rc != 0)
+				return rc;
+
+			idx = (existing_idx >= 0) ? existing_idx :
+			      dijun_vip_find_slot_idx(st, target_tid, true, ops);
+			slot = &st->slots[idx];
+			*slot = cand;
+			if (ops && ops->bind_slot_ref)
+				ops->bind_slot_ref((unsigned int)idx, target_tid, target_start, ops->ctx);
+		}
 		data->qos = (int)eff_level;
 		st->qos_apply_ok++;
 		return 0;
@@ -945,14 +1079,17 @@ static inline int dijun_vip_bridge_handle_qos_basic(
 	case DIJUN_QOS_OP_LEAVE:
 		idx = dijun_vip_find_slot_idx(st, target_tid, false, ops);
 		if (idx >= 0) {
-			slot = &st->slots[idx];
-			slot->in_qos = false;
-			slot->qos_level = 0U;
-			rc = dijun_vip_push_slot_sched(st, slot, ops);
-			if (slot->rtg_group <= 0)
-				dijun_vip_free_slot_idx(st, (unsigned int)idx, ops);
+			struct dijun_vip_slot cand = st->slots[idx];
+
+			cand.in_qos = false;
+			cand.qos_level = 0U;
+			rc = dijun_vip_push_slot_sched(st, &cand, ops);
 			if (rc != 0)
 				return rc;
+			slot = &st->slots[idx];
+			*slot = cand;
+			if (slot->rtg_group <= 0)
+				dijun_vip_free_slot_idx(st, (unsigned int)idx, ops);
 		} else if (ops && ops->apply_sched) {
 			struct dijun_vip_sched_req reset_req;
 
@@ -960,13 +1097,9 @@ static inline int dijun_vip_bridge_handle_qos_basic(
 			reset_req.uclamp_max = 1024;
 			reset_req.reset_default = true;
 			rc = ops->apply_sched(target_tid, &reset_req, ops->ctx);
-			if (rc == 0) {
-				st->vip_direct_calls++;
-			} else if (rc == -ENOSYS || rc == -ENOENT) {
-				st->vip_fallback_calls++;
-			} else {
+			rc = dijun_vip_account_apply_rc(st, NULL, &reset_req, rc);
+			if (rc != 0)
 				return rc;
-			}
 		} else {
 			st->vip_fallback_calls++;
 		}
@@ -1281,6 +1414,8 @@ static inline int dijun_vip_bridge_bind_single_rtg_tid(
 		struct dijun_rtg_group_entry *old_grp =
 			dijun_vip_find_rtg_group(st, slot->rtg_group);
 		dijun_vip_remove_tid_from_group_list(old_grp, tid);
+		if (old_grp && old_grp->tid_count == 0U)
+			old_grp->had_members = false;
 	}
 	slot->tgid = target_tgid;
 	slot->start_time = target_start;
@@ -1340,6 +1475,8 @@ static inline int dijun_vip_bridge_unbind_single_rtg_tid(
 
 	grp = dijun_vip_find_rtg_group(st, slot->rtg_group);
 	dijun_vip_remove_tid_from_group_list(grp, tid);
+	if (grp && grp->tid_count == 0U)
+		grp->had_members = false;
 	slot->rtg_group = 0;
 	rc = dijun_vip_push_slot_sched(st, slot, ops);
 	if (!slot->in_qos)
@@ -1381,7 +1518,7 @@ static inline int dijun_vip_bridge_handle_rtg_grp(
 			}
 		}
 		if (slot_idx >= 0) {
-			for (i = 0U; i < DIJUN_RTG_GROUP_CAP + 64U; i++) {
+			for (i = 0U; i < DIJUN_RTG_GROUP_CAP; i++) {
 				int cand = DIJUN_RTG_BASE_GRP_ID + (int)i;
 
 				if (!dijun_vip_find_rtg_group(st, cand)) {
@@ -1503,6 +1640,7 @@ static inline int dijun_vip_bridge_handle_rtg_grp(
 				dijun_vip_free_slot_idx(st, i, ops);
 		}
 		grp->tid_count = 0U;
+		grp->had_members = false;
 		memset(grp->tids, 0, sizeof(grp->tids));
 		grp->in_frame = false;
 		grp->margin = 0;
@@ -1585,6 +1723,13 @@ static inline int dijun_vip_bridge_handle_rtg_attr(
 		st, rtg_id,
 		caller ? caller->owner_tag : 0ULL,
 		caller ? caller->tgid : 0);
+	if (!grp && rtg_id <= 64) {
+		dijun_vip_bridge_reap_stale(st, ops);
+		grp = dijun_vip_ensure_default_rtg(
+			st, rtg_id,
+			caller ? caller->owner_tag : 0ULL,
+			caller ? caller->tgid : 0);
+	}
 	if (!grp) {
 		st->qos_invalid++;
 		return -EINVAL;
@@ -1676,6 +1821,8 @@ static inline int dijun_vip_bridge_handle_rtg_bind_str(
 		st->qos_invalid++;
 		return -EINVAL;
 	}
+
+	dijun_vip_bridge_reap_stale(st, ops);
 
 	{
 		bool created = (dijun_vip_find_rtg_group(st, grp_id) == NULL);
@@ -1791,6 +1938,13 @@ static inline int dijun_vip_bridge_handle_rtg_state_cmd(
 		st, gid,
 		caller ? caller->owner_tag : 0ULL,
 		caller ? caller->tgid : 0);
+	if (!grp && gid > 0 && gid <= 64) {
+		dijun_vip_bridge_reap_stale(st, ops);
+		grp = dijun_vip_ensure_default_rtg(
+			st, gid,
+			caller ? caller->owner_tag : 0ULL,
+			caller ? caller->tgid : 0);
+	}
 	if (!grp) {
 		st->qos_invalid++;
 		return -EINVAL;
@@ -1883,7 +2037,7 @@ static inline int dijun_vip_bridge_list_rtg(
 		return -EINVAL;
 	memset(out_info, 0, sizeof(*out_info));
 	for (i = 0U; i < DIJUN_RTG_GROUP_CAP; i++) {
-		if (st->rtg_groups[i].active && n < (int)DIJUN_RTG_GROUP_CAP)
+		if (st->rtg_groups[i].active && n < (int)DIJUN_RTG_LIST_MAX)
 			out_info->rtg_ids[n++] = st->rtg_groups[i].grp_id;
 	}
 	out_info->rtg_num = n;

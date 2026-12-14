@@ -1,0 +1,46 @@
+[English](README.md) | **简体中文**
+
+# Linux 6.18.67 LTS (`android17-6.18-lts` / KMI=6) 专属适配补丁栈（`patches/30-lts-61867`）
+
+本目录仅服务于 `configs/6.18/baselines/6.18-lts-hmos.env`（`6.18.67-4k` / `KMI_GENERATION=6`），通过显式有序补丁清单 [`configs/6.18/baselines/6.18-lts-hmos.patches`](../../configs/6.18/baselines/6.18-lts-hmos.patches) 按序应用，**严禁改动现役 `6.18.32` KMI-5 补丁（`patches/00-upstream-lts`、`patches/10-xring-opt`、`patches/20-hmos`）**。
+
+## 一、相对 KMI-5 基线的明确退役项（已由有序清单排除）
+
+| 退役项 | 退役原因 |
+| --- | --- |
+| `patches/00-upstream-lts/0001-upstream-6.18.33-to-6.18.65-kmi-safe-backports.patch` | 76/78 文件已被上游 `6.18.67` 合入；剩余 `976624ef4362`（2 文件 5 hunk）去 `ANDROID_KABI_USE2` 壳后独立收归 `30-lts-61867/0001` |
+| `patches/10-xring-opt/0001-opt4-mptcp-kabi-zero-drift.patch` | KMI-5 `struct skb_ext` 布局垫片，KMI-6 原生开启 `CONFIG_MPTCP` |
+| `patches/10-xring-opt/0004-crypto-zram-xring-arm64-lz4p-and-mthp-batch.patch` | 依赖 6.18.32 旧 `zcomp_strm` / `create_ctx` / `zcomp_stream_{get,put}`；已拆分为 `30-lts-61867/0003`（核心库）+ `0004`（6.18.67 `zcomp_cstrm`/`zcomp_dstrm` 重写） |
+| `patches/10-xring-opt/0005-lz4p-ultra-v331-x925-and-erofs-accel.patch` | 依赖 6.18.32 旧 `zcomp_strm_init`/`free`；核心库并入 `30-lts-61867/0003`，ZRAM 并入 `0004`，EROFS（含 L113 防下溢）独立收归 `0005` |
+| `patches/10-xring-opt/0009-docker-podman-net-sysvipc-kabi-fused-with-mptcp.patch` | KMI-5 结构体布局垫片退役；仅保留 `CONFIG_IPC_NS=y` + 模块化 `rust_binder.ko` 所需的 2 条 `EXPORT_SYMBOL_GPL` 拆分至 `30-lts-61867/0012` |
+| `patches/10-xring-opt/0011-cfg80211-aosp-6.18.32-os4-probe-client-crc-and-ubsan-fix.patch` | 退役 KMI-5 OS4 `probe_client` CRC 别名，仅保留 UBSAN 修复拆分至 `30-lts-61867/0007` |
+| `patches/10-xring-opt/0012-cgroup-devices-kabi-zero-drift.patch` | KMI-5 `css_set`/`cgroup` 零漂移垫片；KMI-6 原生通过 `k1-bbml2-docker-podman.config` 开启 `CONFIG_CGROUP_DEVICE=y` |
+
+## 二、22 补丁显式有序清单与 `6.18.67` 全源码树实编边界
+
+`configs/6.18/baselines/6.18-lts-hmos.patches` 共登记 **22 个补丁**，均已在完整 `aosp-6.18-lts` (`3a182c7628ca5d85d08438b5772e0033a5a6b35a`) 源码树上通过级联无模糊 `git apply --check` 与 Pass-1 / Pass-2 ThinLTO 实核全编验证：
+
+| 序号 | 补丁路径 | 目标文件 / 适配要点 | 本地实证状态 |
+| ---: | --- | --- | --- |
+| 01 | `patches/30-lts-61867/0001-blk-mq-quiesce-joining-queue-976624ef4362-clean-kmi6.patch` | `block/blk-mq.c`, `include/linux/blk-mq.h`（去 `ANDROID_KABI_USE2`） | `ref_61867` 双向应用 PASS |
+| 02 | `patches/30-lts-61867/0002-xring-bbg-and-wakelock-guards-61867-rebase.patch` | `drivers/android/Kconfig` 跨过 `ANDROID_WRAPFD` 等 8 文件 | `ref_61867` 双向应用 PASS |
+| 03 | `patches/10-xring-opt/0003-arm64-armv92a-and-two-pass-thinlto-kabi.patch` | `arch/arm64/Makefile`, `init/Kconfig`, `rust/Makefile`, `scripts/Makefile.build`, `scripts/mod/modpost.c` | `6.18.67` 全源码树级联应用与实核编译 PASS |
+| 04 | `patches/30-lts-61867/0003-crypto-lib-lz4p-ultra-v331-core.patch` | `crypto/`, `lib/lz4p/`, `include/linux/lz4p.h` | `ref_61867` 双向应用 PASS |
+| 05 | `patches/30-lts-61867/0004-zram-lz4p-61867-zcomp-cstrm-dstrm-shared.patch` | `drivers/block/zram/*`：`zcomp_cstrm`/`zcomp_dstrm`、`create_cctx`/`destroy_cctx`、无状态 `ZCOMP_DSTRM_SHARED`、`zcomp_cstrm_put` 严格先于 `slot_lock` 与零句柄泄漏 | `6.18.67` 全源码树实核编译 + Clang 锁序状态机测试 PASS |
+| 06 | `patches/30-lts-61867/0005-erofs-decompressor-lz4p-and-underflow-guard.patch` | `fs/erofs/decompressor.c`（LZ4P 加速 + L113 `outpages >= inpages` 防下溢） | `ref_61867` 双向应用 PASS |
+| 07 | `patches/10-xring-opt/0006-bbg-lock-by-stable-sdev-lun.patch` | `dijun_opt4_engine.c`, `dijun_opt4_security_core.h` | `ref_61867` 级联双向应用 PASS |
+| 08 | `patches/10-xring-opt/0007-wakelock-blocker-fix-clamp-shrink.patch` | `dijun_opt4_engine.c`, `wakeup.c` 等 4 文件 | `ref_61867` 级联双向应用 PASS |
+| 09 | `patches/30-lts-61867/0006-arm64-bbml2-errata-safe-allowlist-and-rodata-noalias-61867-rebase.patch` | `arch/arm64/kernel/cpufeature.c`（适配 Neoverse-V3 移除）等 5 文件 | `ref_61867` 双向应用 PASS |
+| 10 | `patches/10-xring-opt/0010-bluetooth-hci-sync-cache-conn-params-count-for-ubsan.patch` | `net/bluetooth/hci_sync.c` | `6.18.67` 全源码树级联应用与实核编译 PASS |
+| 11 | `patches/30-lts-61867/0007-cfg80211-nl80211-ubsan-only-61867-kmi6.patch` | `net/wireless/nl80211.c`（纯 UBSAN 拆分） | `ref_61867` 双向应用 PASS |
+| 12 | `patches/30-lts-61867/0008-dijun-hmos-ipc-readonly-typed-api-v2-61867-rebase.patch` | `drivers/android/{Kconfig,Makefile}`（跨过 `ANDROID_WRAPFD`）等 4 文件 | `ref_61867` 级联双向应用 PASS |
+| 13 | `patches/30-lts-61867/0009-f2fs-flexible-ssr-and-hmfs-ioctl-compat-61867-rebase.patch` | `fs/f2fs/{Kconfig,file.c,hmfs_ioctl_compat.h,segment.c}`（31x11 `_Static_assert`） | `ref_61867` 双向应用 + Clang 正负编译 PASS |
+| 14 | `patches/20-hmos/0003-fs-crypto-drop-encrypt-dentry-sysctl.patch` | `fs/crypto/Makefile`, `drop_encrypt_dentry.c` | `6.18.67` 全源码树级联应用与实核编译 PASS |
+| 15 | `patches/20-hmos/0004-selinux-add-hmos-15-native-security-classes.patch` | `security/selinux/include/classmap.h` | `6.18.67` 全源码树级联应用与实核编译 PASS |
+| 16 | `patches/20-hmos/0005-time-support-hmos-clock-poweroff-alarm-12.patch` | `fs/timerfd.c`, `kernel/time/{alarmtimer,posix-timers}.c` | `6.18.67` 全源码树级联应用与实核编译 PASS |
+| 17 | `patches/20-hmos/0006-proc-hmos-sched-qos-rtg-ctrl-hooks.patch` | `fs/proc/base.c`, `include/linux/dijun_proc_sched.h` | `ref_61867` 双向应用 PASS |
+| 18 | `patches/20-hmos/0007-proc-hmos-xpm-region-safe-zero-hook.patch` | `fs/proc/base.c` | `ref_61867` 级联双向应用 PASS |
+| 19 | `patches/30-lts-61867/0010-exec-pre-expand-64bit-stack-with-fallback-61867-rebase.patch` | `fs/exec.c` | `ref_61867` 双向应用 PASS |
+| 20 | `patches/30-lts-61867/0011-dijun-xpm-sealed-verity-window-61867-rebase.patch` | `mm/{mmap,vma,madvise,mprotect,dijun_xpm}.c` 等 11 文件（适配 `CONFIG_PTSHARE` / `__mmap_setup` 并 4 处拦截 `VM_PT_SHARED`） | `6.18.67` 全源码树级联应用与实核编译 PASS |
+| 21 | `patches/30-lts-61867/0012-ipc-export-init-and-put-ipc-ns-for-rust-binder-kmi6.patch` | `ipc/{msgutil,namespace}.c`（仅导出 `init_ipc_ns`/`put_ipc_ns` 供 `CONFIG_IPC_NS=y` 下的模块化 `rust_binder.ko` 使用，零 KMI-5 结构体垫片） | `6.18.67` 全源码树级联应用与实核编译 PASS |
+| 22 | `patches/30-lts-61867/0013-kbuild-gen-btf-skip-empty-rust-excluded-module-btf-61867.patch` | `scripts/gen-btf.sh`（ThinLTO + `CONFIG_RUST=y` 下 `pahole --lang_exclude=rust` 过滤全部 Rust 模块 CU 后退出 0 未写出 `.BTF.1` 时跳过空模块 BTF，`vmlinux` 与 C 模块保持严格失败关闭） | `6.18.67` 全源码树级联应用与 Pass-2 ThinLTO 实编 PASS |

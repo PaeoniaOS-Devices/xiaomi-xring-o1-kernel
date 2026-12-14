@@ -1,0 +1,696 @@
+diff --git a/include/linux/cgroup-defs.h b/include/linux/cgroup-defs.h
+index 165f689..e1dd2a2 100644
+--- a/include/linux/cgroup-defs.h
++++ b/include/linux/cgroup-defs.h
+@@ -47,6 +47,16 @@ enum cgroup_subsys_id {
+ };
+ #undef SUBSYS
+ 
++#if IS_ENABLED(CONFIG_CGROUP_DEVICE) && defined(CONFIG_ANDROID_KABI_RESERVE)
++#define CGROUP_KABI_SUBSYS_COUNT	(CGROUP_SUBSYS_COUNT - 1)
++#ifndef __BINDGEN__
++ANDROID_KABI_ENUMERATOR_IGNORE(cgroup_subsys_id, devices_cgrp_id);
++ANDROID_KABI_ENUMERATOR_VALUE(cgroup_subsys_id, CGROUP_SUBSYS_COUNT, 9);
++#endif
++#else
++#define CGROUP_KABI_SUBSYS_COUNT	CGROUP_SUBSYS_COUNT
++#endif
++
+ /* bits in struct cgroup_subsys_state flags field */
+ enum {
+ 	CSS_NO_REF	= (1 << 0), /* no reference counting for this css */
+@@ -278,7 +288,7 @@ struct css_set {
+ 	 * immutable after creation apart from the init_css_set during
+ 	 * subsystem registration (at boot time).
+ 	 */
+-	struct cgroup_subsys_state *subsys[CGROUP_SUBSYS_COUNT];
++	struct cgroup_subsys_state *subsys[CGROUP_KABI_SUBSYS_COUNT];
+ 
+ 	/* reference count */
+ 	refcount_t refcount;
+@@ -318,7 +328,7 @@ struct css_set {
+ 	 * ->subsys[ssid]->cgroup->e_csets[ssid] and provides a way to
+ 	 * iterate through all css's attached to a given cgroup.
+ 	 */
+-	struct list_head e_cset_node[CGROUP_SUBSYS_COUNT];
++	struct list_head e_cset_node[CGROUP_KABI_SUBSYS_COUNT];
+ 
+ 	/* all threaded csets whose ->dom_cset points to this cset */
+ 	struct list_head threaded_csets;
+@@ -360,8 +370,16 @@ struct css_set {
+ 
+ 	/* For RCU-protected deletion */
+ 	struct rcu_head rcu_head;
++#if IS_ENABLED(CONFIG_CGROUP_DEVICE) && defined(CONFIG_ANDROID_KABI_RESERVE) && !defined(__BINDGEN__)
++	ANDROID_KABI_IGNORE(1, struct cgroup_subsys_state *devices_subsys);
++	ANDROID_KABI_IGNORE(2, struct list_head devices_e_cset_node);
++#endif
+ };
+ 
++#if IS_ENABLED(CONFIG_CGROUP_DEVICE) && defined(CONFIG_ANDROID_KABI_RESERVE) && !defined(__BINDGEN__)
++ANDROID_KABI_BYTE_SIZE(css_set, 472);
++#endif
++
+ struct cgroup_base_stat {
+ 	struct task_cputime cputime;
+ 
+@@ -472,6 +490,15 @@ struct cgroup_freezer_state {
+ 	u64 frozen_nsec;
+ };
+ 
++#if IS_ENABLED(CONFIG_CGROUP_DEVICE) && defined(CONFIG_ANDROID_KABI_RESERVE) && !defined(__BINDGEN__)
++struct cgroup_kabi_dev_ext {
++	struct cgroup_subsys_state __rcu *subsys;
++	struct list_head e_csets;
++	int nr_dying_subsys;
++	struct rcu_head rcu;
++};
++#endif
++
+ struct cgroup {
+ 	/* self css with NULL ->ss, points back to this cgroup */
+ 	struct cgroup_subsys_state self;
+@@ -544,13 +571,13 @@ struct cgroup {
+ 	u16 old_subtree_ss_mask;
+ 
+ 	/* Private pointers for each registered subsystem */
+-	struct cgroup_subsys_state __rcu *subsys[CGROUP_SUBSYS_COUNT];
++	struct cgroup_subsys_state __rcu *subsys[CGROUP_KABI_SUBSYS_COUNT];
+ 
+ 	/*
+ 	 * Keep track of total number of dying CSSes at and below this cgroup.
+ 	 * Protected by cgroup_mutex.
+ 	 */
+-	int nr_dying_subsys[CGROUP_SUBSYS_COUNT];
++	int nr_dying_subsys[CGROUP_KABI_SUBSYS_COUNT];
+ 
+ 	struct cgroup_root *root;
+ 
+@@ -567,7 +594,7 @@ struct cgroup {
+ 	 * following lists all css_sets which point to this cgroup's css
+ 	 * for the given subsystem.
+ 	 */
+-	struct list_head e_csets[CGROUP_SUBSYS_COUNT];
++	struct list_head e_csets[CGROUP_KABI_SUBSYS_COUNT];
+ 
+ 	/*
+ 	 * If !threaded, self.  If threaded, it points to the nearest
+@@ -628,7 +655,11 @@ struct cgroup {
+ 	struct bpf_local_storage __rcu  *bpf_cgrp_storage;
+ #endif
+ 
++#if IS_ENABLED(CONFIG_CGROUP_DEVICE) && defined(CONFIG_ANDROID_KABI_RESERVE) && !defined(__BINDGEN__)
++	ANDROID_KABI_USE(1, struct cgroup_kabi_dev_ext *kabi_dev_ext);
++#else
+ 	ANDROID_KABI_RESERVE(1);
++#endif
+ 
+ 	/* All ancestors including self */
+ 	struct cgroup *ancestors[];
+@@ -865,6 +896,76 @@ struct cgroup_subsys {
+ 	ANDROID_KABI_RESERVE(1);
+ };
+ 
++static inline struct cgroup_subsys_state **
++css_set_subsys_slot(struct css_set *cset, int ssid)
++{
++#if IS_ENABLED(CONFIG_CGROUP_DEVICE) && defined(CONFIG_ANDROID_KABI_RESERVE) && !defined(__BINDGEN__)
++	if (ssid == devices_cgrp_id)
++		return &cset->devices_subsys;
++#endif
++	return &cset->subsys[ssid];
++}
++
++static inline struct cgroup_subsys_state *
++css_set_subsys_get(const struct css_set *cset, int ssid)
++{
++#if IS_ENABLED(CONFIG_CGROUP_DEVICE) && defined(CONFIG_ANDROID_KABI_RESERVE) && !defined(__BINDGEN__)
++	if (ssid == devices_cgrp_id)
++		return cset->devices_subsys;
++#endif
++	return cset->subsys[ssid];
++}
++
++static inline struct list_head *
++css_set_e_cset_node_slot(struct css_set *cset, int ssid)
++{
++#if IS_ENABLED(CONFIG_CGROUP_DEVICE) && defined(CONFIG_ANDROID_KABI_RESERVE) && !defined(__BINDGEN__)
++	if (ssid == devices_cgrp_id)
++		return &cset->devices_e_cset_node;
++#endif
++	return &cset->e_cset_node[ssid];
++}
++
++static inline struct css_set *
++css_set_from_e_cset_node(struct list_head *l, int ssid)
++{
++#if IS_ENABLED(CONFIG_CGROUP_DEVICE) && defined(CONFIG_ANDROID_KABI_RESERVE) && !defined(__BINDGEN__)
++	if (ssid == devices_cgrp_id)
++		return container_of(l, struct css_set, devices_e_cset_node);
++#endif
++	return container_of(l, struct css_set, e_cset_node[ssid]);
++}
++
++static inline struct cgroup_subsys_state __rcu **
++cgroup_subsys_slot(struct cgroup *cgrp, int ssid)
++{
++#if IS_ENABLED(CONFIG_CGROUP_DEVICE) && defined(CONFIG_ANDROID_KABI_RESERVE) && !defined(__BINDGEN__)
++	if (ssid == devices_cgrp_id)
++		return &cgrp->kabi_dev_ext->subsys;
++#endif
++	return &cgrp->subsys[ssid];
++}
++
++static inline struct list_head *
++cgroup_e_csets_slot(struct cgroup *cgrp, int ssid)
++{
++#if IS_ENABLED(CONFIG_CGROUP_DEVICE) && defined(CONFIG_ANDROID_KABI_RESERVE) && !defined(__BINDGEN__)
++	if (ssid == devices_cgrp_id)
++		return &cgrp->kabi_dev_ext->e_csets;
++#endif
++	return &cgrp->e_csets[ssid];
++}
++
++static inline int *
++cgroup_nr_dying_subsys_slot(struct cgroup *cgrp, int ssid)
++{
++#if IS_ENABLED(CONFIG_CGROUP_DEVICE) && defined(CONFIG_ANDROID_KABI_RESERVE) && !defined(__BINDGEN__)
++	if (ssid == devices_cgrp_id)
++		return &cgrp->kabi_dev_ext->nr_dying_subsys;
++#endif
++	return &cgrp->nr_dying_subsys[ssid];
++}
++
+ extern struct percpu_rw_semaphore cgroup_threadgroup_rwsem;
+ extern bool cgroup_enable_per_threadgroup_rwsem;
+ 
+diff --git a/include/linux/cgroup.h b/include/linux/cgroup.h
+index e76edb6..c9a0201 100644
+--- a/include/linux/cgroup.h
++++ b/include/linux/cgroup.h
+@@ -436,7 +436,7 @@ static inline void cgroup_unlock(void)
+  * synchronization rules are the same as task_css_set_check().
+  */
+ #define task_css_check(task, subsys_id, __c)				\
+-	task_css_set_check((task), (__c))->subsys[(subsys_id)]
++	(*css_set_subsys_slot(task_css_set_check((task), (__c)), (subsys_id)))
+ 
+ /**
+  * task_css_set - obtain a task's css_set
+@@ -504,7 +504,7 @@ task_get_css(struct task_struct *task, int subsys_id)
+ static inline bool task_css_is_root(struct task_struct *task, int subsys_id)
+ {
+ 	return task_css_check(task, subsys_id, true) ==
+-		init_css_set.subsys[subsys_id];
++		css_set_subsys_get(&init_css_set, subsys_id);
+ }
+ 
+ static inline struct cgroup *task_cgroup(struct task_struct *task,
+diff --git a/include/linux/cgroup_subsys.h b/include/linux/cgroup_subsys.h
+index 3fd0bcb..2a3c09e 100644
+--- a/include/linux/cgroup_subsys.h
++++ b/include/linux/cgroup_subsys.h
+@@ -29,10 +29,6 @@ SUBSYS(io)
+ SUBSYS(memory)
+ #endif
+ 
+-#if IS_ENABLED(CONFIG_CGROUP_DEVICE)
+-SUBSYS(devices)
+-#endif
+-
+ #if IS_ENABLED(CONFIG_CGROUP_FREEZER)
+ SUBSYS(freezer)
+ #endif
+@@ -69,6 +65,10 @@ SUBSYS(misc)
+ SUBSYS(dmem)
+ #endif
+ 
++#if IS_ENABLED(CONFIG_CGROUP_DEVICE)
++SUBSYS(devices)
++#endif
++
+ /*
+  * The following subsystems are not supported on the default hierarchy.
+  */
+diff --git a/kernel/cgroup/cgroup-v1.c b/kernel/cgroup/cgroup-v1.c
+index 376784d..35ec104 100644
+--- a/kernel/cgroup/cgroup-v1.c
++++ b/kernel/cgroup/cgroup-v1.c
+@@ -1242,6 +1242,13 @@ static int cgroup1_root_to_use(struct fs_context *fc)
+ 	root = kzalloc(sizeof(*root), GFP_KERNEL);
+ 	if (!root)
+ 		return -ENOMEM;
++#if IS_ENABLED(CONFIG_CGROUP_DEVICE) && defined(CONFIG_ANDROID_KABI_RESERVE) && !defined(__BINDGEN__)
++	root->cgrp.kabi_dev_ext = kzalloc(sizeof(*root->cgrp.kabi_dev_ext), GFP_KERNEL);
++	if (!root->cgrp.kabi_dev_ext) {
++		kfree(root);
++		return -ENOMEM;
++	}
++#endif
+ 
+ 	ctx->root = root;
+ 	init_cgroup_root(ctx);
+diff --git a/kernel/cgroup/cgroup.c b/kernel/cgroup/cgroup.c
+index 2b764d8..3f03e9e 100644
+--- a/kernel/cgroup/cgroup.c
++++ b/kernel/cgroup/cgroup.c
+@@ -194,6 +194,10 @@ static struct static_key_true *cgroup_subsys_on_dfl_key[] = {
+ static DEFINE_PER_CPU(struct css_rstat_cpu, root_rstat_cpu);
+ static DEFINE_PER_CPU(struct cgroup_rstat_base_cpu, root_rstat_base_cpu);
+ 
++#if IS_ENABLED(CONFIG_CGROUP_DEVICE) && defined(CONFIG_ANDROID_KABI_RESERVE) && !defined(__BINDGEN__)
++static struct cgroup_kabi_dev_ext cgrp_dfl_root_dev_ext;
++#endif
++
+ /* the default hierarchy */
+ struct cgroup_root cgrp_dfl_root = {
+ 	.cgrp.self.rstat_cpu = &root_rstat_cpu,
+@@ -531,7 +535,7 @@ static struct cgroup_subsys_state *cgroup_css(struct cgroup *cgrp,
+ 					      struct cgroup_subsys *ss)
+ {
+ 	if (CGROUP_HAS_SUBSYS_CONFIG && ss)
+-		return rcu_dereference_check(cgrp->subsys[ss->id],
++		return rcu_dereference_check(*cgroup_subsys_slot(cgrp, ss->id),
+ 					lockdep_is_held(&cgroup_mutex));
+ 	else
+ 		return &cgrp->self;
+@@ -597,7 +601,7 @@ struct cgroup_subsys_state *cgroup_e_css(struct cgroup *cgrp,
+ 		cgrp = cgroup_parent(cgrp);
+ 	} while (cgrp);
+ 
+-	return init_css_set.subsys[ss->id];
++	return css_set_subsys_get(&init_css_set, ss->id);
+ }
+ 
+ /**
+@@ -629,7 +633,7 @@ struct cgroup_subsys_state *cgroup_get_e_css(struct cgroup *cgrp,
+ 		cgrp = cgroup_parent(cgrp);
+ 	} while (cgrp);
+ 
+-	css = init_css_set.subsys[ss->id];
++	css = css_set_subsys_get(&init_css_set, ss->id);
+ 	css_get(css);
+ out_unlock:
+ 	rcu_read_unlock();
+@@ -703,7 +707,7 @@ struct cgroup_subsys_state *of_css(struct kernfs_open_file *of)
+ 	 * be and stay valid until the enclosing operation is complete.
+ 	 */
+ 	if (CGROUP_HAS_SUBSYS_CONFIG && cft->ss)
+-		return rcu_dereference_raw(cgrp->subsys[cft->ss->id]);
++		return rcu_dereference_raw(*cgroup_subsys_slot(cgrp, cft->ss->id));
+ 	else
+ 		return &cgrp->self;
+ }
+@@ -720,7 +724,7 @@ EXPORT_SYMBOL_GPL(of_css);
+ #define for_each_css(css, ssid, cgrp)					\
+ 	for ((ssid) = 0; (ssid) < CGROUP_SUBSYS_COUNT; (ssid)++)	\
+ 		if (!((css) = rcu_dereference_check(			\
+-				(cgrp)->subsys[(ssid)],			\
++				*cgroup_subsys_slot((cgrp), (ssid)),	\
+ 				lockdep_is_held(&cgroup_mutex)))) { }	\
+ 		else
+ 
+@@ -978,6 +982,19 @@ static unsigned long css_set_hash(struct cgroup_subsys_state **css)
+ 	return key;
+ }
+ 
++static unsigned long css_set_hash_cset(const struct css_set *cset)
++{
++	unsigned long key = 0UL;
++	struct cgroup_subsys *ss;
++	int i;
++
++	for_each_subsys(ss, i)
++		key += (unsigned long)css_set_subsys_get(cset, i);
++	key = (key >> 16) ^ key;
++
++	return key;
++}
++
+ void put_css_set_locked(struct css_set *cset)
+ {
+ 	struct cgrp_cset_link *link, *tmp_link;
+@@ -993,8 +1010,8 @@ void put_css_set_locked(struct css_set *cset)
+ 
+ 	/* This css_set is dead. Unlink it and release cgroup and css refs */
+ 	for_each_subsys(ss, ssid) {
+-		list_del(&cset->e_cset_node[ssid]);
+-		css_put(cset->subsys[ssid]);
++		list_del(css_set_e_cset_node_slot(cset, ssid));
++		css_put(css_set_subsys_get(cset, ssid));
+ 	}
+ 	hash_del(&cset->hlist);
+ 	css_set_count--;
+@@ -1040,6 +1057,10 @@ static bool compare_css_sets(struct css_set *cset,
+ 	 */
+ 	if (memcmp(template, cset->subsys, sizeof(cset->subsys)))
+ 		return false;
++#if IS_ENABLED(CONFIG_CGROUP_DEVICE) && defined(CONFIG_ANDROID_KABI_RESERVE) && !defined(__BINDGEN__)
++	if (template[devices_cgrp_id] != cset->devices_subsys)
++		return false;
++#endif
+ 
+ 
+ 	/* @cset's domain should match the default cgroup's */
+@@ -1131,7 +1152,7 @@ static struct css_set *find_existing_css_set(struct css_set *old_cset,
+ 			 * @ss is not in this hierarchy, so we don't want
+ 			 * to change the css.
+ 			 */
+-			template[i] = old_cset->subsys[i];
++			template[i] = css_set_subsys_get(old_cset, i);
+ 		}
+ 	}
+ 
+@@ -1273,6 +1294,9 @@ static struct css_set *find_css_set(struct css_set *old_cset,
+ 	/* Copy the set of subsystem state objects generated in
+ 	 * find_existing_css_set() */
+ 	memcpy(cset->subsys, template, sizeof(cset->subsys));
++#if IS_ENABLED(CONFIG_CGROUP_DEVICE) && defined(CONFIG_ANDROID_KABI_RESERVE) && !defined(__BINDGEN__)
++	cset->devices_subsys = template[devices_cgrp_id];
++#endif
+ 
+ 	spin_lock_irq(&css_set_lock);
+ 	/* Add reference counts and links from the new css_set. */
+@@ -1289,14 +1313,14 @@ static struct css_set *find_css_set(struct css_set *old_cset,
+ 	css_set_count++;
+ 
+ 	/* Add @cset to the hash table */
+-	key = css_set_hash(cset->subsys);
++	key = css_set_hash_cset(cset);
+ 	hash_add(css_set_table, &cset->hlist, key);
+ 
+ 	for_each_subsys(ss, ssid) {
+-		struct cgroup_subsys_state *css = cset->subsys[ssid];
++		struct cgroup_subsys_state *css = css_set_subsys_get(cset, ssid);
+ 
+-		list_add_tail(&cset->e_cset_node[ssid],
+-			      &css->cgroup->e_csets[ssid]);
++		list_add_tail(css_set_e_cset_node_slot(cset, ssid),
++			      cgroup_e_csets_slot(css->cgroup, ssid));
+ 		css_get(css);
+ 	}
+ 
+@@ -1387,6 +1411,10 @@ static void cgroup_exit_root_id(struct cgroup_root *root)
+ 
+ void cgroup_free_root(struct cgroup_root *root)
+ {
++#if IS_ENABLED(CONFIG_CGROUP_DEVICE) && defined(CONFIG_ANDROID_KABI_RESERVE) && !defined(__BINDGEN__)
++	if (root != &cgrp_dfl_root && root->cgrp.kabi_dev_ext)
++		kfree_rcu(root->cgrp.kabi_dev_ext, rcu);
++#endif
+ 	kfree_rcu(root, rcu);
+ }
+ 
+@@ -1902,7 +1930,8 @@ int rebind_subsystems(struct cgroup_root *dst_root, u16 ss_mask)
+ 		struct cgroup_root *src_root = ss->root;
+ 		struct cgroup *scgrp = &src_root->cgrp;
+ 		struct cgroup_subsys_state *css = cgroup_css(scgrp, ss);
+-		struct css_set *cset, *cset_pos;
++		struct list_head *l, *l_pos;
++		struct css_set *cset;
+ 		struct css_task_iter *it;
+ 
+ 		WARN_ON(!css || cgroup_css(dcgrp, ss));
+@@ -1915,17 +1944,16 @@ int rebind_subsystems(struct cgroup_root *dst_root, u16 ss_mask)
+ 		}
+ 
+ 		/* rebind */
+-		RCU_INIT_POINTER(scgrp->subsys[ssid], NULL);
+-		rcu_assign_pointer(dcgrp->subsys[ssid], css);
++		RCU_INIT_POINTER(*cgroup_subsys_slot(scgrp, ssid), NULL);
++		rcu_assign_pointer(*cgroup_subsys_slot(dcgrp, ssid), css);
+ 		ss->root = dst_root;
+ 
+ 		spin_lock_irq(&css_set_lock);
+ 		css->cgroup = dcgrp;
+-		WARN_ON(!list_empty(&dcgrp->e_csets[ss->id]));
+-		list_for_each_entry_safe(cset, cset_pos, &scgrp->e_csets[ss->id],
+-					 e_cset_node[ss->id]) {
+-			list_move_tail(&cset->e_cset_node[ss->id],
+-				       &dcgrp->e_csets[ss->id]);
++		WARN_ON(!list_empty(cgroup_e_csets_slot(dcgrp, ss->id)));
++		list_for_each_safe(l, l_pos, cgroup_e_csets_slot(scgrp, ss->id)) {
++			cset = css_set_from_e_cset_node(l, ss->id);
++			list_move_tail(l, cgroup_e_csets_slot(dcgrp, ss->id));
+ 			/*
+ 			 * all css_sets of scgrp together in same order to dcgrp,
+ 			 * patch in-flight iterators to preserve correct iteration.
+@@ -1934,8 +1962,8 @@ int rebind_subsystems(struct cgroup_root *dst_root, u16 ss_mask)
+ 			 * update it->cset_head is enough here.
+ 			 */
+ 			list_for_each_entry(it, &cset->task_iters, iters_node)
+-				if (it->cset_head == &scgrp->e_csets[ss->id])
+-					it->cset_head = &dcgrp->e_csets[ss->id];
++				if (it->cset_head == cgroup_e_csets_slot(scgrp, ss->id))
++					it->cset_head = cgroup_e_csets_slot(dcgrp, ss->id);
+ 		}
+ 		spin_unlock_irq(&css_set_lock);
+ 
+@@ -2124,7 +2152,7 @@ static void init_cgroup_housekeeping(struct cgroup *cgrp)
+ 	prev_cputime_init(&cgrp->prev_cputime);
+ 
+ 	for_each_subsys(ss, ssid)
+-		INIT_LIST_HEAD(&cgrp->e_csets[ssid]);
++		INIT_LIST_HEAD(cgroup_e_csets_slot(cgrp, ssid));
+ 
+ #ifdef CONFIG_CGROUP_BPF
+ 	for (int i = 0; i < ARRAY_SIZE(cgrp->bpf.revisions); i++)
+@@ -2140,6 +2168,10 @@ void init_cgroup_root(struct cgroup_fs_context *ctx)
+ 	struct cgroup_root *root = ctx->root;
+ 	struct cgroup *cgrp = &root->cgrp;
+ 
++#if IS_ENABLED(CONFIG_CGROUP_DEVICE) && defined(CONFIG_ANDROID_KABI_RESERVE) && !defined(__BINDGEN__)
++	if (root == &cgrp_dfl_root)
++		cgrp->kabi_dev_ext = &cgrp_dfl_root_dev_ext;
++#endif
+ 	INIT_LIST_HEAD_RCU(&root->root_list);
+ 	atomic_set(&root->nr_cgrps, 1);
+ 	cgrp->root = root;
+@@ -2673,9 +2705,9 @@ struct task_struct *cgroup_taskset_next(struct cgroup_taskset *tset,
+ 			 * has its ->mg_dst_cset set.
+ 			 */
+ 			if (cset->mg_dst_cset)
+-				*dst_cssp = cset->mg_dst_cset->subsys[tset->ssid];
++				*dst_cssp = css_set_subsys_get(cset->mg_dst_cset, tset->ssid);
+ 			else
+-				*dst_cssp = cset->subsys[tset->ssid];
++				*dst_cssp = css_set_subsys_get(cset, tset->ssid);
+ 
+ 			return task;
+ 		}
+@@ -2970,7 +3002,7 @@ int cgroup_migrate_prepare_dst(struct cgroup_mgctx *mgctx)
+ 			put_css_set(dst_cset);
+ 
+ 		for_each_subsys(ss, ssid)
+-			if (src_cset->subsys[ssid] != dst_cset->subsys[ssid])
++			if (css_set_subsys_get(src_cset, ssid) != css_set_subsys_get(dst_cset, ssid))
+ 				mgctx->ss_mask |= 1 << ssid;
+ 	}
+ 
+@@ -3860,8 +3892,8 @@ static int cgroup_stat_show(struct seq_file *seq, void *v)
+ 		if ((BIT(ssid) & cgrp_dfl_inhibit_ss_mask) ||
+ 		    (cgroup_subsys[ssid]->root !=  &cgrp_dfl_root))
+ 			continue;
+-		css = rcu_dereference_raw(cgroup->subsys[ssid]);
+-		dying_cnt[ssid] = cgroup->nr_dying_subsys[ssid];
++		css = rcu_dereference_raw(*cgroup_subsys_slot(cgroup, ssid));
++		dying_cnt[ssid] = *cgroup_nr_dying_subsys_slot(cgroup, ssid);
+ 		seq_printf(seq, "nr_subsys_%s %d\n", cgroup_subsys[ssid]->name,
+ 			   css ? (css->nr_descendants + 1) : 0);
+ 	}
+@@ -5002,7 +5034,7 @@ static struct css_set *css_task_iter_next_css_set(struct css_task_iter *it)
+ 	}
+ 
+ 	if (it->ss) {
+-		cset = container_of(l, struct css_set, e_cset_node[it->ss->id]);
++		cset = css_set_from_e_cset_node(l, it->ss->id);
+ 	} else {
+ 		link = list_entry(l, struct cgrp_cset_link, cset_link);
+ 		cset = link->cset;
+@@ -5167,7 +5199,7 @@ void css_task_iter_start(struct cgroup_subsys_state *css, unsigned int flags,
+ 	it->flags = flags;
+ 
+ 	if (CGROUP_HAS_SUBSYS_CONFIG && it->ss)
+-		it->cset_pos = &css->cgroup->e_csets[css->ss->id];
++		it->cset_pos = cgroup_e_csets_slot(css->cgroup, css->ss->id);
+ 	else
+ 		it->cset_pos = &css->cgroup->cset_links;
+ 
+@@ -5630,6 +5662,9 @@ static void css_free_rwork_fn(struct work_struct *work)
+ 			cgroup_put(cgroup_parent(cgrp));
+ 			kernfs_put(cgrp->kn);
+ 			psi_cgroup_free(cgrp);
++#if IS_ENABLED(CONFIG_CGROUP_DEVICE) && defined(CONFIG_ANDROID_KABI_RESERVE) && !defined(__BINDGEN__)
++			kfree(cgrp->kabi_dev_ext);
++#endif
+ 			kfree(cgrp);
+ 		} else {
+ 			/*
+@@ -5663,7 +5698,7 @@ static void css_release_work_fn(struct work_struct *work)
+ 		if (ss->css_released)
+ 			ss->css_released(css);
+ 
+-		cgrp->nr_dying_subsys[ss->id]--;
++		(*cgroup_nr_dying_subsys_slot(cgrp, ss->id))--;
+ 		/*
+ 		 * When a css is released and ready to be freed, its
+ 		 * nr_descendants must be zero. However, the corresponding
+@@ -5674,7 +5709,7 @@ static void css_release_work_fn(struct work_struct *work)
+ 		WARN_ON_ONCE(css->nr_descendants);
+ 		parent_cgrp = cgroup_parent(cgrp);
+ 		while (parent_cgrp) {
+-			parent_cgrp->nr_dying_subsys[ss->id]--;
++			(*cgroup_nr_dying_subsys_slot(parent_cgrp, ss->id))--;
+ 			parent_cgrp = cgroup_parent(parent_cgrp);
+ 		}
+ 	} else {
+@@ -5754,7 +5789,7 @@ static int online_css(struct cgroup_subsys_state *css)
+ 		ret = ss->css_online(css);
+ 	if (!ret) {
+ 		css->flags |= CSS_ONLINE;
+-		rcu_assign_pointer(css->cgroup->subsys[ss->id], css);
++		rcu_assign_pointer(*cgroup_subsys_slot(css->cgroup, ss->id), css);
+ 
+ 		atomic_inc(&css->online_cnt);
+ 		if (css->parent) {
+@@ -5780,18 +5815,18 @@ static void offline_css(struct cgroup_subsys_state *css)
+ 		ss->css_offline(css);
+ 
+ 	css->flags &= ~CSS_ONLINE;
+-	RCU_INIT_POINTER(css->cgroup->subsys[ss->id], NULL);
++	RCU_INIT_POINTER(*cgroup_subsys_slot(css->cgroup, ss->id), NULL);
+ 
+ 	wake_up_all(&css->cgroup->offline_waitq);
+ 
+-	css->cgroup->nr_dying_subsys[ss->id]++;
++	(*cgroup_nr_dying_subsys_slot(css->cgroup, ss->id))++;
+ 	/*
+ 	 * Parent css and cgroup cannot be freed until after the freeing
+ 	 * of child css, see css_free_rwork_fn().
+ 	 */
+ 	while ((css = css->parent)) {
+ 		css->nr_descendants--;
+-		css->cgroup->nr_dying_subsys[ss->id]++;
++		(*cgroup_nr_dying_subsys_slot(css->cgroup, ss->id))++;
+ 	}
+ }
+ 
+@@ -5870,6 +5905,13 @@ static struct cgroup *cgroup_create(struct cgroup *parent, const char *name,
+ 	cgrp = kzalloc(struct_size(cgrp, ancestors, (level + 1)), GFP_KERNEL);
+ 	if (!cgrp)
+ 		return ERR_PTR(-ENOMEM);
++#if IS_ENABLED(CONFIG_CGROUP_DEVICE) && defined(CONFIG_ANDROID_KABI_RESERVE) && !defined(__BINDGEN__)
++	cgrp->kabi_dev_ext = kzalloc(sizeof(*cgrp->kabi_dev_ext), GFP_KERNEL);
++	if (!cgrp->kabi_dev_ext) {
++		kfree(cgrp);
++		return ERR_PTR(-ENOMEM);
++	}
++#endif
+ 
+ 	ret = percpu_ref_init(&cgrp->self.refcnt, css_release, 0, GFP_KERNEL);
+ 	if (ret)
+@@ -5979,6 +6021,9 @@ static struct cgroup *cgroup_create(struct cgroup *parent, const char *name,
+ out_cancel_ref:
+ 	percpu_ref_exit(&cgrp->self.refcnt);
+ out_free_cgrp:
++#if IS_ENABLED(CONFIG_CGROUP_DEVICE) && defined(CONFIG_ANDROID_KABI_RESERVE) && !defined(__BINDGEN__)
++	kfree(cgrp->kabi_dev_ext);
++#endif
+ 	kfree(cgrp);
+ 	return ERR_PTR(ret);
+ }
+@@ -6303,7 +6348,7 @@ static void __init cgroup_init_subsys(struct cgroup_subsys *ss, bool early)
+ 	 * pointer to this state - since the subsystem is
+ 	 * newly registered, all tasks and hence the
+ 	 * init_css_set is in the subsystem's root cgroup. */
+-	init_css_set.subsys[ss->id] = css;
++	*css_set_subsys_slot(&init_css_set, ss->id) = css;
+ 
+ 	have_fork_callback |= (bool)ss->fork << ss->id;
+ 	have_exit_callback |= (bool)ss->exit << ss->id;
+@@ -6371,6 +6416,13 @@ int __init cgroup_init(void)
+ 	int ssid;
+ 
+ 	BUILD_BUG_ON(CGROUP_SUBSYS_COUNT > 16);
++#if IS_ENABLED(CONFIG_CGROUP_DEVICE) && defined(CONFIG_ANDROID_KABI_RESERVE) && !defined(__BINDGEN__)
++	BUILD_BUG_ON(devices_cgrp_id != CGROUP_KABI_SUBSYS_COUNT);
++	BUILD_BUG_ON(CGROUP_KABI_SUBSYS_COUNT != 9);
++	BUILD_BUG_ON(offsetof(struct css_set, rcu_head) + sizeof(struct rcu_head) != 472);
++	BUILD_BUG_ON(sizeof(struct cgroup) != 2240);
++	BUILD_BUG_ON(sizeof(struct cgroup_root) != 6528);
++#endif
+ 	BUG_ON(cgroup_init_cftypes(NULL, cgroup_base_files));
+ 	BUG_ON(cgroup_init_cftypes(NULL, cgroup_psi_files));
+ 	BUG_ON(cgroup_init_cftypes(NULL, cgroup1_base_files));
+@@ -6386,7 +6438,7 @@ int __init cgroup_init(void)
+ 	 * it during init.
+ 	 */
+ 	hash_add(css_set_table, &init_css_set.hlist,
+-		 css_set_hash(init_css_set.subsys));
++		 css_set_hash_cset(&init_css_set));
+ 
+ 	cgroup_bpf_lifetime_notifier_init();
+ 
+@@ -6397,7 +6449,7 @@ int __init cgroup_init(void)
+ 	for_each_subsys(ss, ssid) {
+ 		if (ss->early_init) {
+ 			struct cgroup_subsys_state *css =
+-				init_css_set.subsys[ss->id];
++				css_set_subsys_get(&init_css_set, ss->id);
+ 
+ 			css->id = cgroup_idr_alloc(&ss->css_idr, css, 1, 2,
+ 						   GFP_KERNEL);
+@@ -6406,8 +6458,8 @@ int __init cgroup_init(void)
+ 			cgroup_init_subsys(ss, false);
+ 		}
+ 
+-		list_add_tail(&init_css_set.e_cset_node[ssid],
+-			      &cgrp_dfl_root.cgrp.e_csets[ssid]);
++		list_add_tail(css_set_e_cset_node_slot(&init_css_set, ssid),
++			      cgroup_e_csets_slot(&cgrp_dfl_root.cgrp, ssid));
+ 
+ 		/*
+ 		 * Setting dfl_root subsys_mask needs to consider the
+@@ -6442,17 +6494,17 @@ int __init cgroup_init(void)
+ 		}
+ 
+ 		if (ss->bind)
+-			ss->bind(init_css_set.subsys[ssid]);
++			ss->bind(css_set_subsys_get(&init_css_set, ssid));
+ 
+ 		cgroup_lock();
+-		css_populate_dir(init_css_set.subsys[ssid]);
++		css_populate_dir(css_set_subsys_get(&init_css_set, ssid));
+ 		cgroup_unlock();
+ 	}
+ 
+ 	/* init_css_set.subsys[] has been updated, re-hash */
+ 	hash_del(&init_css_set.hlist);
+ 	hash_add(css_set_table, &init_css_set.hlist,
+-		 css_set_hash(init_css_set.subsys));
++		 css_set_hash_cset(&init_css_set));
+ 
+ 	WARN_ON(sysfs_create_mount_point(fs_kobj, "cgroup"));
+ 	WARN_ON(register_filesystem(&cgroup_fs_type));
+diff --git a/kernel/cgroup/debug.c b/kernel/cgroup/debug.c
+index 81ea38d..5f3bc4d 100644
+--- a/kernel/cgroup/debug.c
++++ b/kernel/cgroup/debug.c
+@@ -60,7 +60,7 @@ static int current_css_set_read(struct seq_file *seq, void *v)
+ 	 * Print the css'es stored in the current css_set.
+ 	 */
+ 	for_each_subsys(ss, i) {
+-		css = cset->subsys[ss->id];
++		css = css_set_subsys_get(cset, ss->id);
+ 		if (!css)
+ 			continue;
+ 		seq_printf(seq, "%2d: %-4s\t- %p[%d]\n", ss->id, ss->name,
+@@ -210,7 +210,7 @@ static int cgroup_subsys_states_read(struct seq_file *seq, void *v)
+ 		return -ENODEV;
+ 
+ 	for_each_subsys(ss, i) {
+-		css = rcu_dereference_check(cgrp->subsys[ss->id], true);
++		css = rcu_dereference_check(*cgroup_subsys_slot(cgrp, ss->id), true);
+ 		if (!css)
+ 			continue;
+ 

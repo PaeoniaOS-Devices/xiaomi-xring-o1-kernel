@@ -224,6 +224,7 @@ struct vip_mock_ctx {
 	int reset_calls;
 	int last_reset_tid;
 	int release_calls;
+	int forced_apply_rc;
 };
 
 static bool vip_mock_query(int tid, int *out_tgid, u32 *out_uid, u64 *out_start, void *ctx)
@@ -248,7 +249,7 @@ static int vip_mock_apply(int tid, const struct dijun_vip_sched_req *req, void *
 		mc->reset_calls++;
 		mc->last_reset_tid = tid;
 	}
-	return 0;
+	return mc->forced_apply_rc;
 }
 
 static void vip_mock_release(unsigned int slot_idx, void *ctx)
@@ -531,8 +532,9 @@ static void test_rekernel_wdt_exagear(void)
 	      "rekernel peek matches oldest surviving event");
 	CHECK(dijun_rekernel_pop_event(&core, &ev2) && ev2.target_pid == 216,
 	      "rekernel pop returns peeked event");
-	dijun_rekernel_push_front_event(&core, &ev2);
-	CHECK(core.count == DIJUN_REKERNEL_RING_CAP, "push_front restores count");
+	CHECK(dijun_rekernel_push_front_event(&core, &ev2), "push_front succeeds with room");
+	CHECK(core.count == DIJUN_REKERNEL_RING_CAP && core.requeue_drops == 0ULL,
+	      "push_front restores count without drops");
 	CHECK(dijun_rekernel_peek_event(&core, &ev) && ev.target_pid == 216,
 	      "push_front restores exact head event");
 
@@ -577,9 +579,11 @@ static void test_rekernel_wdt_exagear(void)
 }
 
 static int g_wdt_fail_unpause;
-static int mock_wdt_pause_fn(int pause)
+static uint32_t g_wdt_last_pause = UINT32_MAX;
+static int mock_wdt_pause_fn(uint32_t pause)
 {
-	if (pause == 0 && g_wdt_fail_unpause > 0) {
+	g_wdt_last_pause = pause;
+	if (pause == 0U && g_wdt_fail_unpause > 0) {
 		g_wdt_fail_unpause--;
 		return -EIO;
 	}
@@ -589,24 +593,28 @@ static int mock_wdt_pause_fn(int pause)
 static void test_wdt_state_machine(void)
 {
 	struct dijun_wdt_pm_state wst;
+	dijun_wdt_pause_fn_t typed_fn = mock_wdt_pause_fn;
 
 	dijun_wdt_sm_init(&wst, true);
 	g_wdt_fail_unpause = 1;
-	CHECK(dijun_wdt_sm_suspend_noirq(&wst, mock_wdt_pause_fn) == 0 && wst.currently_paused == 1,
-	      "wdt suspend_noirq pauses");
-	CHECK(dijun_wdt_sm_resume_noirq(&wst, mock_wdt_pause_fn) == -EIO,
-	      "wdt resume_noirq propagates -EIO");
+	g_wdt_last_pause = UINT32_MAX;
+	CHECK(dijun_wdt_sm_suspend_noirq(&wst, typed_fn) == 0 && wst.currently_paused == 1 &&
+	      g_wdt_last_pause == 1U,
+	      "wdt suspend_noirq pauses with u32 arg 1U");
+	CHECK(dijun_wdt_sm_resume_noirq(&wst, typed_fn) == -EIO && g_wdt_last_pause == 0U,
+	      "wdt resume_noirq propagates -EIO with u32 arg 0U");
 	CHECK(wst.currently_paused == 1 && wst.resume_count == 0UL,
 	      "wdt resume_noirq failure retains currently_paused=1 for failsafe retry");
-	CHECK(dijun_wdt_sm_failsafe_restore(&wst, mock_wdt_pause_fn) &&
-	      wst.currently_paused == 0 && wst.resume_count == 1UL,
+	CHECK(dijun_wdt_sm_failsafe_restore(&wst, typed_fn) &&
+	      wst.currently_paused == 0 && wst.resume_count == 1UL && g_wdt_last_pause == 0U,
 	      "wdt failsafe_restore retries and succeeds");
 
-	/* Failsafe when hardware pause(0) fails does not inflate resume_count */
+	/* Failsafe when hardware pause(0U) fails does not inflate resume_count */
 	g_wdt_fail_unpause = 1;
-	CHECK(dijun_wdt_sm_suspend_noirq(&wst, mock_wdt_pause_fn) == 0, "wdt second pause");
-	CHECK(dijun_wdt_sm_failsafe_restore(&wst, mock_wdt_pause_fn) &&
-	      wst.currently_paused == 0 && wst.resume_count == 1UL,
+	CHECK(dijun_wdt_sm_suspend_noirq(&wst, typed_fn) == 0 && g_wdt_last_pause == 1U,
+	      "wdt second pause");
+	CHECK(dijun_wdt_sm_failsafe_restore(&wst, typed_fn) &&
+	      wst.currently_paused == 0 && wst.resume_count == 1UL && g_wdt_last_pause == 0U,
 	      "wdt failsafe failure does not inflate resume_count");
 }
 
@@ -633,7 +641,7 @@ static void *stress_worker(void *arg)
 		if (dijun_rekernel_peek_event(&sc->rk, &ev) && (i & 1)) {
 			(void)dijun_rekernel_pop_event(&sc->rk, &ev);
 			if ((i & 3) == 1)
-				dijun_rekernel_push_front_event(&sc->rk, &ev);
+				(void)dijun_rekernel_push_front_event(&sc->rk, &ev);
 		}
 		snprintf(buf, sizeof(buf), "1:%d:100:100:100", (i % 4) + 1);
 		(void)dijun_net_parse_aware_ctrl(&sc->ns, buf);
@@ -848,6 +856,395 @@ static void test_round3_regressions(void)
 	}
 }
 
+static void test_p1_09_vip_apply_accounting(void)
+{
+	struct dijun_vip_bridge_state *st = calloc(1, sizeof(*st));
+	struct vip_mock_ctx mc;
+	struct dijun_vip_bridge_ops ops;
+	struct dijun_vip_caller_ctx root_c = {
+		.tid = 1, .tgid = 1, .uid = 0, .cap_sys_nice = true, .owner_tag = 9,
+	};
+	struct dijun_qos_ctrl_data qd;
+	int idx;
+
+	CHECK(st != NULL, "P1-09: alloc vip state");
+	if (!st)
+		return;
+
+	/* Pure outcome combiner matrix */
+	CHECK(dijun_vip_combine_apply_rc(0, 0, false) == 0,
+	      "P1-09: combine (vip=0, sched=0) -> full direct 0");
+	CHECK(dijun_vip_combine_apply_rc(0, -EINVAL, true) == DIJUN_VIP_APPLY_DEGRADED_SCHED_NICE,
+	      "P1-09: combine (vip=0, sched=-EINVAL, nice_fallback) -> DEGRADED_SCHED_NICE");
+	CHECK(dijun_vip_combine_apply_rc(0, -EINVAL, false) == -EINVAL,
+	      "P1-09: combine (vip=0, sched=-EINVAL, no fallback) -> -EINVAL");
+	CHECK(dijun_vip_combine_apply_rc(-ENOSYS, 0, false) == DIJUN_VIP_APPLY_DEGRADED_VIP_UNAVAIL,
+	      "P1-09: combine (vip=-ENOSYS, sched=0) -> DEGRADED_VIP_UNAVAIL");
+	CHECK(dijun_vip_combine_apply_rc(-ENOSYS, -EPERM, true) ==
+	      (DIJUN_VIP_APPLY_DEGRADED_VIP_UNAVAIL | DIJUN_VIP_APPLY_DEGRADED_SCHED_NICE),
+	      "P1-09: combine (vip=-ENOSYS, sched=-EPERM, nice_fallback) -> dual degraded");
+	CHECK(dijun_vip_combine_apply_rc(-EINVAL, 0, false) == -EINVAL,
+	      "P1-09: hard VIP error not masked by sched success");
+	CHECK(dijun_vip_combine_apply_rc(-EPERM, -EINVAL, true) == -EPERM,
+	      "P1-09: hard VIP error not masked by nice fallback");
+
+	memset(&mc, 0, sizeof(mc));
+	memset(&ops, 0, sizeof(ops));
+	ops.query_task = vip_mock_query;
+	ops.apply_sched = vip_mock_apply;
+	ops.release_slot_ref = vip_mock_release;
+	ops.ctx = &mc;
+	dijun_vip_bridge_state_init(st);
+
+	/* Case 1: Full direct success */
+	mc.forced_apply_rc = 0;
+	memset(&qd, 0, sizeof(qd));
+	qd.pid = 8001;
+	qd.type = DIJUN_QOS_OP_APPLY;
+	qd.level = 5;
+	CHECK(dijun_vip_bridge_handle_qos_basic(st, &qd, &root_c, &ops) == 0,
+	      "P1-09: full direct QoS apply returns 0");
+	CHECK(st->vip_direct_calls == 1ULL && st->sched_attr_calls == 1ULL &&
+	      st->sched_nice_fallback_calls == 0ULL && st->sched_apply_failures == 0ULL,
+	      "P1-09: full direct increments vip_direct + sched_attr only");
+	idx = dijun_vip_find_slot_idx(st, 8001, false, &ops);
+	CHECK(idx >= 0 && st->slots[idx].vip_prio == 4 && st->slots[idx].uclamp_min == 384,
+	      "P1-09: full direct records VIP + uclamp in slot");
+
+	/* Case 2: Nice fallback degradation MUST NOT increment sched_attr_calls */
+	mc.forced_apply_rc = DIJUN_VIP_APPLY_DEGRADED_SCHED_NICE;
+	memset(&qd, 0, sizeof(qd));
+	qd.pid = 8002;
+	qd.type = DIJUN_QOS_OP_APPLY;
+	qd.level = 5;
+	CHECK(dijun_vip_bridge_handle_qos_basic(st, &qd, &root_c, &ops) == 0,
+	      "P1-09: nice-degraded QoS apply still succeeds");
+	CHECK(st->vip_direct_calls == 2ULL && st->sched_attr_calls == 1ULL &&
+	      st->sched_nice_fallback_calls == 1ULL && st->sched_apply_failures == 0ULL,
+	      "P1-09: nice degradation increments sched_nice_fallback_calls, NOT sched_attr_calls");
+	idx = dijun_vip_find_slot_idx(st, 8002, false, &ops);
+	CHECK(idx >= 0 && st->slots[idx].vip_prio == 4 && st->slots[idx].nice == -10 &&
+	      st->slots[idx].uclamp_min == 0 && st->slots[idx].uclamp_max == 1024 &&
+	      st->slots[idx].rt_prio == 0,
+	      "P1-09: nice-degraded slot clears unapplied uclamp/RT while keeping VIP+nice");
+
+	/* Case 3: VIP unavailable + sched_attr direct */
+	mc.forced_apply_rc = DIJUN_VIP_APPLY_DEGRADED_VIP_UNAVAIL;
+	memset(&qd, 0, sizeof(qd));
+	qd.pid = 8003;
+	qd.type = DIJUN_QOS_OP_APPLY;
+	qd.level = 5;
+	CHECK(dijun_vip_bridge_handle_qos_basic(st, &qd, &root_c, &ops) == 0,
+	      "P1-09: vip-unavail + sched_attr succeeds");
+	CHECK(st->vip_direct_calls == 2ULL && st->vip_fallback_calls == 1ULL &&
+	      st->sched_attr_calls == 2ULL && st->sched_nice_fallback_calls == 1ULL,
+	      "P1-09: vip-unavail increments vip_fallback + sched_attr");
+	idx = dijun_vip_find_slot_idx(st, 8003, false, &ops);
+	CHECK(idx >= 0 && st->slots[idx].vip_prio == 0 && st->slots[idx].uclamp_min == 384,
+	      "P1-09: vip-unavail clears slot vip_prio while keeping uclamp");
+
+	/* Case 4a: First-time APPLY hard failure MUST NOT allocate slot or report active QoS via GET */
+	{
+		unsigned int active_before = st->active_count;
+		int rel_before = mc.release_calls;
+
+		mc.forced_apply_rc = -EINVAL;
+		memset(&qd, 0, sizeof(qd));
+		qd.pid = 8050;
+		qd.type = DIJUN_QOS_OP_APPLY;
+		qd.level = 5;
+		CHECK(dijun_vip_bridge_handle_qos_basic(st, &qd, &root_c, &ops) == -EINVAL,
+		      "P1-09/B5: first-time APPLY hard failure returns -EINVAL");
+		CHECK(st->sched_apply_failures == 1ULL && st->qos_apply_ok == 3ULL &&
+		      st->active_count == active_before && mc.release_calls == rel_before,
+		      "P1-09/B5: first-time APPLY hard failure keeps slot table and counters clean");
+		CHECK(dijun_vip_find_slot_idx(st, 8050, false, &ops) < 0,
+		      "P1-09/B5: first-time APPLY hard failure does not allocate phantom slot");
+		memset(&qd, 0, sizeof(qd));
+		qd.pid = 8050;
+		qd.type = DIJUN_QOS_OP_GET;
+		CHECK(dijun_vip_bridge_handle_qos_basic(st, &qd, &root_c, &ops) == 0 && qd.qos == -1,
+		      "P1-09/B5: GET after first-time APPLY hard failure returns -1");
+
+		/* Pre-existing RTG-only slot: first QoS APPLY hard failure keeps in_qos=false & rtg_group intact */
+		idx = dijun_vip_find_slot_idx(st, 8051, true, &ops);
+		CHECK(idx >= 0, "P1-09/B5: allocate RTG-only slot 8051");
+		if (idx >= 0) {
+			st->slots[idx].rtg_group = 3;
+			st->slots[idx].in_qos = false;
+			st->slots[idx].qos_level = 0U;
+			st->slots[idx].vip_prio = 3;
+			mc.forced_apply_rc = -EINVAL;
+			memset(&qd, 0, sizeof(qd));
+			qd.pid = 8051;
+			qd.type = DIJUN_QOS_OP_APPLY;
+			qd.level = 5;
+			CHECK(dijun_vip_bridge_handle_qos_basic(st, &qd, &root_c, &ops) == -EINVAL,
+			      "P1-09/B5: RTG-only slot APPLY hard failure returns -EINVAL");
+			CHECK(!st->slots[idx].in_qos && st->slots[idx].qos_level == 0U &&
+			      st->slots[idx].rtg_group == 3 && st->slots[idx].vip_prio == 3,
+			      "P1-09/B5: RTG-only slot retains in_qos=false and rtg_group=3 after APPLY failure");
+			memset(&qd, 0, sizeof(qd));
+			qd.pid = 8051;
+			qd.type = DIJUN_QOS_OP_GET;
+			CHECK(dijun_vip_bridge_handle_qos_basic(st, &qd, &root_c, &ops) == 0 && qd.qos == -1,
+			      "P1-09/B5: GET on RTG-only slot after APPLY hard failure returns -1");
+			dijun_vip_free_slot_idx(st, (unsigned int)idx, &ops);
+			/* Restore sched_apply_failures baseline expected by Case 4b below */
+			st->sched_apply_failures = 1ULL;
+		}
+	}
+
+	/* Case 4b: Existing QoS level update APPLY hard failure MUST preserve previous level for GET */
+	mc.forced_apply_rc = -EINVAL;
+	memset(&qd, 0, sizeof(qd));
+	qd.pid = 8001;
+	qd.type = DIJUN_QOS_OP_APPLY;
+	qd.level = 6;
+	CHECK(dijun_vip_bridge_handle_qos_basic(st, &qd, &root_c, &ops) == -EINVAL,
+	      "P1-09/B5: existing-level update APPLY hard failure returns -EINVAL");
+	CHECK(st->sched_apply_failures == 2ULL && st->vip_direct_calls == 2ULL &&
+	      st->sched_attr_calls == 2ULL && st->qos_apply_ok == 3ULL,
+	      "P1-09/B5: hard failure increments sched_apply_failures without inflating direct/ok counters");
+	idx = dijun_vip_find_slot_idx(st, 8001, false, &ops);
+	CHECK(idx >= 0 && st->slots[idx].in_qos && st->slots[idx].qos_level == 5U &&
+	      st->slots[idx].vip_prio == 4 && st->slots[idx].uclamp_min == 384,
+	      "P1-09/B5: hard failure preserves previous committed qos_level and sched fields");
+	memset(&qd, 0, sizeof(qd));
+	qd.pid = 8001;
+	qd.type = DIJUN_QOS_OP_GET;
+	CHECK(dijun_vip_bridge_handle_qos_basic(st, &qd, &root_c, &ops) == 0 && qd.qos == 5,
+	      "P1-09/B5: GET after existing-level APPLY hard failure returns prior level 5");
+
+	/* Case 4c: LEAVE hard failure MUST NOT clear in_qos/qos_level or free slot */
+	{
+		unsigned int active_before = st->active_count;
+		int rel_before = mc.release_calls;
+		u64 leave_ok_before = st->qos_leave_ok;
+
+		mc.forced_apply_rc = -EINVAL;
+		memset(&qd, 0, sizeof(qd));
+		qd.pid = 8001;
+		qd.type = DIJUN_QOS_OP_LEAVE;
+		CHECK(dijun_vip_bridge_handle_qos_basic(st, &qd, &root_c, &ops) == -EINVAL,
+		      "P1-09/B5: LEAVE hard failure returns -EINVAL");
+		CHECK(st->sched_apply_failures == 3ULL && st->qos_leave_ok == leave_ok_before &&
+		      st->active_count == active_before && mc.release_calls == rel_before,
+		      "P1-09/B5: LEAVE hard failure does not free slot or increment qos_leave_ok");
+		idx = dijun_vip_find_slot_idx(st, 8001, false, &ops);
+		CHECK(idx >= 0 && st->slots[idx].in_qos && st->slots[idx].qos_level == 5U &&
+		      st->slots[idx].vip_prio == 4 && st->slots[idx].uclamp_min == 384,
+		      "P1-09/B5: LEAVE hard failure retains true active QoS slot state");
+		memset(&qd, 0, sizeof(qd));
+		qd.pid = 8001;
+		qd.type = DIJUN_QOS_OP_GET;
+		CHECK(dijun_vip_bridge_handle_qos_basic(st, &qd, &root_c, &ops) == 0 && qd.qos == 5,
+		      "P1-09/B5: GET after LEAVE hard failure still returns 5");
+
+		/* Subsequent successful LEAVE clears QoS, frees slot, and GET returns -1 */
+		mc.forced_apply_rc = 0;
+		memset(&qd, 0, sizeof(qd));
+		qd.pid = 8001;
+		qd.type = DIJUN_QOS_OP_LEAVE;
+		CHECK(dijun_vip_bridge_handle_qos_basic(st, &qd, &root_c, &ops) == 0 && qd.qos == -1,
+		      "P1-09/B5: retry LEAVE succeeds after scheduler recovers");
+		CHECK(st->qos_leave_ok == leave_ok_before + 1ULL &&
+		      st->active_count == active_before - 1U &&
+		      mc.release_calls == rel_before + 1 &&
+		      dijun_vip_find_slot_idx(st, 8001, false, &ops) < 0,
+		      "P1-09/B5: successful LEAVE commits clear and releases slot");
+		memset(&qd, 0, sizeof(qd));
+		qd.pid = 8001;
+		qd.type = DIJUN_QOS_OP_GET;
+		CHECK(dijun_vip_bridge_handle_qos_basic(st, &qd, &root_c, &ops) == 0 && qd.qos == -1,
+		      "P1-09/B5: GET after successful LEAVE returns -1");
+	}
+
+	/* Case 5: Untracked LEAVE also uses unified accounting */
+	mc.forced_apply_rc = DIJUN_VIP_APPLY_DEGRADED_SCHED_NICE;
+	memset(&qd, 0, sizeof(qd));
+	qd.pid = 8099;
+	qd.type = DIJUN_QOS_OP_LEAVE;
+	CHECK(dijun_vip_bridge_handle_qos_basic(st, &qd, &root_c, &ops) == 0,
+	      "P1-09: untracked LEAVE with nice fallback returns 0");
+	CHECK(st->sched_nice_fallback_calls == 2ULL && st->sched_attr_calls == 3ULL,
+	      "P1-09: untracked LEAVE accounts nice degradation accurately");
+
+	free(st);
+}
+
+struct rk_race_ctx {
+	pthread_mutex_t lock;
+	struct dijun_rekernel_core core;
+	int stop;
+	u64 requeue_ok;
+	u64 requeue_fail;
+	u64 consumed;
+};
+
+static void *rk_producer_worker(void *arg)
+{
+	struct rk_race_ctx *rc = (struct rk_race_ctx *)arg;
+	int i;
+
+	for (i = 0; i < 600; i++) {
+		pthread_mutex_lock(&rc->lock);
+		(void)dijun_rekernel_record_txn(
+			&rc->core, 10, 1000U, 1000 + (i % 97), 2000U,
+			i, false, true, true, (u64)(i + 1) * 1000000ULL);
+		pthread_mutex_unlock(&rc->lock);
+	}
+	return NULL;
+}
+
+static void *rk_faulting_reader_worker(void *arg)
+{
+	struct rk_race_ctx *rc = (struct rk_race_ctx *)arg;
+	int i;
+
+	for (i = 0; i < 400; i++) {
+		struct dijun_rekernel_event ev;
+		bool got;
+
+		pthread_mutex_lock(&rc->lock);
+		got = dijun_rekernel_pop_event(&rc->core, &ev);
+		pthread_mutex_unlock(&rc->lock);
+		if (!got)
+			continue;
+
+		/* Simulate copy_to_user -EFAULT on 50% of reads while producers fill ring */
+		if ((i & 1) == 0) {
+			bool rq;
+
+			pthread_mutex_lock(&rc->lock);
+			rq = dijun_rekernel_push_front_event(&rc->core, &ev);
+			if (rq)
+				rc->requeue_ok++;
+			else
+				rc->requeue_fail++;
+			pthread_mutex_unlock(&rc->lock);
+		} else {
+			pthread_mutex_lock(&rc->lock);
+			rc->consumed++;
+			pthread_mutex_unlock(&rc->lock);
+		}
+	}
+	return NULL;
+}
+
+static void test_p1_10_rekernel_requeue_stash_and_race(void)
+{
+	struct dijun_rekernel_core core;
+	struct dijun_rekernel_event ev, ev_a, ev_b, ev_c;
+	int i;
+
+	/* ABI check: legacy v1 stats struct stays unchanged (76B/80B aligned), v2 wraps it */
+	CHECK(offsetof(struct dijun_rekernel_stats_v2, base) == 0U &&
+	      sizeof(struct dijun_rekernel_stats_v2) > sizeof(struct dijun_rekernel_stats),
+	      "P1-10: v2 stats wraps v1 ABI cleanly");
+
+	/* Scenario 1: ring full during failed read -> preserved losslessly via requeue_stash */
+	dijun_rekernel_core_init(&core);
+	for (i = 0; i < (int)DIJUN_REKERNEL_RING_CAP; i++) {
+		CHECK(dijun_rekernel_record_txn(&core, 1, 1000U, 100 + i, 2000U,
+						i, false, true, true, (u64)i) == 1,
+		      "P1-10: fill ring to 64");
+	}
+	CHECK(dijun_rekernel_pop_event(&core, &ev_a) && ev_a.target_pid == 100,
+	      "P1-10: pop oldest event 100");
+	/* Concurrent producer refills ring back to 64 while copy_to_user runs */
+	CHECK(dijun_rekernel_record_txn(&core, 1, 1000U, 164, 2000U,
+					64, false, true, true, 64ULL) == 1,
+	      "P1-10: concurrent producer refills ring to 64");
+	CHECK(core.count == DIJUN_REKERNEL_RING_CAP, "P1-10: ring is full (64)");
+
+	/* Requeue must NOT silently drop ev_a! */
+	CHECK(dijun_rekernel_push_front_event(&core, &ev_a),
+	      "P1-10: push_front preserves event in requeue_stash when ring is full");
+	CHECK(core.has_requeue_stash && core.requeue_drops == 0ULL &&
+	      dijun_rekernel_pending_count(&core) == DIJUN_REKERNEL_RING_CAP + 1U,
+	      "P1-10: pending count reflects ring + stash with 0 drops");
+	CHECK(dijun_rekernel_peek_event(&core, &ev) && ev.target_pid == 100,
+	      "P1-10: peek serves stashed event 100 first");
+
+	/* Dual-reader collision: ring full AND stash full -> returns false and increments requeue_drops */
+	ev_b = ev_a;
+	ev_b.target_pid = 999;
+	CHECK(!dijun_rekernel_push_front_event(&core, &ev_b),
+	      "P1-10: second push_front with full ring+stash returns false (never silent)");
+	CHECK(core.requeue_drops == 1ULL && core.has_requeue_stash,
+	      "P1-10: requeue_drops incremented on dual overflow");
+
+	/* Drain must return stashed 100 first, then 101..164 in exact FIFO order */
+	CHECK(dijun_rekernel_pop_event(&core, &ev) && ev.target_pid == 100 && !core.has_requeue_stash,
+	      "P1-10: pop drains stash 100 first");
+	for (i = 101; i <= 164; i++) {
+		CHECK(dijun_rekernel_pop_event(&core, &ev) && ev.target_pid == i,
+		      "P1-10: subsequent ring FIFO order intact");
+	}
+	CHECK(dijun_rekernel_pending_count(&core) == 0U && !dijun_rekernel_peek_event(&core, &ev),
+	      "P1-10: queue completely drained");
+
+	/* Scenario 2: stash occupied + ring has room -> push_front demotes stash to ring, zero drops */
+	dijun_rekernel_core_init(&core);
+	for (i = 0; i < (int)DIJUN_REKERNEL_RING_CAP; i++)
+		(void)dijun_rekernel_record_txn(&core, 1, 1000U, 200 + i, 2000U, i, false, true, true, (u64)i);
+	CHECK(dijun_rekernel_pop_event(&core, &ev_a) && ev_a.target_pid == 200, "P1-10s2: pop 200");
+	(void)dijun_rekernel_record_txn(&core, 1, 1000U, 264, 2000U, 64, false, true, true, 64ULL);
+	CHECK(dijun_rekernel_push_front_event(&core, &ev_a), "P1-10s2: stash 200");
+	/* Now pop 200 (stash), pop 201 (ring -> count=63), stash 201 when ring refilled? Simpler:
+	 * pop 200 -> stash empty; keep count=63 by popping 201, manually fill to 64 -> stash 201 ->
+	 * pop 202 from ring (not possible via pop since stash is first). Instead simulate 200 in stash
+	 * and count=62: test direct helper invariant! */
+	core.count = 1U;
+	core.tail = 0U;
+	core.head = 1U;
+	core.ring[0].target_pid = 300;
+	core.requeue_stash.target_pid = 299;
+	core.has_requeue_stash = true;
+	ev_c = ev_a;
+	ev_c.target_pid = 298;
+	CHECK(dijun_rekernel_push_front_event(&core, &ev_c) && core.requeue_drops == 0ULL,
+	      "P1-10s2: push_front demotes stash into ring when ring has space");
+	CHECK(dijun_rekernel_pop_event(&core, &ev) && ev.target_pid == 298, "P1-10s2: pop 298");
+	CHECK(dijun_rekernel_pop_event(&core, &ev) && ev.target_pid == 299, "P1-10s2: pop 299");
+	CHECK(dijun_rekernel_pop_event(&core, &ev) && ev.target_pid == 300, "P1-10s2: pop 300");
+
+	/* Scenario 3: Multi-threaded producer + faulting-reader requeue concurrency (TSan verified) */
+	{
+		struct rk_race_ctx *rc = calloc(1, sizeof(*rc));
+		pthread_t prod[4], rdr[2];
+		u64 drained = 0ULL;
+
+		CHECK(rc != NULL, "P1-10: alloc race ctx");
+		if (rc) {
+			pthread_mutex_init(&rc->lock, NULL);
+			dijun_rekernel_core_init(&rc->core);
+			for (i = 0; i < 4; i++)
+				CHECK(pthread_create(&prod[i], NULL, rk_producer_worker, rc) == 0,
+				      "P1-10: spawn producer");
+			for (i = 0; i < 2; i++)
+				CHECK(pthread_create(&rdr[i], NULL, rk_faulting_reader_worker, rc) == 0,
+				      "P1-10: spawn faulting reader");
+			for (i = 0; i < 4; i++)
+				pthread_join(prod[i], NULL);
+			for (i = 0; i < 2; i++)
+				pthread_join(rdr[i], NULL);
+
+			while (dijun_rekernel_pop_event(&rc->core, &ev))
+				drained++;
+			CHECK(rc->core.events_emitted == 2400ULL, "P1-10: all 2400 produced events accounted");
+			CHECK(rc->core.requeue_drops == rc->requeue_fail,
+			      "P1-10: every failed requeue accounted in requeue_drops (zero silent drops)");
+			CHECK(rc->consumed + rc->core.ring_overflows + rc->core.requeue_drops + drained ==
+			      rc->core.events_emitted,
+			      "P1-10: exact event conservation equation holds under concurrency");
+			pthread_mutex_destroy(&rc->lock);
+			free(rc);
+		}
+	}
+}
+
 int main(void)
 {
 	int fd_before = count_open_fds();
@@ -860,6 +1257,8 @@ int main(void)
 	test_rekernel_wdt_exagear();
 	test_wdt_state_machine();
 	test_round3_regressions();
+	test_p1_09_vip_apply_accounting();
+	test_p1_10_rekernel_requeue_stash_and_race();
 	test_concurrent_stress();
 
 	fd_after = count_open_fds();

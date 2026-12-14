@@ -24,6 +24,12 @@
 #include "socket_adapter.h"
 
 #ifdef CONFIG_HMDFS_FS_ENCRYPTION
+#if !IS_ENABLED(CONFIG_TLS)
+#error "CONFIG_HMDFS_FS_ENCRYPTION requires CONFIG_TLS"
+#endif
+#ifndef HMDFS_CRYPTO_OBJ_BUILT
+#error "CONFIG_HMDFS_FS_ENCRYPTION requires comm/crypto.o to be compiled via kmod/hmdfs/Kbuild"
+#endif
 #include "crypto.h"
 #endif
 

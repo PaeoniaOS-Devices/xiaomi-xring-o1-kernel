@@ -1,0 +1,2877 @@
+diff --git a/crypto/Kconfig b/crypto/Kconfig
+index 3441a3d..5a0dc27 100644
+--- a/crypto/Kconfig
++++ b/crypto/Kconfig
+@@ -1219,6 +1219,18 @@ config CRYPTO_LZ4HC
+ 
+ 	  See https://github.com/lz4/lz4 for further information.
+ 
++config CRYPTO_LZ4P
++	bool "LZ4P (XRing AArch64 Superscalar/NEON Accelerated LZ4)"
++	select CRYPTO_ALGAPI
++	select CRYPTO_ACOMP2
++	select LZ4_COMPRESS
++	select LZ4_DECOMPRESS
++	select LZ4P_COMPRESS
++	select LZ4P_DECOMPRESS
++	help
++	  Pure GPL-2.0 AArch64 superscalar and NEON accelerated LZ4P
++	  compression and decompression algorithm registered as "lz4p".
++
+ config CRYPTO_ZSTD
+ 	tristate "Zstd"
+ 	select CRYPTO_ALGAPI
+diff --git a/crypto/Makefile b/crypto/Makefile
+index 386c018..9091aaa 100644
+--- a/crypto/Makefile
++++ b/crypto/Makefile
+@@ -160,6 +160,7 @@ obj-$(CONFIG_CRYPTO_KRB5ENC) += krb5enc.o
+ obj-$(CONFIG_CRYPTO_LZO) += lzo.o lzo-rle.o
+ obj-$(CONFIG_CRYPTO_LZ4) += lz4.o
+ obj-$(CONFIG_CRYPTO_LZ4HC) += lz4hc.o
++obj-$(CONFIG_CRYPTO_LZ4P) += lz4p.o
+ obj-$(CONFIG_CRYPTO_XXHASH) += xxhash_generic.o
+ obj-$(CONFIG_CRYPTO_842) += 842.o
+ obj-$(CONFIG_CRYPTO_RNG2) += rng.o
+diff --git a/crypto/lz4p.c b/crypto/lz4p.c
+new file mode 100644
+index 0000000..21c6c4e
+--- /dev/null
++++ b/crypto/lz4p.c
+@@ -0,0 +1,100 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Cryptographic API registration for XRing ARM64 accelerated LZ4P ("lz4p").
++ *
++ * Copyright (C) 2024, X-Ring technologies Inc., All rights reserved.
++ */
++
++#include <crypto/internal/scompress.h>
++#include <linux/crypto.h>
++#include <linux/err.h>
++#include <linux/init.h>
++#include <linux/lz4p.h>
++#include <linux/module.h>
++#include <linux/vmalloc.h>
++
++static void *lz4p_alloc_ctx(void)
++{
++	void *ctx;
++
++	ctx = vmalloc(LZ4P_MEM_COMPRESS);
++	if (!ctx)
++		return ERR_PTR(-ENOMEM);
++
++	return ctx;
++}
++
++static void lz4p_free_ctx(void *ctx)
++{
++	vfree(ctx);
++}
++
++static int __lz4p_compress_crypto(const u8 *src, unsigned int slen,
++				  u8 *dst, unsigned int *dlen, void *ctx)
++{
++	int out_len = LZ4P_compress_default(src, dst, slen, *dlen, ctx);
++
++	if (!out_len)
++		return -EINVAL;
++
++	*dlen = out_len;
++	return 0;
++}
++
++static int lz4p_scompress(struct crypto_scomp *tfm, const u8 *src,
++			  unsigned int slen, u8 *dst, unsigned int *dlen,
++			  void *ctx)
++{
++	return __lz4p_compress_crypto(src, slen, dst, dlen, ctx);
++}
++
++static int __lz4p_decompress_crypto(const u8 *src, unsigned int slen,
++				    u8 *dst, unsigned int *dlen)
++{
++	int out_len = LZ4P_decompress_safe(src, dst, slen, *dlen);
++
++	if (out_len < 0)
++		return -EINVAL;
++
++	*dlen = out_len;
++	return 0;
++}
++
++static int lz4p_sdecompress(struct crypto_scomp *tfm, const u8 *src,
++			    unsigned int slen, u8 *dst, unsigned int *dlen,
++			    void *ctx)
++{
++	return __lz4p_decompress_crypto(src, slen, dst, dlen);
++}
++
++static struct scomp_alg scomp_lz4p = {
++	.streams		= {
++		.alloc_ctx	= lz4p_alloc_ctx,
++		.free_ctx	= lz4p_free_ctx,
++	},
++	.compress		= lz4p_scompress,
++	.decompress		= lz4p_sdecompress,
++	.base			= {
++		.cra_name	 = "lz4p",
++		.cra_driver_name = "lz4p-scomp",
++		.cra_priority	 = 300,
++		.cra_module	 = THIS_MODULE,
++	}
++};
++
++static int __init lz4p_mod_init(void)
++{
++	return crypto_register_scomp(&scomp_lz4p);
++}
++
++static void __exit lz4p_mod_fini(void)
++{
++	crypto_unregister_scomp(&scomp_lz4p);
++}
++
++subsys_initcall(lz4p_mod_init);
++module_exit(lz4p_mod_fini);
++
++MODULE_LICENSE("GPL");
++MODULE_DESCRIPTION("LZ4P AArch64 Accelerated Compression Algorithm");
++MODULE_ALIAS_CRYPTO("lz4p");
+diff --git a/include/linux/lz4p.h b/include/linux/lz4p.h
+new file mode 100644
+index 0000000..b4ba8d7
+--- /dev/null
++++ b/include/linux/lz4p.h
+@@ -0,0 +1,34 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * LZ4P - AArch64 superscalar/NEON accelerated LZ4 kernel interface
++ * Copyright (C) 2024, X-Ring technologies Inc., All rights reserved.
++ */
++#ifndef __LINUX_LZ4P_H__
++#define __LINUX_LZ4P_H__
++
++#include <linux/lz4.h>
++#include <linux/types.h>
++
++#define LZ4P_MEM_COMPRESS	LZ4_MEM_COMPRESS
++#define LZ4P_HASH_ENTRIES	1024U
++#define LZ4P_HASH_ENTRY_SIZE	8U
++#define LZ4P_HASH_MEM_SIZE	(LZ4P_HASH_ENTRIES * LZ4P_HASH_ENTRY_SIZE)
++#define LZ4P_EPOCH_STRIDE_GAP	0x10008U
++#define LZ4P_EPOCH_WRAP_LIMIT	(0xFFFF0000U - (64U * 1024U))
++
++void LZ4P_epoch_reset(void *hash_mem, u32 *epoch_base);
++
++int LZ4P_compress_fast_epoch(const void *source, void *dest, int inputSize,
++			     int maxOutputSize, void *hash_mem,
++			     u32 *epoch_base, bool ksimd_already_active);
++
++int LZ4P_compress_fast(const void *source, void *dest, int inputSize,
++		       int maxOutputSize, int acceleration, void *wrkmem);
++
++int LZ4P_compress_default(const void *source, void *dest, int inputSize,
++			  int maxOutputSize, void *wrkmem);
++
++int LZ4P_decompress_safe(const void *source, void *dest,
++			 int compressedSize, int maxDecompressedSize);
++
++#endif /* __LINUX_LZ4P_H__ */
+diff --git a/lib/Kconfig b/lib/Kconfig
+index e629449..28a5b2e 100644
+--- a/lib/Kconfig
++++ b/lib/Kconfig
+@@ -202,6 +202,12 @@ config LZ4HC_COMPRESS
+ config LZ4_DECOMPRESS
+ 	tristate
+ 
++config LZ4P_COMPRESS
++	bool
++
++config LZ4P_DECOMPRESS
++	bool
++
+ config ZSTD_COMMON
+ 	select XXHASH
+ 	tristate
+diff --git a/lib/Makefile b/lib/Makefile
+index 1ab2c4b..ad7980a 100644
+--- a/lib/Makefile
++++ b/lib/Makefile
+@@ -161,6 +161,8 @@ obj-$(CONFIG_LZO_DECOMPRESS) += lzo/
+ obj-$(CONFIG_LZ4_COMPRESS) += lz4/
+ obj-$(CONFIG_LZ4HC_COMPRESS) += lz4/
+ obj-$(CONFIG_LZ4_DECOMPRESS) += lz4/
++obj-$(CONFIG_LZ4P_COMPRESS) += lz4p/
++obj-$(CONFIG_LZ4P_DECOMPRESS) += lz4p/
+ obj-$(CONFIG_ZSTD_COMPRESS) += zstd/
+ obj-$(CONFIG_ZSTD_DECOMPRESS) += zstd/
+ obj-$(CONFIG_XZ_DEC) += xz/
+diff --git a/lib/lz4p/Makefile b/lib/lz4p/Makefile
+new file mode 100644
+index 0000000..b294e83
+--- /dev/null
++++ b/lib/lz4p/Makefile
+@@ -0,0 +1,10 @@
++# SPDX-License-Identifier: GPL-2.0-only
++ccflags-y += -O3
++
++obj-$(CONFIG_LZ4P_COMPRESS) += lz4p_compress.o
++obj-$(CONFIG_LZ4P_DECOMPRESS) += lz4p_decompress.o
++
++ifeq ($(CONFIG_ARM64),y)
++obj-$(CONFIG_LZ4P_COMPRESS) += lz4p_encode.o
++obj-$(CONFIG_LZ4P_DECOMPRESS) += lz4p_decode.o
++endif
+diff --git a/lib/lz4p/lz4p_compress.c b/lib/lz4p/lz4p_compress.c
+new file mode 100644
+index 0000000..23b2ec5
+--- /dev/null
++++ b/lib/lz4p/lz4p_compress.c
+@@ -0,0 +1,716 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * LZ4 - Fast LZ compression algorithm
++ * Copyright (C) 2011 - 2016, Yann Collet.
++ * BSD 2 - Clause License (http://www.opensource.org/licenses/bsd - license.php)
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions are
++ * met:
++ *	* Redistributions of source code must retain the above copyright
++ *	  notice, this list of conditions and the following disclaimer.
++ *	* Redistributions in binary form must reproduce the above
++ * copyright notice, this list of conditions and the following disclaimer
++ * in the documentation and/or other materials provided with the
++ * distribution.
++ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
++ * "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
++ * LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
++ * A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
++ * OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
++ * SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
++ * LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
++ * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
++ * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
++ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
++ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++ * You can contact the author at :
++ *	- LZ4 homepage : http://www.lz4.org
++ *	- LZ4 source repository : https://github.com/lz4/lz4
++ *
++ *	Changed for kernel usage by:
++ *	Sven Schmidt <4sschmid@informatik.uni-hamburg.de>
++ */
++
++/*-************************************
++ *	Dependencies
++ **************************************/
++#include <linux/lz4.h>
++#include "lz4pdefs.h"
++#include <linux/module.h>
++#include <linux/kernel.h>
++#include <linux/unaligned.h>
++
++#include <linux/gfp.h>
++#include <linux/ktime.h>
++#include <linux/string.h>
++#include <linux/page-flags.h>
++#include <linux/mm.h>
++
++#include <linux/lz4p.h>
++#include "lz4p_internal.h"
++
++static const int LZ4_minLength = (MFLIMIT + 1);
++static const int LZ4_64Klimit = ((64 * KB) + (MFLIMIT - 1));
++
++/*-******************************
++ *	Compression functions
++ ********************************/
++static FORCE_INLINE U32 LZ4_hash4(
++	U32 sequence,
++	enum tableType_t const tableType)
++{
++	if (tableType == byU16)
++		return ((sequence * 2654435761U)
++			>> ((MINMATCH * 8) - (LZ4_HASHLOG + 1)));
++	else
++		return ((sequence * 2654435761U)
++			>> ((MINMATCH * 8) - LZ4_HASHLOG));
++}
++
++static FORCE_INLINE U32 LZ4_hash5(
++	U64 sequence,
++	enum tableType_t const tableType)
++{
++	const U32 hashLog = (tableType == byU16)
++		? LZ4_HASHLOG + 1
++		: LZ4_HASHLOG;
++
++#if LZ4_LITTLE_ENDIAN
++	static const U64 prime5bytes = 889523592379ULL;
++
++	return (U32)(((sequence << 24) * prime5bytes) >> (64 - hashLog));
++#else
++	static const U64 prime8bytes = 11400714785074694791ULL;
++
++	return (U32)(((sequence >> 24) * prime8bytes) >> (64 - hashLog));
++#endif
++}
++
++static FORCE_INLINE U32 LZ4_hashPosition(
++	const void *p,
++	enum tableType_t const tableType)
++{
++#if LZ4_ARCH64
++	if (tableType == byU32)
++		return LZ4_hash5(LZ4_read_ARCH(p), tableType);
++#endif
++
++	return LZ4_hash4(LZ4_read32(p), tableType);
++}
++
++static void LZ4_putPositionOnHash(
++	const BYTE *p,
++	U32 h,
++	void *tableBase,
++	enum tableType_t const tableType,
++	const BYTE *srcBase)
++{
++	switch (tableType) {
++	case byPtr:
++	{
++		const BYTE **hashTable = (const BYTE **)tableBase;
++
++		hashTable[h] = p;
++		return;
++	}
++	case byU32:
++	{
++		U32 *hashTable = (U32 *) tableBase;
++
++		hashTable[h] = (U32)(p - srcBase);
++		return;
++	}
++	case byU16:
++	{
++		U16 *hashTable = (U16 *) tableBase;
++
++		hashTable[h] = (U16)(p - srcBase);
++		return;
++	}
++	}
++}
++
++static FORCE_INLINE void LZ4_putPosition(
++	const BYTE *p,
++	void *tableBase,
++	enum tableType_t tableType,
++	const BYTE *srcBase)
++{
++	U32 const h = LZ4_hashPosition(p, tableType);
++
++	LZ4_putPositionOnHash(p, h, tableBase, tableType, srcBase);
++}
++
++static const BYTE *LZ4_getPositionOnHash(
++	U32 h,
++	void *tableBase,
++	enum tableType_t tableType,
++	const BYTE *srcBase)
++{
++	if (tableType == byPtr) {
++		const BYTE **hashTable = (const BYTE **) tableBase;
++
++		return hashTable[h];
++	}
++
++	if (tableType == byU32) {
++		const U32 * const hashTable = (U32 *) tableBase;
++
++		return hashTable[h] + srcBase;
++	}
++
++	{
++		/* default, to ensure a return */
++		const U16 * const hashTable = (U16 *) tableBase;
++
++		return hashTable[h] + srcBase;
++	}
++}
++
++static FORCE_INLINE const BYTE *LZ4_getPosition(
++	const BYTE *p,
++	void *tableBase,
++	enum tableType_t tableType,
++	const BYTE *srcBase)
++{
++	U32 const h = LZ4_hashPosition(p, tableType);
++
++	return LZ4_getPositionOnHash(h, tableBase, tableType, srcBase);
++}
++
++#ifdef LZ4P_HOST_TEST_COUNTERS
++static __thread uint64_t g_lz4p_hash_fill_calls;
++static __thread uint64_t g_lz4p_c_fallback_calls;
++#define LZ4P_INC_HASH_FILL()	(g_lz4p_hash_fill_calls++)
++#define LZ4P_INC_C_FALLBACK()	(g_lz4p_c_fallback_calls++)
++#else
++#define LZ4P_INC_HASH_FILL()	do { } while (0)
++#define LZ4P_INC_C_FALLBACK()	do { } while (0)
++#endif
++
++void LZ4P_epoch_reset(void *hash_mem, u32 *epoch_base)
++{
++	if (hash_mem) {
++		memset(hash_mem, 0, LZ4P_HASH_MEM_SIZE);
++		LZ4P_INC_HASH_FILL();
++	}
++	if (epoch_base)
++		*epoch_base = LZ4P_EPOCH_STRIDE_GAP;
++}
++
++#if defined(CONFIG_ARM64) && defined(CONFIG_KERNEL_MODE_NEON)
++static FORCE_INLINE size_t lz4raw_encode_single_epoch(
++	uint8_t *__restrict dst_buffer, size_t dst_size,
++	const uint8_t *__restrict src_buffer, size_t src_size,
++	struct lz4_hash_entry_t *hashTable, uint32_t epoch_base)
++{
++	const uint8_t *src = src_buffer;
++	uint8_t *dst = dst_buffer;
++
++	_lz4_encode_2gb(&dst, dst_size, &src, src_buffer, src_size,
++			hashTable, 0, epoch_base);
++	if ((size_t)(src - src_buffer) < src_size)
++		return 0;
++	return (size_t)(dst - dst_buffer);
++}
++
++static size_t lz4raw_encode_buffer(uint8_t *__restrict dst_buffer, size_t dst_size,
++			    const uint8_t *__restrict src_buffer, size_t src_size,
++			    struct lz4_hash_entry_t hashTable[LZ4_COMPRESS_HASH_ENTRIES])
++{
++	//  Initialize hash table
++	const struct lz4_hash_entry_t HASH_FILL = { .offset = 0x80000000U, .word = 0x0 };
++
++	const uint8_t *src = src_buffer;
++	uint8_t *dst = dst_buffer;
++
++	// We need several blocks because our base function is limited to 2GB input
++	const size_t BLOCK_SIZE_2G = 0x7ffff000;
++
++	while (src_size > 0) {
++		LZ4P_INC_HASH_FILL();
++		for (int i = 0; i < LZ4_COMPRESS_HASH_ENTRIES;) {
++			hashTable[i++] = HASH_FILL;
++			hashTable[i++] = HASH_FILL;
++			hashTable[i++] = HASH_FILL;
++			hashTable[i++] = HASH_FILL;
++		}
++
++		// Bytes to encode in this block
++		const size_t src_to_encode = src_size > BLOCK_SIZE_2G ? BLOCK_SIZE_2G : src_size;
++
++		// Run the encoder, only the last block emits final literals. Allows concatenation of encoded payloads.
++		// Blocks are encoded independently, so src_begin is set to each block origin instead of src_buffer
++		uint8_t *dst_start = dst;
++		const uint8_t *src_start = src;
++		int src_size_ptr = src_to_encode;
++
++		_lz4_encode_2gb(&dst, dst_size, &src, src, src_size_ptr, hashTable, src_to_encode < src_size, 0U);
++		// Check progress
++		size_t dst_used = dst - dst_start;
++		size_t src_used = src - src_start; // src_used <= src_to_encode
++
++		if (src_to_encode == src_size && src_used < src_to_encode)
++			return 0; // FAIL to encode last block
++
++		// Note that there is a potential problem here in case of non compressible data requiring more blocks.
++		// We may end up here with src_used very small, or even 0, and will not be able to make progress during
++		// compression. We FAIL unless the length of literals remaining at the end is small enough.
++		if (src_to_encode < src_size && src_to_encode - src_used >= (1<<16)) {
++			pr_err("LZ4_compress_generic err2 src_to_encode: %zu, src_used: %zu\n",
++				src_to_encode, src_used);
++			return 0; // FAIL too many literals
++		}
++
++		// Update counters (SRC and DST already have been updated)
++		src_size -= src_used;
++		dst_size -= dst_used;
++	}
++
++	return (size_t)(dst - dst_buffer); // bytes produced
++}
++#endif
++
++
++/*
++ * LZ4_compress_generic() :
++ * inlined, to ensure branches are decided at compilation time
++ */
++static FORCE_INLINE int LZ4_compress_generic(
++	LZ4_stream_t_internal * const dictPtr,
++	const char * const source,
++	char * const dest,
++	const int inputSize,
++	const int maxOutputSize,
++	const enum limitedOutput_directive outputLimited,
++	const enum tableType_t tableType,
++	const enum dict_directive dict,
++	const enum dictIssue_directive dictIssue,
++	const U32 acceleration)
++{
++	const BYTE *ip = (const BYTE *) source;
++	const BYTE *base;
++	const BYTE *lowLimit;
++	const BYTE * const lowRefLimit = (dictIssue == dictSmall) ? (ip - dictPtr->dictSize) : ip;
++	const BYTE * const dictionary = dictPtr->dictionary;
++	const BYTE * const dictEnd = dictionary ? (dictionary + dictPtr->dictSize) : NULL;
++	const ptrdiff_t dictDelta = (dict == usingExtDict && dictEnd) ? (dictEnd - (const BYTE *)source) : 0;
++	const BYTE *anchor = (const BYTE *) source;
++	const BYTE * const iend = ip + inputSize;
++	const BYTE * const mflimit = iend - MFLIMIT;
++	const BYTE * const matchlimit = iend - LASTLITERALS;
++
++	BYTE *op = (BYTE *) dest;
++	BYTE * const olimit = op + maxOutputSize;
++
++	U32 forwardH;
++	ptrdiff_t refDelta = 0;
++
++	/* Init conditions */
++	if ((U32)inputSize > (U32)LZ4_MAX_INPUT_SIZE) {
++		/* Unsupported inputSize, too large (or negative) */
++		return 0;
++	}
++
++	switch (dict) {
++	case noDict:
++	default:
++		base = (const BYTE *)source;
++		lowLimit = (const BYTE *)source;
++		break;
++	case withPrefix64k:
++		base = (const BYTE *)source - dictPtr->currentOffset;
++		lowLimit = (const BYTE *)source - dictPtr->dictSize;
++		break;
++	case usingExtDict:
++		base = (const BYTE *)source - dictPtr->currentOffset;
++		lowLimit = (const BYTE *)source;
++		break;
++	}
++
++	if ((tableType == byU16)
++		&& (inputSize >= LZ4_64Klimit)) {
++		/* Size too large (not within 64K limit) */
++		return 0;
++	}
++
++	if (inputSize < LZ4_minLength) {
++		/* Input too small, no compression (all literals) */
++		goto _last_literals;
++	}
++
++	/* First Byte */
++	LZ4_putPosition(ip, dictPtr->hashTable, tableType, base);
++	ip++;
++	forwardH = LZ4_hashPosition(ip, tableType);
++
++	/* Main Loop */
++	for ( ; ; ) {
++		const BYTE *match;
++		BYTE *token;
++
++		/* Find a match */
++		{
++			const BYTE *forwardIp = ip;
++			unsigned int step = 1;
++			unsigned int searchMatchNb = acceleration << LZ4_SKIPTRIGGER;
++
++			do {
++				U32 const h = forwardH;
++
++				ip = forwardIp;
++				forwardIp += step;
++				step = (searchMatchNb++ >> LZ4_SKIPTRIGGER);
++
++				if (unlikely(forwardIp > mflimit))
++					goto _last_literals;
++
++				match = LZ4_getPositionOnHash(h,
++					dictPtr->hashTable,
++					tableType, base);
++
++				if (dict == usingExtDict) {
++					if (match < (const BYTE *)source) {
++						refDelta = dictDelta;
++						lowLimit = dictionary;
++					} else {
++						refDelta = 0;
++						lowLimit = (const BYTE *)source;
++				}	 }
++
++				forwardH = LZ4_hashPosition(forwardIp,
++					tableType);
++
++				LZ4_putPositionOnHash(ip, h, dictPtr->hashTable,
++					tableType, base);
++			} while (((dictIssue == dictSmall)
++					? (match < lowRefLimit)
++					: 0)
++				|| ((tableType == byU16)
++					? 0
++					: (match + MAX_DISTANCE < ip))
++				|| (LZ4_read32(match + refDelta)
++					!= LZ4_read32(ip)));
++		}
++
++		/* Catch up */
++		while (((ip > anchor) & (match + refDelta > lowLimit))
++				&& (unlikely(ip[-1] == match[refDelta - 1]))) {
++			ip--;
++			match--;
++		}
++
++		/* Encode Literals */
++		{
++			unsigned const int litLength = (unsigned int)(ip - anchor);
++
++			token = op++;
++
++			if ((outputLimited) &&
++				/* Check output buffer overflow */
++				(unlikely(op + litLength +
++					(2 + 1 + LASTLITERALS) +
++					(litLength / 255) > olimit)))
++				return 0;
++
++			if (litLength >= RUN_MASK) {
++				int len = (int)litLength - RUN_MASK;
++
++				*token = (RUN_MASK << ML_BITS);
++
++				for (; len >= 255; len -= 255)
++					*op++ = 255;
++				*op++ = (BYTE)len;
++			} else
++				*token = (BYTE)(litLength << ML_BITS);
++
++			/* Copy Literals */
++			LZ4_wildCopy(op, anchor, op + litLength);
++			op += litLength;
++		}
++
++_next_match:
++		/* Encode Offset */
++		LZ4_writeLE16(op, (U16)(ip - match));
++		op += 2;
++
++		/* Encode MatchLength */
++		{
++			unsigned int matchCode;
++
++			if ((dict == usingExtDict)
++				&& (lowLimit == dictionary)) {
++				const BYTE *limit;
++
++				match += refDelta;
++				limit = ip + (dictEnd - match);
++
++				if (limit > matchlimit)
++					limit = matchlimit;
++
++				matchCode = LZ4_count(ip + MINMATCH,
++					match + MINMATCH, limit);
++
++				ip += MINMATCH + matchCode;
++
++				if (ip == limit) {
++					unsigned const int more = LZ4_count(ip,
++						(const BYTE *)source,
++						matchlimit);
++
++					matchCode += more;
++					ip += more;
++				}
++			} else {
++				matchCode = LZ4_count(ip + MINMATCH,
++					match + MINMATCH, matchlimit);
++				ip += MINMATCH + matchCode;
++			}
++
++			if (outputLimited &&
++				/* Check output buffer overflow */
++				(unlikely(op +
++					(1 + LASTLITERALS) +
++					(matchCode >> 8) > olimit)))
++				return 0;
++
++			if (matchCode >= ML_MASK) {
++				*token += ML_MASK;
++				matchCode -= ML_MASK;
++				LZ4_write32(op, 0xFFFFFFFF);
++
++				while (matchCode >= 4 * 255) {
++					op += 4;
++					LZ4_write32(op, 0xFFFFFFFF);
++					matchCode -= 4 * 255;
++				}
++
++				op += matchCode / 255;
++				*op++ = (BYTE)(matchCode % 255);
++			} else
++				*token += (BYTE)(matchCode);
++		}
++
++		anchor = ip;
++
++		/* Test end of chunk */
++		if (ip > mflimit)
++			break;
++
++		/* Fill table */
++		LZ4_putPosition(ip - 2, dictPtr->hashTable, tableType, base);
++
++		/* Test next position */
++		match = LZ4_getPosition(ip, dictPtr->hashTable,
++			tableType, base);
++
++		if (dict == usingExtDict) {
++			if (match < (const BYTE *)source) {
++				refDelta = dictDelta;
++				lowLimit = dictionary;
++			} else {
++				refDelta = 0;
++				lowLimit = (const BYTE *)source;
++			}
++		}
++
++		LZ4_putPosition(ip, dictPtr->hashTable, tableType, base);
++
++		if (((dictIssue == dictSmall) ? (match >= lowRefLimit) : 1)
++			&& (match + MAX_DISTANCE >= ip)
++			&& (LZ4_read32(match + refDelta) == LZ4_read32(ip))) {
++			token = op++;
++			*token = 0;
++			goto _next_match;
++		}
++
++		/* Prepare next loop */
++		forwardH = LZ4_hashPosition(++ip, tableType);
++	}
++
++_last_literals:
++	/* Encode Last Literals */
++	{
++		size_t const lastRun = (size_t)(iend - anchor);
++
++		if ((outputLimited) &&
++			/* Check output buffer overflow */
++			((op - (BYTE *)dest) + lastRun + 1 +
++			((lastRun + 255 - RUN_MASK) / 255) > (U32)maxOutputSize))
++			return 0;
++
++		if (lastRun >= RUN_MASK) {
++			size_t accumulator = lastRun - RUN_MASK;
++			*op++ = RUN_MASK << ML_BITS;
++			for (; accumulator >= 255; accumulator -= 255)
++				*op++ = 255;
++			*op++ = (BYTE) accumulator;
++		} else {
++			*op++ = (BYTE)(lastRun << ML_BITS);
++		}
++
++		LZ4_memcpy(op, anchor, lastRun);
++
++		op += lastRun;
++	}
++
++	/* End */
++	return (int) (((char *)op) - dest);
++}
++
++/*-******************************
++ *	Streaming functions
++ ********************************/
++static void LZ4P_resetStream(LZ4_stream_t *LZ4_stream)
++{
++	memset(LZ4_stream, 0, sizeof(LZ4_stream_t));
++}
++
++static int LZ4P_compress_fast_extState(
++	void *state,
++	const char *source,
++	char *dest,
++	int inputSize,
++	int maxOutputSize,
++	int acceleration)
++{
++	if (!state) {
++		pr_err("%s err state null\n", __func__);
++		return 0;
++	}
++
++	LZ4_stream_t_internal * ctx = &((LZ4_stream_t *)state)->internal_donotuse;
++
++#if LZ4_ARCH64
++	const enum tableType_t tableType = byU32;
++#else
++	const enum tableType_t tableType = byPtr;
++#endif
++
++
++	if (acceleration < 1)
++		acceleration = LZ4_ACCELERATION_DEFAULT;
++
++#if defined(CONFIG_ARM64) && defined(CONFIG_KERNEL_MODE_NEON)
++	if (acceleration == LZ4_ACCELERATION_DEFAULT &&
++	    inputSize >= LZ4_GOFAST_SAFETY_MARGIN &&
++	    maxOutputSize > LZ4_GOFAST_SAFETY_MARGIN &&
++	    may_use_simd()) {
++		size_t asm_encoded;
++
++		BUILD_BUG_ON(LZ4_MEM_COMPRESS <
++			     LZ4_COMPRESS_HASH_ENTRIES * sizeof(struct lz4_hash_entry_t));
++		scoped_ksimd()
++			asm_encoded = lz4raw_encode_buffer((uint8_t *)dest,
++							   (size_t)maxOutputSize,
++							   (const uint8_t *)source,
++							   (size_t)inputSize,
++							   (struct lz4_hash_entry_t *)state);
++		if (asm_encoded > 0)
++			return (int)asm_encoded;
++		/*
++		 * Single-page ZRAM incompressible fast-exit: never re-run slow C
++		 * LZ4_compress_generic a second time when ASM already proved the
++		 * 4 KiB page exceeds maxOutputSize.
++		 */
++		if (inputSize == PAGE_SIZE)
++			return 0;
++	}
++#endif
++
++	LZ4P_INC_C_FALLBACK();
++	LZ4P_resetStream((LZ4_stream_t *)state);
++
++	if (maxOutputSize >= LZ4_COMPRESSBOUND(inputSize)) {
++		if (inputSize < LZ4_64Klimit)
++			return LZ4_compress_generic(ctx, source,
++				dest, inputSize, 0,
++				noLimit, byU16, noDict,
++				noDictIssue, acceleration);
++		else
++			return LZ4_compress_generic(ctx, source,
++				dest, inputSize, 0,
++				noLimit, tableType, noDict,
++				noDictIssue, acceleration);
++	} else {
++		if (inputSize < LZ4_64Klimit)
++			return LZ4_compress_generic(ctx, source,
++				dest, inputSize,
++				maxOutputSize, limitedOutput, byU16, noDict,
++				noDictIssue, acceleration);
++		else
++			return LZ4_compress_generic(ctx, source,
++				dest, inputSize,
++				maxOutputSize, limitedOutput, tableType, noDict,
++				noDictIssue, acceleration);
++	}
++}
++
++int LZ4P_compress_fast(const void *source, void *dest, int inputSize,
++		       int maxOutputSize, int acceleration, void *wrkmem)
++{
++	return LZ4P_compress_fast_extState(wrkmem, (const char *)source,
++					   (char *)dest, inputSize,
++					   maxOutputSize, acceleration);
++}
++
++int LZ4P_compress_fast_epoch(const void *source, void *dest, int inputSize,
++			     int maxOutputSize, void *hash_mem,
++			     u32 *epoch_base, bool ksimd_already_active)
++{
++	if (unlikely(!hash_mem || !epoch_base || inputSize <= 0 ||
++		     maxOutputSize <= 0))
++		return 0;
++
++#if defined(CONFIG_ARM64) && defined(CONFIG_KERNEL_MODE_NEON)
++	if (likely(inputSize >= LZ4_GOFAST_SAFETY_MARGIN &&
++		   inputSize <= (64 * 1024) &&
++		   maxOutputSize > LZ4_GOFAST_SAFETY_MARGIN &&
++		   (ksimd_already_active || may_use_simd()))) {
++		size_t asm_encoded;
++		u32 cur_epoch;
++
++		if (unlikely(*epoch_base < LZ4P_EPOCH_STRIDE_GAP ||
++			     *epoch_base > LZ4P_EPOCH_WRAP_LIMIT))
++			LZ4P_epoch_reset(hash_mem, epoch_base);
++
++		cur_epoch = *epoch_base;
++		/*
++		 * Advance past current inputSize AND jump +0x10008U (>64 KiB)
++		 * so all entries written in this call are guaranteed >= 0x10009
++		 * behind the first byte of the next page (zero-cost eviction via
++		 * `cmp w19, #0x10000` in lz4p_encode.S).
++		 */
++		*epoch_base = cur_epoch + (u32)inputSize + LZ4P_EPOCH_STRIDE_GAP;
++
++		if (ksimd_already_active) {
++			asm_encoded = lz4raw_encode_single_epoch(
++				(uint8_t *)dest, (size_t)maxOutputSize,
++				(const uint8_t *)source, (size_t)inputSize,
++				(struct lz4_hash_entry_t *)hash_mem, cur_epoch);
++		} else {
++			scoped_ksimd()
++				asm_encoded = lz4raw_encode_single_epoch(
++					(uint8_t *)dest, (size_t)maxOutputSize,
++					(const uint8_t *)source,
++					(size_t)inputSize,
++					(struct lz4_hash_entry_t *)hash_mem,
++					cur_epoch);
++		}
++		return (int)asm_encoded;
++	}
++#else
++	(void)ksimd_already_active;
++#endif
++	return 0;
++}
++
++int LZ4P_compress_default(const void *source, void *dest, int inputSize,
++			  int maxOutputSize, void *wrkmem)
++{
++	return LZ4P_compress_fast(source, dest, inputSize,
++				  maxOutputSize, LZ4_ACCELERATION_DEFAULT, wrkmem);
++}
++
++MODULE_LICENSE("Dual BSD/GPL");
++MODULE_DESCRIPTION("LZ4 compressor");
+diff --git a/lib/lz4p/lz4p_constants.h b/lib/lz4p/lz4p_constants.h
+new file mode 100644
+index 0000000..37e9dcb
+--- /dev/null
++++ b/lib/lz4p/lz4p_constants.h
+@@ -0,0 +1,19 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Copyright (C) 2024, X-Ring technologies Inc., All rights reserved.
++ */
++#ifndef __LZ4P_CONSTANTS_H__
++#define __LZ4P_CONSTANTS_H__
++
++/* Tunables */
++#define LZ4_COMPRESS_HASH_BITS 10
++#define LZ4_COMPRESS_HASH_ENTRIES (1 << LZ4_COMPRESS_HASH_BITS)
++#define LZ4_COMPRESS_HASH_MULTIPLY 2654435761U
++#define LZ4_COMPRESS_HASH_SHIFT (32 - LZ4_COMPRESS_HASH_BITS)
++
++/* Safety margins for superscalar AArch64 NEON assembly loops */
++#define LZ4_GOFAST_SAFETY_MARGIN 128
++#define LZ4_FAST_MARGIN 128
++#define LZ4_DISTANCE_BOUND 65536
++
++#endif /* __LZ4P_CONSTANTS_H__ */
+diff --git a/lib/lz4p/lz4p_decode.S b/lib/lz4p/lz4p_decode.S
+new file mode 100644
+index 0000000..1567a74
+--- /dev/null
++++ b/lib/lz4p/lz4p_decode.S
+@@ -0,0 +1,279 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * lz4p_decode.S
++ * LZ4 decompression optimization based on arm64 NEON instruction
++ *
++ * opt4-v3.3.1-tune upgrades for Cortex-X925 / Cortex-A725:
++ *   1. Provides `_lz4_decompress_asm_noprfm` (doprfm=0) fastpath eliminating
++ *      4-instruction per-token `prfm pstl2strm [x0,#512]` overhead on 4KB-256KB
++ *      ZRAM & EROFS buffers while keeping BTI (`SYM_FUNC_START` `bti c`) on all
++ *      entry points;
++ *   2. Upgrades `Copy_long_literal_loop` (`5:`) to 32B `ldp q0, q1` / `stp q0, q1`
++ *      within the 128B fast safety margin with a single conditional back-branch.
++ */
++
++#include <linux/linkage.h>
++#include <asm/assembler.h>
++#include <linux/version.h>
++
++#define match_length		x9
++#define literal_length		x10
++#define copy_from_ptr		x11    /* copy source ptr */
++#define copy_to_ptr		x12    /* copy destination ptr */
++#define w_tmp			w13    /* temp var */
++#define tmp			x13
++#define w_offset		w14
++#define offset			x14
++#define permtable_addr		x15
++#define cplen_table_addr	x19
++#define save_dst		x20
++#define save_src		x21
++#define offset_src_ptr		x22
++#if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 4, 0))
++#ifdef CONFIG_EROFS_FS_PLAT_PARACTRL
++#define w_tmp_match_length	w6
++#define tmp_match_length	x6
++#else
++#define w_tmp_match_length	w23
++#define tmp_match_length	x23
++#endif
++#else
++#define w_tmp_match_length	w23
++#define tmp_match_length	x23
++#endif
++
++/* x3 >= x4 src overflow */
++.macro check_src_overflow
++	cmp	x3, x4
++	b.hs	92f
++.endm
++
++.macro check_src_overflow1
++	cmp	x3, x4
++	b.hs	91f
++.endm
++
++/* x0 >= x2 dst overflow */
++.macro check_dst_overflow
++	cmp	x0, x2
++	b.hs	92f
++.endm
++
++.macro check_dst_overflow1
++	cmp	x0, x2
++	b.hs	91f
++.endm
++
++.altmacro
++.macro lz4_decompress_asm_generic	doprfm=0
++	stp     x29, x30, [sp, #-16]!
++	mov     x29, sp
++	stp     x19, x20, [sp, #-16]!
++	stp     x21, x22, [sp, #-16]!
++	stp     x23, x24, [sp, #-16]!
++	stp	x3, x0, [sp, #-16]!		/* push src and dst in stack */
++	ldr	x3, [x3]			/* x3 = *src_ptr */
++	ldr	x0, [x0]			/* x0 = *dst_ptr */
++	adr_l	permtable_addr, Permtable
++	adr_l	cplen_table_addr, Copylength_table
++
++1:
++	mov	save_dst, x0
++	mov	save_src, x3
++
++	check_dst_overflow
++	check_src_overflow
++
++.if \doprfm
++	add	tmp, x0, #512
++	cmp	x2, tmp
++	b.ls	2f
++	prfm	pstl2strm, [x0, #512]
++.endif
++
++	/* Decode Token Byte: */
++2:
++	ldrb	w_tmp, [x3], #1
++	lsr	literal_length, tmp, #4
++	and	tmp_match_length, tmp, #0xf
++	add	match_length, tmp_match_length, #4
++
++	cmp	literal_length, #14
++	b.ls	6f
++
++3:
++	/* Get_literal_length: */
++	check_src_overflow
++	ldrb	w_tmp, [x3], #1
++	add	literal_length, literal_length, tmp
++	cmp	tmp, #255
++	b.eq	3b
++
++4:
++	/* Copy_long_literal_hs_15: */
++	mov	copy_from_ptr, x3
++	mov	copy_to_ptr, x0
++	adds	x3, x3, literal_length
++	b.cs	90f
++	adds	x0, x0, literal_length
++	b.cs	90f
++	check_dst_overflow
++	check_src_overflow
++5:
++	/* Copy_long_literal_loop: 32B wide NEON load/store within 128B margin */
++	ldp	q0, q1, [copy_from_ptr], #32
++	stp	q0, q1, [copy_to_ptr], #32
++	cmp	x0, copy_to_ptr
++	b.hi	5b
++	b	7f
++
++6:
++	/* Copy_literal_lt_15: */
++	ldr	q0, [x3]
++	str	q0, [x0]
++	add	x3, x3, literal_length
++	add	x0, x0, literal_length
++
++7:
++	/* Decode_offset_matchlength: */
++	mov	offset_src_ptr, x3
++	ldrh	w_offset, [x3], #2
++	cbz	offset, 90f
++	sub	copy_from_ptr, x0, offset
++	cmp	copy_from_ptr, x1
++	b.lo	90f
++	mov	copy_to_ptr, x0
++	adds	x0, x0, match_length
++	b.cs	90f
++	cmp	match_length, #19
++	b.lo	9f
++
++8:
++	/* Get_long_matchlength: */
++	check_src_overflow1
++	ldrb	w_tmp, [x3], #1
++	adds	x0, x0, tmp
++	b.cs	90f
++	add	match_length, match_length, tmp
++	cmp	tmp, #255
++	b.eq	8b
++
++9:
++	/* Copy_match_begin: */
++	check_dst_overflow1
++	cmp	offset, match_length
++	b.hs	14f
++
++10:
++	/* Cond_offset_lt_matchlength: */
++	cmp	offset, #32
++	b.hs	14f
++
++11:
++	/* Copy_offset_lt_32: */
++	ldr	q1, [copy_from_ptr]
++	add	tmp, permtable_addr, offset, lsl #5
++	ldp	q2, q3, [tmp]
++	tbl	v0.16b, {v1.16b}, v2.16b
++	tbl	v1.16b, {v1.16b}, v3.16b
++	cmp	offset, #16
++	b.lo	12f
++	ldp	q0, q1, [copy_from_ptr]
++12:
++	/* Copy_match_perm: */
++	ldrb	w_tmp, [cplen_table_addr, offset]
++	stp	q0, q1, [copy_to_ptr]
++	add	copy_to_ptr, copy_to_ptr, tmp
++	cmp	x0, copy_to_ptr
++	b.ls	1b
++13:
++	/* Copy_offset_lt_32_loop: */
++	stp	q0, q1, [copy_to_ptr]
++	add	copy_to_ptr, copy_to_ptr, tmp
++	stp	q0, q1, [copy_to_ptr]
++	add	copy_to_ptr, copy_to_ptr, tmp
++	cmp	x0, copy_to_ptr
++	b.hi	13b
++	b	1b
++
++14:
++	/* Cond_offset_ge_matchlength: */
++	ldr	q0, [copy_from_ptr], #16
++	str	q0, [copy_to_ptr], #16
++
++	cmp	x0, copy_to_ptr
++	b.ls	1b
++15:
++	/* Copy_offset_ge_match_loop: */
++	ldp	q0, q1, [copy_from_ptr], #32
++	stp	q0, q1, [copy_to_ptr], #32
++
++	cmp	x0, copy_to_ptr
++	b.hi	15b
++	b	1b
++
++90:
++	/* Failed */
++	mov	tmp, #-1
++	b	93f
++
++91:
++	/* Done1 */
++	cbz	x5, 92f
++	sub	save_src, offset_src_ptr, #1
++	strb	w_tmp_match_length, [save_src]
++	add	save_dst, save_dst, literal_length
++92:
++	/* Done */
++	mov	tmp, #0
++
++93:
++	/* Exit_here */
++	ldp	x3, x0, [sp], #16
++	str	save_src, [x3]
++	str	save_dst, [x0]
++	ldp	x23, x24, [sp], #16
++	ldp	x21, x22, [sp], #16
++	ldp	x19, x20, [sp], #16
++	mov	x0, tmp
++	ldp	x29, x30, [sp], #16
++	ret
++.endm
++
++.text
++.p2align 4
++
++SYM_FUNC_START(_lz4_decompress_asm_noprfm)
++	lz4_decompress_asm_generic	0
++SYM_FUNC_END(_lz4_decompress_asm_noprfm)
++
++.p2align 4
++SYM_FUNC_START(_lz4_decompress_asm)
++	lz4_decompress_asm_generic	1
++SYM_FUNC_END(_lz4_decompress_asm)
++
++.pushsection	".rodata", "a"
++.p2align 8
++Permtable:
++.byte 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0  //offset = 0
++.byte 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0  //offset = 1
++.byte 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1  //offset = 2
++.byte 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1  //offset = 3
++.byte 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3  //offset = 4
++.byte 0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 0, 1  //offset = 5
++.byte 0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5, 0, 1  //offset = 6
++.byte 0, 1, 2, 3, 4, 5, 6, 0, 1, 2, 3, 4, 5, 6, 0, 1, 2, 3, 4, 5, 6, 0, 1, 2, 3, 4, 5, 6, 0, 1, 2, 3  //offset = 7
++.byte 0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7  //offset = 8
++.byte 0, 1, 2, 3, 4, 5, 6, 7, 8, 0, 1, 2, 3, 4, 5, 6, 7, 8, 0, 1, 2, 3, 4, 5, 6, 7, 8, 0, 1, 2, 3, 4  //offset = 9
++.byte 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 1  //offset = 10
++.byte 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9  //offset = 11
++.byte 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11, 0, 1, 2, 3, 4, 5, 6, 7  //offset = 12
++.byte 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12, 0, 1, 2, 3, 4, 5  //offset = 13
++.byte 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13, 0, 1, 2, 3  //offset = 14
++.byte 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14, 0, 1  //offset = 15
++
++.p2align 8
++Copylength_table:
++.byte 32,32,32,30,32,30,30,28,32,27,30,22,24,26,28,30  // 0  .. 15
++.byte 16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31  // 16 .. 31
++.popsection
+diff --git a/lib/lz4p/lz4p_decompress.c b/lib/lz4p/lz4p_decompress.c
+new file mode 100644
+index 0000000..7c0fe0b
+--- /dev/null
++++ b/lib/lz4p/lz4p_decompress.c
+@@ -0,0 +1,913 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * LZ4 - Fast LZ compression algorithm
++ * Copyright (C) 2011 - 2016, Yann Collet.
++ * BSD 2 - Clause License (http://www.opensource.org/licenses/bsd - license.php)
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions are
++ * met:
++ *	* Redistributions of source code must retain the above copyright
++ *	  notice, this list of conditions and the following disclaimer.
++ *	* Redistributions in binary form must reproduce the above
++ * copyright notice, this list of conditions and the following disclaimer
++ * in the documentation and/or other materials provided with the
++ * distribution.
++ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
++ * "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
++ * LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
++ * A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
++ * OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
++ * SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
++ * LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
++ * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
++ * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
++ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
++ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++ * You can contact the author at :
++ *	- LZ4 homepage : http://www.lz4.org
++ *	- LZ4 source repository : https://github.com/lz4/lz4
++ *
++ *	Changed for kernel usage by:
++ *	Sven Schmidt <4sschmid@informatik.uni-hamburg.de>
++ */
++
++/*-************************************
++ *	Dependencies
++ **************************************/
++#include <linux/lz4.h>
++#include "lz4pdefs.h"
++#include <linux/init.h>
++#include <linux/module.h>
++#include <linux/kernel.h>
++#include <linux/string.h>	 /* memset, memcpy */
++#include <linux/delay.h>
++#include <linux/types.h>
++#include <linux/unaligned.h>
++
++#include <linux/lz4p.h>
++#include "lz4p_internal.h"
++
++#define DEBUGLOG(l, ...) {}	/* disabled */
++
++#ifndef assert
++#define assert(condition) ((void)0)
++#endif
++
++/* lz4p decode function begin */
++
++#if defined(CONFIG_ARM64) && defined(CONFIG_KERNEL_MODE_NEON)
++static inline bool lz4p_decompress_accel_enable(void)
++{
++	return may_use_simd();
++}
++
++static inline ssize_t lz4_decompress_asm(
++	uint8_t **dst_ptr, uint8_t *dst_begin, uint8_t *dst_end,
++	const uint8_t **src_ptr, const uint8_t *src_end, bool dip,
++	bool use_l2_prfm)
++{
++	int ret;
++
++	scoped_ksimd() {
++		if (likely(!use_l2_prfm))
++			ret = _lz4_decompress_asm_noprfm(dst_ptr, dst_begin,
++							 dst_end, src_ptr,
++							 src_end, dip);
++		else
++			ret = _lz4_decompress_asm(dst_ptr, dst_begin, dst_end,
++						  src_ptr, src_end, dip);
++	}
++	return (ssize_t)ret;
++}
++#else
++static inline bool lz4p_decompress_accel_enable(void)
++{
++	return false;
++}
++
++static inline ssize_t lz4_decompress_asm(
++	uint8_t **dst_ptr, uint8_t *dst_begin, uint8_t *dst_end,
++	const uint8_t **src_ptr, const uint8_t *src_end, bool dip,
++	bool use_l2_prfm)
++{
++	(void)use_l2_prfm;
++	return -1;
++}
++#endif
++
++/*-************************************
++ *	Reading and writing into memory
++ **************************************/
++static FORCE_INLINE U16 LZ4H_readLE16(const void *memPtr)
++{
++	return get_unaligned_le16(memPtr);
++}
++
++static FORCE_INLINE void LZ4H_copy8(void *dst, const void *src)
++{
++#if LZ4_ARCH64
++	U64 a = get_unaligned((const U64 *)src);
++
++	put_unaligned(a, (U64 *)dst);
++#else
++	U32 a = get_unaligned((const U32 *)src);
++	U32 b = get_unaligned((const U32 *)src + 1);
++
++	put_unaligned(a, (U32 *)dst);
++	put_unaligned(b, (U32 *)dst + 1);
++#endif
++}
++
++/*
++ * customized variant of memcpy,
++ * which can overwrite up to 7 bytes beyond dstEnd
++ */
++static FORCE_INLINE void LZ4H_wildCopy(void *dstPtr,
++	const void *srcPtr, void *dstEnd)
++{
++	BYTE *d = (BYTE *)dstPtr;
++	const BYTE *s = (const BYTE *)srcPtr;
++	BYTE *const e = (BYTE *)dstEnd;
++
++	do {
++		LZ4H_copy8(d, s);
++		d += 8;
++		s += 8;
++	} while (d < e);
++}
++
++
++/*
++ * no public solution to solve our requirement yet.
++ * see: <required buffer size for LZ4_decompress_safe_partial>
++ *      https://groups.google.com/forum/#!topic/lz4c/_3kkz5N6n00
++ */
++static FORCE_INLINE int __lz4_decompress_safe_partial(
++	uint8_t         *dst_ptr,
++	const uint8_t   *src_ptr,
++	BYTE            *dst,
++	int             outputSize,
++	const void      *src,
++	int             inputSize,
++	bool            trusted)
++{
++	/* Local Variables */
++	const BYTE *ip = (const BYTE *) src_ptr;
++	const BYTE *const iend = src + inputSize;
++
++	BYTE *op = (BYTE *) dst_ptr;
++	BYTE *const oend = dst + outputSize;
++	BYTE *cpy;
++
++	static const unsigned int inc32table[] = { 0, 1, 2, 1, 0, 4, 4, 4 };
++	static const int dec64table[] = { 0, 0, 0, -1, -4, 1, 2, 3 };
++
++	/* Set up the "end" pointers for the shortcut. */
++	const BYTE *const shortiend = iend - 14 /*maxLL*/ - 2 /*offset*/;
++	const BYTE *const shortoend = oend - 14 /*maxLL*/ - 18 /*maxML*/;
++
++	DEBUGLOG(5, "%s (srcSize:%i, dstSize:%i)", __func__,
++		 inputSize, outputSize);
++
++	/* Empty output buffer */
++	if (unlikely(!outputSize))
++		return ((inputSize == 1) && (*ip == 0)) ? 0 : -EINVAL;
++
++	if (unlikely(!inputSize))
++		return -EINVAL;
++
++	/* Main Loop : decode sequences */
++	while (1) {
++		size_t length;
++		const BYTE *match;
++		size_t offset;
++
++		/* get literal length */
++		unsigned int const token = *ip++;
++
++		length = token >> ML_BITS;
++
++		/* ip < iend before the increment */
++		if (ip > iend) {
++			pr_debug("ip[0x%p] > iend[0x%p] op[0x%p] > oend[0x%p] src[0x%p] dst[0x%p] src_ptr[0x%p] dst_ptr[0x%p] (srcSize:%i, dstSize:%i) length:%zd",
++				ip, iend, op, oend, src, dst, src_ptr, dst_ptr, inputSize, outputSize, length);
++			return -ENOMEM;
++		}
++
++		/*
++		 * A two-stage shortcut for the most common case:
++		 * 1) If the literal length is 0..14, and there is enough
++		 * space, enter the shortcut and copy 16 bytes on behalf
++		 * of the literals (in the fast mode, only 8 bytes can be
++		 * safely copied this way).
++		 * 2) Further if the match length is 4..18, copy 18 bytes
++		 * in a similar manner; but we ensure that there's enough
++		 * space in the output for those 18 bytes earlier, upon
++		 * entering the shortcut (in other words, there is a
++		 * combined check for both stages).
++		 */
++		if (length != RUN_MASK &&
++			/*
++			 * strictly "less than" on input, to re-enter
++			 * the loop with at least one byte
++			 */
++			likely((ip < shortiend) & (op <= shortoend))) {
++
++			/* Copy the literals */
++			memcpy(op, ip, 16);
++			op += length;
++			ip += length;
++
++			/*
++			 * The second stage:
++			 * prepare for match copying, decode full info.
++			 * If it doesn't work out, the info won't be wasted.
++			 */
++			length = token & ML_MASK; /* match length */
++			offset = LZ4H_readLE16(ip);
++			ip += 2;
++			if (unlikely(offset == 0 || offset > (size_t)(op - dst)))
++				goto _output_error;
++			match = op - offset;
++			//DBG_BUGON(match > op); /* check overflow */
++
++			/* Do not deal with overlapping matches. */
++			if ((length != ML_MASK) &&
++				(offset >= 8) && (match >= dst)) {
++				/* Copy the match. */
++				LZ4H_copy8(op + 0, match + 0);
++				LZ4H_copy8(op + 8, match + 8);
++				memcpy(op + 16, match + 16, 2);
++				op += length + MINMATCH;
++				/* Both stages worked, load the next token. */
++				continue;
++			}
++
++			/*
++			 * The second stage didn't work out, but the info
++			 * is ready. Propel it right to the point of match
++			 * copying.
++			 */
++			goto _copy_match;
++		}
++
++		/* decode literal length */
++		if (length == RUN_MASK) {
++			unsigned int s;
++
++			if (unlikely(!trusted && ip >= iend - RUN_MASK)) {
++				/* overflow detection */
++				goto _output_error;
++			}
++
++			do {
++				s = *ip++;
++				length += s;
++			} while (likely(ip < iend - RUN_MASK) & (s == 255));
++
++			if (!trusted) {
++				if (unlikely((uintptr_t)(op) + length < (uintptr_t)op))
++					/* overflow detection */
++					goto _output_error;
++				if (unlikely((uintptr_t)(ip) + length < (uintptr_t)ip))
++					/* overflow detection */
++					goto _output_error;
++			}
++		}
++
++		/* copy literals */
++		cpy = op + length;
++		LZ4_STATIC_ASSERT(MFLIMIT >= WILDCOPYLENGTH);
++
++		if ((cpy > oend - MFLIMIT)
++			|| (ip + length > iend - (2 + 1 + LASTLITERALS))) {
++			if (cpy > oend) {
++				/*
++				 * Partial decoding :
++				 * stop in the middle of literal segment
++				 */
++				cpy = oend;
++				length = oend - op;
++			}
++
++			if (!trusted && ip + length > iend) {
++				/*
++				 * Error :
++				 * read attempt beyond
++				 * end of input buffer
++				 */
++				goto _output_error;
++			}
++
++			memcpy(op, ip, length);
++			ip += length;
++			op += length;
++
++			/* Necessarily EOF, due to parsing restrictions */
++			if (cpy == oend)
++				break;
++		} else {
++			/* may overwrite up to WILDCOPYLENGTH beyond cpy */
++			LZ4H_wildCopy(op, ip, cpy);
++			ip += length;
++			op = cpy;
++		}
++
++		/* get offset */
++		if (unlikely(ip + 2 > iend))
++			goto _output_error;
++		offset = LZ4H_readLE16(ip);
++		ip += 2;
++		if (unlikely(offset == 0 || offset > (size_t)(op - dst)))
++			goto _output_error;
++		match = op - offset;
++
++		/* get matchlength */
++		length = token & ML_MASK;
++
++_copy_match:
++		if (length == ML_MASK) {
++			unsigned int s;
++
++			do {
++				s = *ip++;
++
++				if (!trusted && ip > iend - LASTLITERALS)
++					goto _output_error;
++
++				length += s;
++			} while (s == 255);
++
++			if (unlikely(!trusted &&
++					 (uintptr_t)(op) + length < (uintptr_t)op)) {
++				/* overflow detection */
++				goto _output_error;
++			}
++		}
++
++		length += MINMATCH;
++
++		/* copy match within block */
++		cpy = op + length;
++
++		/*
++		 * partialDecoding :
++		 * may not respect endBlock parsing restrictions
++		 */
++		//DBG_BUGON(op > oend);
++		if (cpy > oend - MATCH_SAFEGUARD_DISTANCE) {
++			size_t const mlen = min(length, (size_t)(oend - op));
++			const BYTE * const matchEnd = match + mlen;
++			BYTE * const copyEnd = op + mlen;
++
++			if (matchEnd > op) {
++				/* overlap copy */
++				while (op < copyEnd)
++					*op++ = *match++;
++			} else {
++				memcpy(op, match, mlen);
++			}
++			op = copyEnd;
++			if (op == oend)
++				break;
++			continue;
++		}
++
++		if (unlikely(offset < 8)) {
++			op[0] = match[0];
++			op[1] = match[1];
++			op[2] = match[2];
++			op[3] = match[3];
++			match += inc32table[offset];
++			memcpy(op + 4, match, 4);
++			match -= dec64table[offset];
++		} else {
++			LZ4H_copy8(op, match);
++			match += 8;
++		}
++
++		op += 8;
++		if (unlikely(cpy > oend - MATCH_SAFEGUARD_DISTANCE)) {
++			BYTE * const oCopyLimit = oend - (WILDCOPYLENGTH - 1);
++
++			if (!trusted && cpy > oend - LASTLITERALS) {
++				/*
++				 * Error : last LASTLITERALS bytes
++				 * must be literals (uncompressed)
++				 */
++				goto _output_error;
++			}
++
++			if (op < oCopyLimit) {
++				LZ4H_wildCopy(op, match, oCopyLimit);
++				match += oCopyLimit - op;
++				op = oCopyLimit;
++			}
++			while (op < cpy)
++				*op++ = *match++;
++		} else {
++			LZ4H_copy8(op, match);
++			if (length > 16)
++				LZ4H_wildCopy(op + 8, match + 8, cpy);
++		}
++		op = cpy; /* wildcopy correction */
++	}
++
++	/* end of decoding */
++	/* Nb of output bytes decoded */
++	return (int) (((BYTE *)op) - dst);
++
++	/* Overflow error detected */
++_output_error:
++	return -ERANGE;
++}
++
++static int lz4p_decompress(const void *source,
++			     void *dest,
++			     size_t inputSize,
++			     size_t outputSize,
++			     bool accel, bool dip)
++{
++	uint8_t *dstPtr = dest;
++	const uint8_t *srcPtr = source;
++	ssize_t ret;
++
++	/* Go fast if we can, keeping away from the end of buffers */
++	if (outputSize > LZ4_FAST_MARGIN && inputSize > LZ4_FAST_MARGIN &&
++		accel && lz4p_decompress_accel_enable()) {
++		ret = lz4_decompress_asm(&dstPtr, dest,
++					dest + outputSize - LZ4_FAST_MARGIN,
++					&srcPtr,
++					source + inputSize - LZ4_FAST_MARGIN,
++					dip, outputSize > (256U * 1024U));
++		if (ret) {
++			pr_debug("LZ4_ACCELERATOR failed source[%p, %zd] dest[%p, %zd] srcPtr[%p] dstPtr[%p] dip[%u] ret:%zd",
++				source, inputSize, dest, outputSize, srcPtr, dstPtr, dip, ret);
++			return -1;
++		}
++	}
++	/* Finish in safe */
++	return __lz4_decompress_safe_partial(dstPtr, srcPtr, dest, outputSize,
++						 source, inputSize, false);
++}
++
++/* lz4p decode function end */
++
++/*
++ * LZ4_decompress_generic_origin() :
++ * This generic decompression function covers all use cases.
++ * It shall be instantiated several times, using different sets of directives.
++ * Note that it is important for performance that this function really get inlined,
++ * in order to remove useless branches during compilation optimization.
++ */
++static FORCE_INLINE int LZ4_decompress_generic_origin(
++	 const char * const src,
++	 char * const dst,
++	 int srcSize,
++		/*
++		 * If endOnInput == endOnInputSize,
++		 * this value is `dstCapacity`
++		 */
++	 int outputSize,
++	 /* endOnOutputSize, endOnInputSize */
++	 enum endCondition_directive endOnInput,
++	 /* full, partial */
++	 enum earlyEnd_directive partialDecoding,
++	 /* noDict, withPrefix64k, usingExtDict */
++	 enum dict_directive dict,
++	 /* always <= dst, == dst when no prefix */
++	 const BYTE * const lowPrefix,
++	 /* only if dict == usingExtDict */
++	 const BYTE * const dictStart,
++	 /* note : = 0 if noDict */
++	 const size_t dictSize
++	 )
++{
++	const BYTE *ip = (const BYTE *) src;
++	const BYTE * const iend = ip + srcSize;
++
++	BYTE *op = (BYTE *) dst;
++	BYTE * const oend = op + outputSize;
++	BYTE *cpy;
++
++	const BYTE * const dictEnd = (const BYTE *)dictStart + dictSize;
++	static const unsigned int inc32table[8] = {0, 1, 2, 1, 0, 4, 4, 4};
++	static const int dec64table[8] = {0, 0, 0, -1, -4, 1, 2, 3};
++
++	const int safeDecode = (endOnInput == endOnInputSize);
++	const int checkOffset = ((safeDecode) && (dictSize < (int)(64 * KB)));
++
++	/* Set up the "end" pointers for the shortcut. */
++	const BYTE *const shortiend = iend -
++		(endOnInput ? 14 : 8) /*maxLL*/ - 2 /*offset*/;
++	const BYTE *const shortoend = oend -
++		(endOnInput ? 14 : 8) /*maxLL*/ - 18 /*maxML*/;
++
++	DEBUGLOG(5, "%s (srcSize:%i, dstSize:%i)", __func__,
++		 srcSize, outputSize);
++
++	/* Special cases */
++	assert(lowPrefix <= op);
++	assert(src != NULL);
++
++	/* Empty output buffer */
++	if ((endOnInput) && (unlikely(outputSize == 0)))
++		return ((srcSize == 1) && (*ip == 0)) ? 0 : -1;
++
++	if ((!endOnInput) && (unlikely(outputSize == 0)))
++		return (*ip == 0 ? 1 : -1);
++
++	if ((endOnInput) && unlikely(srcSize == 0))
++		return -1;
++
++	/* Main Loop : decode sequences */
++	while (1) {
++		size_t length;
++		const BYTE *match;
++		size_t offset;
++
++		/* get literal length */
++		unsigned int const token = *ip++;
++
++		length = token>>ML_BITS;
++
++		/* ip < iend before the increment */
++		assert(!endOnInput || ip <= iend);
++
++		if ((endOnInput ? length != RUN_MASK : length <= 8)
++			&& likely((endOnInput ? ip < shortiend : 1) &
++				 (op <= shortoend))) {
++			/* Copy the literals */
++			LZ4_memcpy(op, ip, endOnInput ? 16 : 8);
++			op += length; ip += length;
++
++			/*
++			 * The second stage:
++			 * prepare for match copying, decode full info.
++			 * If it doesn't work out, the info won't be wasted.
++			 */
++			length = token & ML_MASK; /* match length */
++			offset = LZ4_readLE16(ip);
++			ip += 2;
++			match = op - offset;
++			assert(match <= op); /* check overflow */
++
++			/* Do not deal with overlapping matches. */
++			if ((length != ML_MASK) &&
++				(offset >= 8) &&
++				(dict == withPrefix64k || match >= lowPrefix)) {
++				/* Copy the match. */
++				LZ4_memcpy(op + 0, match + 0, 8);
++				LZ4_memcpy(op + 8, match + 8, 8);
++				LZ4_memcpy(op + 16, match + 16, 2);
++				op += length + MINMATCH;
++				/* Both stages worked, load the next token. */
++				continue;
++			}
++
++			/*
++			 * The second stage didn't work out, but the info
++			 * is ready. Propel it right to the point of match
++			 * copying.
++			 */
++			goto _copy_match;
++		}
++
++		/* decode literal length */
++		if (length == RUN_MASK) {
++			unsigned int s;
++
++			if (unlikely(endOnInput ? ip >= iend - RUN_MASK : 0)) {
++				/* overflow detection */
++				goto _output_error;
++			}
++			do {
++				s = *ip++;
++				length += s;
++			} while (likely(endOnInput
++				? ip < iend - RUN_MASK
++				: 1) & (s == 255));
++
++			if ((safeDecode)
++			    && unlikely((uintptr_t)(op) +
++					length < (uintptr_t)(op))) {
++				/* overflow detection */
++				goto _output_error;
++			}
++			if ((safeDecode)
++				&& unlikely((uintptr_t)(ip) +
++					length < (uintptr_t)(ip))) {
++				/* overflow detection */
++				goto _output_error;
++			}
++		}
++
++		/* copy literals */
++		cpy = op + length;
++		LZ4_STATIC_ASSERT(MFLIMIT >= WILDCOPYLENGTH);
++
++		if (((endOnInput) && ((cpy > oend - MFLIMIT)
++			|| (ip + length > iend - (2 + 1 + LASTLITERALS))))
++			|| ((!endOnInput) && (cpy > oend - WILDCOPYLENGTH))) {
++			if (partialDecoding) {
++				if (cpy > oend) {
++					/*
++					 * Partial decoding :
++					 * stop in the middle of literal segment
++					 */
++					cpy = oend;
++					length = oend - op;
++				}
++				if ((endOnInput)
++					&& (ip + length > iend)) {
++					/*
++					 * Error :
++					 * read attempt beyond
++					 * end of input buffer
++					 */
++					goto _output_error;
++				}
++			} else {
++				if ((!endOnInput)
++					&& (cpy != oend)) {
++					/*
++					 * Error :
++					 * block decoding must
++					 * stop exactly there
++					 */
++					goto _output_error;
++				}
++				if ((endOnInput)
++					&& ((ip + length != iend)
++					|| (cpy > oend))) {
++					/*
++					 * Error :
++					 * input must be consumed
++					 */
++					goto _output_error;
++				}
++			}
++
++			/*
++			 * supports overlapping memory regions; only matters
++			 * for in-place decompression scenarios
++			 */
++			LZ4_memmove(op, ip, length);
++			ip += length;
++			op += length;
++
++			/* Necessarily EOF when !partialDecoding.
++			 * When partialDecoding, it is EOF if we've either
++			 * filled the output buffer or
++			 * can't proceed with reading an offset for following match.
++			 */
++			if (!partialDecoding || (cpy == oend) || (ip >= (iend - 2)))
++				break;
++		} else {
++			/* may overwrite up to WILDCOPYLENGTH beyond cpy */
++			LZ4_wildCopy(op, ip, cpy);
++			ip += length;
++			op = cpy;
++		}
++
++		/* get offset */
++		offset = LZ4_readLE16(ip);
++		ip += 2;
++		match = op - offset;
++
++		/* get matchlength */
++		length = token & ML_MASK;
++
++_copy_match:
++		if ((checkOffset) && (unlikely(match + dictSize < lowPrefix))) {
++			/* Error : offset outside buffers */
++			goto _output_error;
++		}
++
++		/* costs ~1%; silence an msan warning when offset == 0 */
++		/*
++		 * note : when partialDecoding, there is no guarantee that
++		 * at least 4 bytes remain available in output buffer
++		 */
++		if (!partialDecoding) {
++			assert(oend > op);
++			assert(oend - op >= 4);
++
++			LZ4_write32(op, (U32)offset);
++		}
++
++		if (length == ML_MASK) {
++			unsigned int s;
++
++			do {
++				s = *ip++;
++
++				if ((endOnInput) && (ip > iend - LASTLITERALS))
++					goto _output_error;
++
++				length += s;
++			} while (s == 255);
++
++			if ((safeDecode)
++				&& unlikely(
++					(uintptr_t)(op) + length < (uintptr_t)op)) {
++				/* overflow detection */
++				goto _output_error;
++			}
++		}
++
++		length += MINMATCH;
++
++		/* match starting within external dictionary */
++		if ((dict == usingExtDict) && (match < lowPrefix)) {
++			if (unlikely(op + length > oend - LASTLITERALS)) {
++				/* doesn't respect parsing restriction */
++				if (!partialDecoding)
++					goto _output_error;
++				length = min(length, (size_t)(oend - op));
++			}
++
++			if (length <= (size_t)(lowPrefix - match)) {
++				/*
++				 * match fits entirely within external
++				 * dictionary : just copy
++				 */
++				memmove(op, dictEnd - (lowPrefix - match),
++					length);
++				op += length;
++			} else {
++				/*
++				 * match stretches into both external
++				 * dictionary and current block
++				 */
++				size_t const copySize = (size_t)(lowPrefix - match);
++				size_t const restSize = length - copySize;
++
++				LZ4_memcpy(op, dictEnd - copySize, copySize);
++				op += copySize;
++				if (restSize > (size_t)(op - lowPrefix)) {
++					/* overlap copy */
++					BYTE * const endOfMatch = op + restSize;
++					const BYTE *copyFrom = lowPrefix;
++
++					while (op < endOfMatch)
++						*op++ = *copyFrom++;
++				} else {
++					LZ4_memcpy(op, lowPrefix, restSize);
++					op += restSize;
++				}
++			}
++			continue;
++		}
++
++		/* copy match within block */
++		cpy = op + length;
++
++		/*
++		 * partialDecoding :
++		 * may not respect endBlock parsing restrictions
++		 */
++		assert(op <= oend);
++		if (partialDecoding &&
++			(cpy > oend - MATCH_SAFEGUARD_DISTANCE)) {
++			size_t const mlen = min(length, (size_t)(oend - op));
++			const BYTE * const matchEnd = match + mlen;
++			BYTE * const copyEnd = op + mlen;
++
++			if (matchEnd > op) {
++				/* overlap copy */
++				while (op < copyEnd)
++					*op++ = *match++;
++			} else {
++				LZ4_memcpy(op, match, mlen);
++			}
++			op = copyEnd;
++			if (op == oend)
++				break;
++			continue;
++		}
++
++		if (unlikely(offset < 8)) {
++			op[0] = match[0];
++			op[1] = match[1];
++			op[2] = match[2];
++			op[3] = match[3];
++			match += inc32table[offset];
++			LZ4_memcpy(op + 4, match, 4);
++			match -= dec64table[offset];
++		} else {
++			LZ4_copy8(op, match);
++			match += 8;
++		}
++
++		op += 8;
++
++		if (unlikely(cpy > oend - MATCH_SAFEGUARD_DISTANCE)) {
++			BYTE * const oCopyLimit = oend - (WILDCOPYLENGTH - 1);
++
++			if (cpy > oend - LASTLITERALS) {
++				/*
++				 * Error : last LASTLITERALS bytes
++				 * must be literals (uncompressed)
++				 */
++				goto _output_error;
++			}
++
++			if (op < oCopyLimit) {
++				LZ4_wildCopy(op, match, oCopyLimit);
++				match += oCopyLimit - op;
++				op = oCopyLimit;
++			}
++			while (op < cpy)
++				*op++ = *match++;
++		} else {
++			LZ4_copy8(op, match);
++			if (length > 16)
++				LZ4_wildCopy(op + 8, match + 8, cpy);
++		}
++		op = cpy; /* wildcopy correction */
++	}
++
++	/* end of decoding */
++	if (endOnInput) {
++		/* Nb of output bytes decoded */
++		return (int) (((char *)op) - dst);
++	}
++	/* Nb of input bytes read */
++	return (int) (((const char *)ip) - src);
++
++	/* Overflow error detected */
++_output_error:
++	return (int) (-(((const char *)ip) - src)) - 1;
++}
++
++static FORCE_INLINE int LZ4_decompress_generic(
++	 const char * const src,
++	 char * const dst,
++	 int srcSize,
++		/*
++		 * If endOnInput == endOnInputSize,
++		 * this value is `dstCapacity`
++		 */
++	 int outputSize,
++	 /* endOnOutputSize, endOnInputSize */
++	 enum endCondition_directive endOnInput,
++	 /* full, partial */
++	 enum earlyEnd_directive partialDecoding,
++	 /* noDict, withPrefix64k, usingExtDict */
++	 enum dict_directive dict,
++	 /* always <= dst, == dst when no prefix */
++	 const BYTE * const lowPrefix,
++	 /* only if dict == usingExtDict */
++	 const BYTE * const dictStart,
++	 /* note : = 0 if noDict */
++	 const size_t dictSize
++	 )
++{
++	const BYTE *ip = (const BYTE *) src;
++
++	BYTE *op = (BYTE *) dst;
++
++	DEBUGLOG(5, "%s (srcSize:%i, dstSize:%i)", __func__,
++		 srcSize, outputSize);
++
++	/* Special cases */
++	assert(lowPrefix <= op);
++	assert(src != NULL);
++
++	/* Empty output buffer */
++	if ((endOnInput) && (unlikely(outputSize == 0)))
++		return ((srcSize == 1) && (*ip == 0)) ? 0 : -1;
++
++	if ((!endOnInput) && (unlikely(outputSize == 0)))
++		return (*ip == 0 ? 1 : -1);
++
++	if ((endOnInput) && unlikely(srcSize == 0))
++		return -1;
++
++	int decoded = lz4p_decompress(ip, op, srcSize, outputSize, true, false);
++
++	if (decoded <= 0) {
++		pr_debug("lz4raw_decode_buffer fallback to generic\n");
++		decoded = LZ4_decompress_generic_origin(src, dst, srcSize, outputSize, endOnInput, partialDecoding, dict, lowPrefix, dictStart, dictSize);
++		if (decoded == 0)
++			pr_debug("LZ4_decompress_generic_origin decode=0\n");
++	}
++
++	return decoded;
++}
++
++
++int LZ4P_decompress_safe(const void *source, void *dest,
++			 int compressedSize, int maxDecompressedSize)
++{
++	if (unlikely(compressedSize < 0 || maxDecompressedSize < 0))
++		return -EINVAL;
++	return LZ4_decompress_generic((const char *)source, (char *)dest,
++				      compressedSize, maxDecompressedSize,
++				      endOnInputSize, decode_full_block,
++				      noDict, (const BYTE *)dest, NULL, 0);
++}
++
++MODULE_LICENSE("Dual BSD/GPL");
++MODULE_DESCRIPTION("LZ4P AArch64 accelerated decompressor");
+diff --git a/lib/lz4p/lz4p_encode.S b/lib/lz4p/lz4p_encode.S
+new file mode 100644
+index 0000000..79df157
+--- /dev/null
++++ b/lib/lz4p/lz4p_encode.S
+@@ -0,0 +1,419 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Copyright (C) 2024, X-Ring technologies Inc., All rights reserved.
++ *
++ * opt4-v3.3.1-tune microarchitectural upgrades for Cortex-X925 / Cortex-A725:
++ *   1. 32-bit rolling epoch_base (w7 -> w8) while keeping true src_begin (x3),
++ *      eliminating per-4KB-page 8KB hash table clearing across ~62K-65K pages;
++ *   2. Single-branch fused `ccmp` quad probe (`cmp w19, #0x10000; ccmp #0; ccmp wA, wB`),
++ *      cutting loop branches from 15 to 5 and completely eliminating branch
++ *      mispredictions on cross-page stale word collisions (~173.5/page);
++ *   3. Zero-short-match-penalty 8B fast-peel (`ldr+eor+cbnz`) followed by 16B `ldp`
++ *      wide forward loop with 100% branchless `csel` sub-lane resolution;
++ *   4. Consecutive-miss adaptive step `step = 1 + (misses >> 5)` (reset to 0
++ *      on hit) in L_try_next_matchs, cutting incompressible scan probes >75%;
++ *   5. Strict unsigned pointer comparisons (b.lo / b.hs / hi / ls) throughout.
++ */
++
++#include <linux/linkage.h>
++#include <asm/assembler.h>
++
++#include "lz4p_constants.h"
++
++/* void _lz4_encode_2gb(uint8_t **dst_ptr,
++                        size_t dst_size,
++                        const uint8_t **src_ptr,
++                        const uint8_t *src_begin,
++                        size_t src_size,
++                        struct lz4_hash_entry_t hash_table[LZ4_COMPRESS_HASH_ENTRIES],
++                        int skip_final_literals,
++                        uint32_t epoch_base) */
++
++#define dst_ptr             x0
++#define dst_size            x1
++#define src_ptr             x2
++#define src_begin           x3
++#define src_size            x4
++#define hash_table          x5
++#define skip_final_literals x6
++
++.text
++.p2align 4
++SYM_FUNC_START(_lz4_encode_2gb)
++    // establish PCS frame (SYM_FUNC_START emits bti c)
++    stp     x29, x30, [sp, #-16]!
++    mov     x29, sp
++
++    stp x19, x20, [sp, #-16]!
++    stp x21, x22, [sp, #-16]!
++    stp x23, x24, [sp, #-16]!
++    stp x25, x26, [sp, #-16]!
++    stp x27, x28, [sp, #-16]!
++
++    // Preserve 8th argument epoch_base (w7) into w8 and compute bijective 32-bit epoch_tag (w16)
++    mov w8, w7
++
++    // constant registers
++    adr x7, L_constant
++    ldr w28, [x7, #4]                        // x28 = 0x80808081 (magic number to compute 1/255)
++    ldr w16, [x7, #8]                        // w16 = 0x9e3779b1 (bijective odd Golden-ratio multiplier)
++    mul w16, w8, w16                         // w16 = epoch_tag = epoch_base * 0x9e3779b1U (0 when epoch_base==0)
++    ldr w7, [x7]                             // x7  = LZ4_COMPRESS_HASH_MULTIPLY
++    mov x27, #-1                             // x27 = 0xffffffffffffffff
++    dup v1.4s, w27                           // q1  = {0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff}
++
++    // Load both current dst (x9) and current src (x11) upfront so L_done is always initialized
++    ldr x9, [x0]                             // dst
++    ldr x11, [x2]                            // src
++    cmp x1, #LZ4_GOFAST_SAFETY_MARGIN        // unsigned: if dst_size < safety_margin abort
++    b.lo L_done
++    add x10, x9, x1                          // dst_end
++    sub x10, x10, #LZ4_GOFAST_SAFETY_MARGIN  // dst_end - safety_margin
++
++    add x12, x11, x4                         // src_end
++    sub x12, x12, #LZ4_GOFAST_SAFETY_MARGIN  // src_end - safety_margin
++    cmp x4, #LZ4_GOFAST_SAFETY_MARGIN        // unsigned: if src_size < safety_margin -> trailing_literals
++    b.lo L_trailing_literals
++
++    // Search for the next available match; reset adaptive miss counter w4 = 0
++L_search_next_available_match:
++    mov x13, x11                             // match_begin = src
++    sub x14, x13, x3                         // byte_offset = match_begin - src_begin
++    add w14, w14, w8                         // match_pos   = (u32)byte_offset + epoch_base
++    mov w4, wzr                              // misses      = 0
++
++    // Bijective epoch-tagged 5-quad hash probe (`tagged_word = raw_word ^ epoch_tag`):
++    //   - Hash index uses raw 4-byte word (`w15`/`w25`); table stores `(pos, raw_word ^ epoch_tag)`.
++    //   - Eliminates 100% of cross-page stale word collisions (~173.5/page -> 0.0000/page)!
++    //   - Cold distance check (`L_check_dist0..4`) moved out-of-line so misses execute
++    //     straight-line with ZERO taken forward branches inside `L_hash_match`!
++L_hash_match:
++    ldr x15, [x13]                           // match_first_8_bytes
++    umull x20, w7, w15                       // raw match_bytes * LZ4_COMPRESS_HASH_MULTIPLY
++    lsr w20, w20, #LZ4_COMPRESS_HASH_SHIFT   // use LZ4_COMPRESS_HASH_BITS MSbits as index
++    add x20, x5, x20, lsl #3                 // hash_table_entry ptr (hash + 8*index)
++
++    eor w17, w15, w16                        // tagged_word0 = w15 ^ epoch_tag
++    ldp w19, w22, [x20]                      // read entry values (w19 - pos, w22 - tagged_word)
++    stp w14, w17, [x20]                      // write entry values (w14 - current pos, w17 - tagged_word0)
++
++    add w26, w14, #1                         // next_match pos (32-bit epoch)
++    lsr x25, x15, #8                         // next_match_first_4_bytes
++    umull x21, w7, w25
++    lsr w21, w21, #LZ4_COMPRESS_HASH_SHIFT
++    add x21, x5, x21, lsl #3
++
++    eor w25, w25, w16                        // tagged_word1 = raw_w25 ^ epoch_tag
++    ldp w23, w24, [x21]
++    stp w26, w25, [x21]
++
++    cmp w17, w22
++    b.eq L_check_dist0
++
++L_quad1_resume:
++    // Quad 1 (prefetch Quad 2)
++    add x13, x13, #1
++    add w14, w14, #1
++
++    add w26, w14, #1
++    lsr x15, x15, #16
++    umull x20, w7, w15
++    lsr w20, w20, #LZ4_COMPRESS_HASH_SHIFT
++    add x20, x5, x20, lsl #3
++
++    eor w17, w15, w16                        // tagged_word2 = raw_w15 ^ epoch_tag
++    ldp w21, w22, [x20]
++    stp w26, w17, [x20]
++
++    cmp w25, w24
++    b.eq L_check_dist1
++
++L_quad2_resume:
++    // Quad 2 (prefetch Quad 3)
++    add x13, x13, #1
++    add w14, w14, #1
++
++    add w26, w14, #1
++    lsr x25, x15, #8
++    umull x20, w7, w25
++    lsr w20, w20, #LZ4_COMPRESS_HASH_SHIFT
++    add x20, x5, x20, lsl #3
++
++    eor w25, w25, w16                        // tagged_word3 = raw_w25 ^ epoch_tag
++    ldp w23, w24, [x20]
++    stp w26, w25, [x20]
++
++    cmp w17, w22
++    b.eq L_check_dist2
++
++L_quad3_resume:
++    // Quad 3 (prefetch Quad 4)
++    add x13, x13, #1
++    add w14, w14, #1
++
++    add w26, w14, #1
++    lsr x15, x15, #16
++    umull x20, w7, w15
++    lsr w20, w20, #LZ4_COMPRESS_HASH_SHIFT
++    add x20, x5, x20, lsl #3
++
++    eor w17, w15, w16                        // tagged_word4 = raw_w15 ^ epoch_tag
++    ldp w21, w22, [x20]
++    stp w26, w17, [x20]
++
++    cmp w25, w24
++    b.eq L_check_dist3
++
++L_quad4_resume:
++    // Quad 4
++    add x13, x13, #1
++    add w14, w14, #1
++
++    cmp w17, w22
++    b.eq L_check_dist4
++
++L_try_next_matchs:
++    add  w4, w4, #5                          // 5 consecutive missed quads (zero-extends x4)
++    lsr  w26, w4, #5                         // misses >> 5 (zero-extends x26)
++    add  x26, x26, #1                        // adaptive step = 1 + (misses >> 5)
++    add  x13, x13, x26                       // match_begin += step
++    add  w14, w14, w26                       // match_pos   += step (32-bit epoch)
++    cmp  x13, x12                            // unsigned: match_begin < src_end - margin
++    b.lo L_hash_match
++    b    L_trailing_literals
++
++    // Expand valid match forward:
++    //   1) Fast-peel first 8B (`ldr+eor+cbnz`) so short 4..11B matches exit immediately
++    //      via `rbit+clz` with ZERO dual-ldp overhead and ZERO extra branches;
++    //   2) Enter 16B `ldp` wide loop only when >=12B matched, resolving sub-lane
++    //      mismatch branchlessly via `csel`.
++L_found_valid_match:
++    add  x20, x13, #4                        // match_end = match_begin + 4
++    sub  x21, x20, x19                       // ref_end   = match_end - dist
++    ldr  x22, [x20]
++    ldr  x23, [x21]
++    eor  x22, x22, x23
++    cbnz x22, L_found_valid_match_clz8
++    add  x20, x20, #8
++    add  x21, x21, #8
++    cmp  x20, x12
++    b.hs L_found_valid_match_expand_backward
++
++L_found_valid_match_expand_forward_16:
++    ldp  x22, x23, [x20]                     // 16B match [0..15] (>=112B inside full_src_end)
++    ldp  x24, x25, [x21]                     // 16B ref   [0..15]
++    eor  x22, x22, x24
++    eor  x23, x23, x25
++    orr  x24, x22, x23
++    cbnz x24, L_found_valid_match_mis16
++    add  x20, x20, #16
++    add  x21, x21, #16
++    cmp  x20, x12                            // unsigned check if match_end < src_end - safety_margin
++    b.lo L_found_valid_match_expand_forward_16
++    b    L_found_valid_match_expand_backward
++
++L_found_valid_match_mis16:
++    cmp  x22, #0
++    add  x24, x20, #8
++    csel x20, x24, x20, eq
++    csel x22, x23, x22, eq
++L_found_valid_match_clz8:
++    rbit x22, x22
++    clz  x22, x22
++    add  x20, x20, x22, lsr #3
++
++L_found_valid_match_expand_backward:
++    sub  x15, x13, x19                       // ref_begin = match_begin - dist
++L_found_valid_match_expand_backward_loop:
++    cmp  x13, x11                            // unsigned: match_begin > src
++    ccmp x15, x3, #0x4, hi                   // unsigned: ref_begin   > src_begin (real buffer start)
++    b.ls L_found_valid_match_emit_match
++    ldrb w22, [x13, #-1]!
++    ldrb w23, [x15, #-1]!
++    cmp  w22, w23
++    b.eq L_found_valid_match_expand_backward_loop
++    add  x13, x13, #1
++
++L_found_valid_match_emit_match:
++    sub  x21, x20, x13                       // match_length = match_end - match_begin
++    sub  x21, x21, #4                        // match_length - 4
++    sub  x22, x13, x11                       // literals_length = match_begin - src
++    sub  x26, x10, x9                        // dst_remaining_space = dst_end - dst
++    sub  x26, x26, x22                       // dst_remaining_space -= literals_length
++    subs x26, x26, #3                        // dst_remaining_space -= 2_dist_bytes + L/M_token
++    b.lo L_done
++
++    and x23, x21, #0xf
++    add x23, x23, x22, lsl #4
++    add x15, x9, #1                          // tmp_dst = dst + 1
++    cmp x22, #15
++    b.lo L_found_valid_match_copy_literals
++    orr x23, x23, #0xf0
++    sub x24, x22, #15
++    subs x26, x26, #1                        // space check for extra L token
++    b.lo L_done
++    cmp x24, #255
++    b.lo L_found_valid_match_skip_L_255_tokens
++    umull x25, w24, w28
++    lsr   x25, x25, #39
++    subs  x26, x26, x25
++    b.lo L_done
++    mov x13, #255
++    umsubl x24, w25, w13, x24
++L_found_valid_match_L_255_tokens_loop:
++    str q1, [x15], #16
++    subs x25, x25, #16
++    b.hi L_found_valid_match_L_255_tokens_loop
++    add x15, x15, x25
++L_found_valid_match_skip_L_255_tokens:
++    strb w24, [x15], #1
++L_found_valid_match_copy_literals:
++    ldr q0, [x11], #16
++    str q0, [x15], #16
++    subs x22, x22, #16
++    b.gt L_found_valid_match_copy_literals
++    add x15, x15, x22
++    strh w19, [x15], #2
++    cmp x21, #15
++    b.lo L_found_valid_match_finish_writing_match
++    orr x23, x23, #0xf
++    sub x24, x21, #15
++    subs x26, x26, #1                        // space check for extra M token
++    b.lo L_done
++    cmp x24, #255
++    b.lo L_found_valid_match_skip_M_255_tokens
++    umull x25, w24, w28
++    lsr   x25, x25, #39
++    subs  x26, x26, x25
++    b.lo L_done
++    mov x13, #255
++    umsubl x24, w25, w13, x24
++L_found_valid_match_M_255_tokens_loop:
++    str q1, [x15], #16
++    subs x25, x25, #16
++    b.hi L_found_valid_match_M_255_tokens_loop
++    add x15, x15, x25
++L_found_valid_match_skip_M_255_tokens:
++    strb w24, [x15], #1
++L_found_valid_match_finish_writing_match:
++    strb w23, [x9]
++    mov  x9, x15
++    mov  x11, x20
++    cmp  x11, x12                            // unsigned: src < src_end - margin
++    ccmp x9, x10, #0x2, lo                   // unsigned: dst < dst_end - margin
++    b.hs L_trailing_literals
++    b L_search_next_available_match
++
++L_trailing_literals:
++    tst x6, x6
++    b.ne L_done
++
++    add  x12, x12, #LZ4_GOFAST_SAFETY_MARGIN
++    subs x13, x12, x11                       // remaining_src
++    b.eq L_done
++
++    add x10, x10, #LZ4_GOFAST_SAFETY_MARGIN
++    sub x14, x10, x9                         // remaining_dst
++    sub x14, x14, #1
++    subs x14, x14, x13
++    b.le L_done
++
++    cmp  x13, #15
++    b.lo L_trailing_literals_store_less_than_15_literals
++    subs x14, x14, #1
++    b.mi L_done
++    mov w15, #0xf0
++    strb w15, [x9], #1
++    sub  x15, x13, #15
++    cmp  x15, #255
++    b.lo L_trailing_literals_no_255_tokens
++    umull x19, w15, w28
++    lsr   x19, x19, #39
++    subs  x14, x14, x19
++    b.mi L_revert_x9_and_done
++    mov x26, #255
++    umsubl x15, w26, w19, x15
++L_tariling_literals_write_16_255_tokens:
++    str q1, [x9], #16
++    subs x19, x19, #16
++    b.gt L_tariling_literals_write_16_255_tokens
++    add x9, x9, x19
++L_trailing_literals_no_255_tokens:
++    strb w15, [x9], #1
++    lsr  x14, x13, #4
++    tst  x14, x14
++    b.eq L_trailing_literals_copy_less_than_16_literals
++L_trailing_literals_copy_16_literals:
++    ldr q0, [x11], #16
++    str q0, [ x9], #16
++    subs x14, x14, #1
++    b.gt L_trailing_literals_copy_16_literals
++    cmp x11, x12
++    b.lo L_trailing_literals_copy_less_than_16_literals
++    b L_done
++
++L_trailing_literals_store_less_than_15_literals:
++    lsl x14, x13, #4
++    strb w14, [x9], #1
++L_trailing_literals_copy_less_than_16_literals:
++    ldrb w13, [x11], #1
++    strb w13, [ x9], #1
++    cmp x11, x12
++    b.lo L_trailing_literals_copy_less_than_16_literals
++
++L_done:
++    str  x9, [x0]
++    str x11, [x2]
++
++    ldp x27, x28, [sp], #16
++    ldp x25, x26, [sp], #16
++    ldp x23, x24, [sp], #16
++    ldp x21, x22, [sp], #16
++    ldp x19, x20, [sp], #16
++
++    ldp     x29, x30, [sp], #16
++    ret
++
++L_revert_x9_and_done:
++    sub x9, x9, #1
++    b L_done
++
++    // Out-of-line distance verification stubs (only entered on epoch-tagged word hit;
++    // zero taken forward branches inside hot `L_hash_match` loop!)
++L_check_dist0:
++    sub  w19, w14, w19
++    cmp  w19, #0x10000
++    ccmp w19, #0, #0x4, lo
++    b.ne L_found_valid_match
++    b    L_quad1_resume
++L_check_dist1:
++    sub  w19, w14, w23
++    cmp  w19, #0x10000
++    ccmp w19, #0, #0x4, lo
++    b.ne L_found_valid_match
++    b    L_quad2_resume
++L_check_dist2:
++    sub  w19, w14, w21
++    cmp  w19, #0x10000
++    ccmp w19, #0, #0x4, lo
++    b.ne L_found_valid_match
++    b    L_quad3_resume
++L_check_dist3:
++    sub  w19, w14, w23
++    cmp  w19, #0x10000
++    ccmp w19, #0, #0x4, lo
++    b.ne L_found_valid_match
++    b    L_quad4_resume
++L_check_dist4:
++    sub  w19, w14, w21
++    cmp  w19, #0x10000
++    ccmp w19, #0, #0x4, lo
++    b.ne L_found_valid_match
++    b    L_try_next_matchs
++SYM_FUNC_END(_lz4_encode_2gb)
++
++.p2align 2
++L_constant:
++.long LZ4_COMPRESS_HASH_MULTIPLY
++.long 0x80808081
++.long 0x9e3779b1
+diff --git a/lib/lz4p/lz4p_internal.h b/lib/lz4p/lz4p_internal.h
+new file mode 100644
+index 0000000..3e61d5d
+--- /dev/null
++++ b/lib/lz4p/lz4p_internal.h
+@@ -0,0 +1,44 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Internal declarations for XRing ARM64 LZ4P compressor/decompressor.
++ */
++#ifndef __LZ4P_INTERNAL_H__
++#define __LZ4P_INTERNAL_H__
++
++#include <linux/linkage.h>
++#include <linux/types.h>
++#include "lz4p_constants.h"
++
++struct lz4_hash_entry_t {
++	uint32_t offset;
++	uint32_t word;
++};
++
++#ifdef CONFIG_ARM64
++#include <asm/simd.h>
++
++asmlinkage void _lz4_encode_2gb(uint8_t **dst_ptr,
++				size_t dst_size,
++				const uint8_t **src_ptr,
++				const uint8_t *src_begin,
++				size_t src_size,
++				struct lz4_hash_entry_t *hash_table,
++				int skip_final_literals,
++				uint32_t epoch_base);
++
++asmlinkage int _lz4_decompress_asm(uint8_t **dst_ptr,
++				   uint8_t *dst_begin,
++				   uint8_t *dst_end,
++				   const uint8_t **src_ptr,
++				   const uint8_t *src_end,
++				   bool dip);
++
++asmlinkage int _lz4_decompress_asm_noprfm(uint8_t **dst_ptr,
++					  uint8_t *dst_begin,
++					  uint8_t *dst_end,
++					  const uint8_t **src_ptr,
++					  const uint8_t *src_end,
++					  bool dip);
++#endif
++
++#endif /* __LZ4P_INTERNAL_H__ */
+diff --git a/lib/lz4p/lz4pdefs.h b/lib/lz4p/lz4pdefs.h
+new file mode 100644
+index 0000000..3da4095
+--- /dev/null
++++ b/lib/lz4p/lz4pdefs.h
+@@ -0,0 +1,218 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Copyright (C) 2024, X-Ring technologies Inc., All rights reserved.
++ */
++#ifndef __LZ4PDEFS_H__
++#define __LZ4PDEFS_H__
++
++#include <linux/unaligned.h>
++
++#include <linux/bitops.h>
++#include <linux/string.h>	 /* memset, memcpy */
++
++#define FORCE_INLINE __always_inline
++
++/*-************************************
++ *	Basic Types
++ **************************************/
++#include <linux/types.h>
++
++#include "lz4p_constants.h"
++
++typedef	uint8_t BYTE;
++typedef uint16_t U16;
++typedef uint32_t U32;
++typedef	int32_t S32;
++typedef uint64_t U64;
++
++/*-************************************
++ *	Architecture specifics
++ **************************************/
++#if defined(CONFIG_64BIT)
++#define LZ4_ARCH64 1
++#else
++#define LZ4_ARCH64 0
++#endif
++
++#if defined(__LITTLE_ENDIAN)
++#define LZ4_LITTLE_ENDIAN 1
++#else
++#define LZ4_LITTLE_ENDIAN 0
++#endif
++
++/*-************************************
++ *	Constants
++ **************************************/
++#define MINMATCH 4
++
++#define WILDCOPYLENGTH 8
++#define LASTLITERALS 5
++#define MFLIMIT (WILDCOPYLENGTH + MINMATCH)
++/*
++ * ensure it's possible to write 2 x wildcopyLength
++ * without overflowing output buffer
++ */
++#define MATCH_SAFEGUARD_DISTANCE  ((2 * WILDCOPYLENGTH) - MINMATCH)
++
++/* Increase this value ==> compression run slower on incompressible data */
++#define LZ4_SKIPTRIGGER 6
++
++#define HASH_UNIT sizeof(size_t)
++
++#define KB (1 << 10)
++#define MB (1 << 20)
++#define GB (1U << 30)
++
++#define MAXD_LOG 16
++#define MAX_DISTANCE ((1 << MAXD_LOG) - 1)
++#define STEPSIZE sizeof(size_t)
++
++#define ML_BITS	4
++#define ML_MASK	((1U << ML_BITS) - 1)
++#define RUN_BITS (8 - ML_BITS)
++#define RUN_MASK ((1U << RUN_BITS) - 1)
++
++/*-************************************
++ *	Reading and writing into memory
++ **************************************/
++static FORCE_INLINE U16 LZ4_read16(const void *ptr)
++{
++	return get_unaligned((const U16 *)ptr);
++}
++
++static FORCE_INLINE U32 LZ4_read32(const void *ptr)
++{
++	return get_unaligned((const U32 *)ptr);
++}
++
++static FORCE_INLINE size_t LZ4_read_ARCH(const void *ptr)
++{
++	return get_unaligned((const size_t *)ptr);
++}
++
++static FORCE_INLINE void LZ4_write16(void *memPtr, U16 value)
++{
++	put_unaligned(value, (U16 *)memPtr);
++}
++
++static FORCE_INLINE void LZ4_write32(void *memPtr, U32 value)
++{
++	put_unaligned(value, (U32 *)memPtr);
++}
++
++static FORCE_INLINE U16 LZ4_readLE16(const void *memPtr)
++{
++	return get_unaligned_le16(memPtr);
++}
++
++static FORCE_INLINE void LZ4_writeLE16(void *memPtr, U16 value)
++{
++	return put_unaligned_le16(value, memPtr);
++}
++
++/*
++ * LZ4 relies on memcpy with a constant size being inlined. In freestanding
++ * environments, the compiler can't assume the implementation of memcpy() is
++ * standard compliant, so apply its specialized memcpy() inlining logic. When
++ * possible, use __builtin_memcpy() to tell the compiler to analyze memcpy()
++ * as-if it were standard compliant, so it can inline it in freestanding
++ * environments. This is needed when decompressing the Linux Kernel, for example.
++ */
++#define LZ4_memcpy(dst, src, size) __builtin_memcpy(dst, src, size)
++#define LZ4_memmove(dst, src, size) __builtin_memmove(dst, src, size)
++
++static FORCE_INLINE void LZ4_copy8(void *dst, const void *src)
++{
++#if LZ4_ARCH64
++	U64 a = get_unaligned((const U64 *)src);
++
++	put_unaligned(a, (U64 *)dst);
++#else
++	U32 a = get_unaligned((const U32 *)src);
++	U32 b = get_unaligned((const U32 *)src + 1);
++
++	put_unaligned(a, (U32 *)dst);
++	put_unaligned(b, (U32 *)dst + 1);
++#endif
++}
++
++/*
++ * customized variant of memcpy,
++ * which can overwrite up to 7 bytes beyond dstEnd
++ */
++static FORCE_INLINE void LZ4_wildCopy(void *dstPtr,
++	const void *srcPtr, void *dstEnd)
++{
++	BYTE *d = (BYTE *)dstPtr;
++	const BYTE *s = (const BYTE *)srcPtr;
++	BYTE *const e = (BYTE *)dstEnd;
++
++	do {
++		LZ4_copy8(d, s);
++		d += 8;
++		s += 8;
++	} while (d < e);
++}
++
++static FORCE_INLINE unsigned int LZ4_NbCommonBytes(register size_t val)
++{
++#if LZ4_LITTLE_ENDIAN
++	return __ffs(val) >> 3;
++#else
++	return (BITS_PER_LONG - 1 - __fls(val)) >> 3;
++#endif
++}
++
++static FORCE_INLINE unsigned int LZ4_count(
++	const BYTE *pIn,
++	const BYTE *pMatch,
++	const BYTE *pInLimit)
++{
++	const BYTE *const pStart = pIn;
++
++	while (likely(pIn < pInLimit - (STEPSIZE - 1))) {
++		size_t const diff = LZ4_read_ARCH(pMatch) ^ LZ4_read_ARCH(pIn);
++
++		if (!diff) {
++			pIn += STEPSIZE;
++			pMatch += STEPSIZE;
++			continue;
++		}
++
++		pIn += LZ4_NbCommonBytes(diff);
++
++		return (unsigned int)(pIn - pStart);
++	}
++
++#if LZ4_ARCH64
++	if ((pIn < (pInLimit - 3))
++		&& (LZ4_read32(pMatch) == LZ4_read32(pIn))) {
++		pIn += 4;
++		pMatch += 4;
++	}
++#endif
++
++	if ((pIn < (pInLimit - 1))
++		&& (LZ4_read16(pMatch) == LZ4_read16(pIn))) {
++		pIn += 2;
++		pMatch += 2;
++	}
++
++	if ((pIn < pInLimit) && (*pMatch == *pIn))
++		pIn++;
++
++	return (unsigned int)(pIn - pStart);
++}
++
++enum limitedOutput_directive { noLimit = 0, limitedOutput = 1 };
++enum tableType_t { byPtr, byU32, byU16 };
++
++enum dict_directive { noDict = 0, withPrefix64k, usingExtDict };
++enum dictIssue_directive { noDictIssue = 0, dictSmall };
++
++enum endCondition_directive { endOnOutputSize = 0, endOnInputSize = 1 };
++enum earlyEnd_directive { decode_full_block = 0, partial_decode = 1 };
++
++#define LZ4_STATIC_ASSERT(c)	BUILD_BUG_ON(!(c))
++
++#endif

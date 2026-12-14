@@ -1,0 +1,40 @@
+From: Hi-Jiajun <Hi-Jiajun@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 13:52:00 +0800
+Subject: [PATCH] kbuild: gen-btf.sh: skip empty detached module BTF when --lang_exclude=rust filters all CUs
+
+In Linux 6.18.67, scripts/gen-btf.sh invokes pahole with --btf_encode_detached
+followed unconditionally by resolve_btfids --btf ${ELF_FILE}.BTF.1. Under
+CONFIG_LTO_CLANG_THIN=y + CONFIG_DEBUG_INFO_BTF_MODULES=y + CONFIG_RUST=y,
+pahole --lang_exclude=rust filters all CUs in rust_binder.ko and exits 0
+without emitting ${ELF_FILE}.BTF.1, causing resolve_btfids to fail with
+ENOENT.
+
+Guard strictly on BTFGEN_MODE=module with --lang_exclude=rust active after
+pahole exits 0, leaving vmlinux BTF and all non-empty C module BTF paths
+strictly fail-closed.
+
+Signed-off-by: Hi-Jiajun <Hi-Jiajun@users.noreply.github.com>
+---
+ scripts/gen-btf.sh | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/scripts/gen-btf.sh b/scripts/gen-btf.sh
+index 8ca96eb..f518d64 100755
+--- a/scripts/gen-btf.sh
++++ b/scripts/gen-btf.sh
+@@ -74,6 +74,15 @@ gen_btf_data()
+ 		--btf_encode_detached=${btf1}		\
+ 		"${ELF_FILE}"
+ 
++	if [ "${BTFGEN_MODE}" = "module" ] && [ ! -f "${btf1}" ]; then
++		case " ${PAHOLE_FLAGS} " in
++		*" --lang_exclude=rust "*)
++			printf "Skipping empty module BTF for %s (all CUs excluded by --lang_exclude=rust)\n" "${ELF_FILE}" >&2
++			exit 0
++			;;
++		esac
++	fi
++
+ 	${RESOLVE_BTFIDS} ${RESOLVE_BTFIDS_FLAGS}	\
+ 		${BTF_BASE:+--btf_base ${BTF_BASE}}	\
+ 		--btf ${btf1} "${ELF_FILE}"

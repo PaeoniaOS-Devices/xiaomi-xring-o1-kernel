@@ -85,17 +85,21 @@ int hmdfs_parse_options(struct hmdfs_sb_info *sbi, const char *data)
 	substring_t args[MAX_OPT_ARGS];
 	unsigned long value = DEAULT_RA_PAGES;
 	unsigned int user_id = 0;
+	bool user_id_set = false;
 	struct super_block *sb = sbi->sb;
 	int err = 0;
 	size_t size = 0;
+
+	if (!data)
+		return -EINVAL;
 
 	size = strlen(data);
 	if (size >= HMDFS_PAGE_SIZE) {
 		return -EINVAL;
 	}
-	
+
 	options = kstrdup(data, GFP_KERNEL);
-	if (data && !options) {
+	if (!options) {
 		err = -ENOMEM;
 		goto out;
 	}
@@ -115,13 +119,15 @@ int hmdfs_parse_options(struct hmdfs_sb_info *sbi, const char *data)
 		switch (token) {
 		case OPT_RA_PAGES:
 			name = match_strdup(&args[0]);
-			if (name) {
-				err = kstrtoul(name, 10, &value);
-				kfree(name);
-				name = NULL;
-				if (err)
-					goto out;
+			if (!name) {
+				err = -ENOMEM;
+				goto out;
 			}
+			err = kstrtoul(name, 10, &value);
+			kfree(name);
+			name = NULL;
+			if (err)
+				goto out;
 			break;
 		case OPT_LOCAL_DST:
 			err = hmdfs_match_strdup(&args[0], &sbi->local_dst);
@@ -160,14 +166,16 @@ int hmdfs_parse_options(struct hmdfs_sb_info *sbi, const char *data)
 			break;
 		case OPT_USER_ID:
 			name = match_strdup(&args[0]);
-			if (name) {
-				err = kstrtouint(name, 10, &user_id);
-				kfree(name);
-				name = NULL;
-				if (err)
-					goto out;
-				sbi->user_id = user_id;
+			if (!name) {
+				err = -ENOMEM;
+				goto out;
 			}
+			err = kstrtouint(name, 10, &user_id);
+			kfree(name);
+			name = NULL;
+			if (err)
+				goto out;
+			user_id_set = true;
 			break;
 		default:
 			err = -EINVAL;
@@ -176,9 +184,14 @@ int hmdfs_parse_options(struct hmdfs_sb_info *sbi, const char *data)
 	}
 out:
 	kfree(options);
-	sb->s_bdi->ra_pages = value;
-	if (sbi->local_dst == NULL)
+	if (!err && sbi->local_dst == NULL)
 		err = -EINVAL;
+	if (err)
+		return err;
+
+	sb->s_bdi->ra_pages = value;
+	if (user_id_set)
+		sbi->user_id = user_id;
 
 	if (sbi->s_offline_stash && !sbi->cache_dir) {
 		hmdfs_warning("no cache_dir for offline stash");
@@ -190,5 +203,5 @@ out:
 		sbi->s_dentry_cache = false;
 	}
 
-	return err;
+	return 0;
 }

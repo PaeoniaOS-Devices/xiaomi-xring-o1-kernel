@@ -1,0 +1,108 @@
+diff --git a/fs/erofs/decompressor.c b/fs/erofs/decompressor.c
+index 858fe65..452d8fd 100644
+--- a/fs/erofs/decompressor.c
++++ b/fs/erofs/decompressor.c
+@@ -6,6 +6,10 @@
+  */
+ #include "compress.h"
+ #include <linux/lz4.h>
++#if IS_ENABLED(CONFIG_LZ4P_DECOMPRESS) && defined(CONFIG_ARM64) && defined(CONFIG_KERNEL_MODE_NEON)
++#include <linux/lz4p.h>
++#include <asm/simd.h>
++#endif
+ 
+ static int z_erofs_load_lz4_config(struct super_block *sb,
+ 			    struct erofs_super_block *dsb, void *data, int size)
+@@ -110,16 +114,45 @@ static void *z_erofs_lz4_handle_overlap(const struct z_erofs_decompress_req *rq,
+ 	 */
+ 	oend = rq->pageofs_out + rq->outputsize;
+ 	omargin = PAGE_ALIGN(oend) - oend;
+-	if (!rq->partial_decoding && may_inplace &&
++	if (rq->outpages >= rq->inpages &&
++	    !rq->partial_decoding && may_inplace &&
+ 	    omargin >= LZ4_DECOMPRESS_INPLACE_MARGIN(rq->inputsize)) {
+ 		for (i = 0; i < rq->inpages; ++i)
+ 			if (rq->out[rq->outpages - rq->inpages + i] !=
+ 			    rq->in[i])
+ 				break;
+ 		if (i >= rq->inpages) {
++#if IS_ENABLED(CONFIG_LZ4P_DECOMPRESS) && defined(CONFIG_ARM64) && defined(CONFIG_KERNEL_MODE_NEON)
++			/*
++			 * Safe activation: outer rq->outpages >= rq->inpages prevents
++			 * unsigned underflow in both upstream loop and in_off below.
++			 */
++			unsigned int in_off =
++				((rq->outpages - rq->inpages) << PAGE_SHIFT) +
++				*inputmargin;
++			bool bounce_for_lz4p =
++				oend > in_off &&
++				rq->inputsize > 128U &&
++				rq->outputsize >= rq->inputsize + (rq->inputsize >> 2) &&
++				may_use_simd();
++
++			if (!bounce_for_lz4p) {
++				kunmap_local(inpage);
++				*maptype = 3;
++				return out + ((rq->outpages - rq->inpages) << PAGE_SHIFT);
++			}
++			src = z_erofs_get_gbuf(rq->inpages);
++			if (!src) {
++				kunmap_local(inpage);
++				*maptype = 3;
++				return out + ((rq->outpages - rq->inpages) << PAGE_SHIFT);
++			}
++			goto copy_to_gbuf;
++#else
+ 			kunmap_local(inpage);
+ 			*maptype = 3;
+ 			return out + ((rq->outpages - rq->inpages) << PAGE_SHIFT);
++#endif
+ 		}
+ 	}
+ 	/*
+@@ -132,6 +165,9 @@ static void *z_erofs_lz4_handle_overlap(const struct z_erofs_decompress_req *rq,
+ 		kunmap_local(inpage);
+ 		return ERR_PTR(-EFAULT);
+ 	}
++#if IS_ENABLED(CONFIG_LZ4P_DECOMPRESS) && defined(CONFIG_ARM64) && defined(CONFIG_KERNEL_MODE_NEON)
++copy_to_gbuf:
++#endif
+ 
+ 	for (i = 0, in = rq->in; i < rq->inputsize; i += cnt, ++in) {
+ 		cnt = min_t(u32, rq->inputsize - i, PAGE_SIZE - *inputmargin);
+@@ -196,12 +232,31 @@ static int z_erofs_lz4_decompress_mem(struct z_erofs_decompress_req *rq, u8 *dst
+ 
+ 	out = dst + rq->pageofs_out;
+ 	/* legacy format could compress extra data in a pcluster. */
+-	if (rq->partial_decoding || !support_0padding)
++	if (rq->partial_decoding || !support_0padding) {
+ 		ret = LZ4_decompress_safe_partial(src + inputmargin, out,
+ 				rq->inputsize, rq->outputsize, rq->outputsize);
+-	else
+-		ret = LZ4_decompress_safe(src + inputmargin, out,
+-					  rq->inputsize, rq->outputsize);
++	} else {
++#if IS_ENABLED(CONFIG_LZ4P_DECOMPRESS) && defined(CONFIG_ARM64) && defined(CONFIG_KERNEL_MODE_NEON)
++		const u8 *in_ptr = src + inputmargin;
++		bool lz4p_disjoint = (maptype != 3) ||
++			((uintptr_t)(out + rq->outputsize) <= (uintptr_t)in_ptr);
++
++		if (lz4p_disjoint && may_use_simd()) {
++			ret = LZ4P_decompress_safe(in_ptr, out,
++						   rq->inputsize,
++						   rq->outputsize);
++			if (unlikely(ret < 0))
++				ret = LZ4_decompress_safe(in_ptr, out,
++							  rq->inputsize,
++							  rq->outputsize);
++		} else
++#endif
++		{
++			ret = LZ4_decompress_safe(src + inputmargin, out,
++						  rq->inputsize,
++						  rq->outputsize);
++		}
++	}
+ 
+ 	if (ret != rq->outputsize) {
+ 		erofs_err(rq->sb, "failed to decompress %d in[%u, %u] out[%u]",

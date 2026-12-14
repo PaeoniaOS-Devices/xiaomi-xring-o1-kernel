@@ -21,7 +21,7 @@ config HMDFS_FS_PERMISSION
 
 config HMDFS_FS_ENCRYPTION
 	bool "HMDFS message encryption"
-	depends on HMDFS_FS && TLS
+	depends on HMDFS_FS && TLS && CRYPTO_HMAC && CRYPTO_SHA256
 	help
 	  HMDFS provides cross-device file and directory sharing by sending and
 	  receiving network messages. To ensure data security, TLS encryption is

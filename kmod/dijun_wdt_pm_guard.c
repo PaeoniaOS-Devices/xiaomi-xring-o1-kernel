@@ -44,8 +44,8 @@
 
 #include "dijun_wdt_pm_guard.h"
 
-/* Strong extern resolved against vendor-modules.symvers (0xd46a9fab, 0-GOT) */
-extern int dw_wdt_pause(int pause);
+/* Strong extern resolved against vendor-modules.symvers (0xd46a9fab, KCFI 0xf80d940d, 0-GOT) */
+extern int dw_wdt_pause(u32 pause);
 
 static unsigned long pause_count;
 module_param(pause_count, ulong, 0444);
