@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
-# Standalone pure-source offline verification for UniOHOS-Devices/xiaomi-xring-o1-kernel
+# Standalone pure-source offline verification for PaeoniaOS-Devices/xiaomi-xring-o1-kernel
 set -euo pipefail
 unset PYTHONHOME PYTHONPATH
 export PYTHONDONTWRITEBYTECODE=1
@@ -123,7 +123,7 @@ resolve_gki_sdk_tools() {
     fi
     for cand in \
         "${ROOT}/.gki-sdk/gki_porting_sdk/tools" \
-        "${ROOT}/../../UniOHOS/gki-sdk/gki_porting_sdk/tools" \
+        "${ROOT}/../../PaeoniaOS/gki-sdk/gki_porting_sdk/tools" \
         "${ROOT}/../gki-sdk/gki_porting_sdk/tools"; do
         if [ -f "${cand}/mkdtboimg.py" ]; then
             printf '%s' "${cand}"
@@ -136,7 +136,7 @@ resolve_gki_sdk_tools() {
 GKI_SDK_TOOLS="$(resolve_gki_sdk_tools)"
 export GKI_SDK_TOOLS
 if [ -z "${GKI_SDK_TOOLS}" ] || [ ! -f "${GKI_SDK_TOOLS}/dtbo-extract.py" ]; then
-    echo "ERROR: UniOHOS/gki-sdk not found. Clone https://github.com/UniOHOS/gki-sdk into .gki-sdk or set GKI_SDK_TOOLS=/path/to/gki_porting_sdk/tools" >&2
+    echo "ERROR: PaeoniaOS/gki-sdk not found. Clone https://github.com/PaeoniaOS/gki-sdk into .gki-sdk or set GKI_SDK_TOOLS=/path/to/gki_porting_sdk/tools" >&2
     exit 1
 fi
 
@@ -156,8 +156,78 @@ else
     echo "SKIP  dtc not installed; skipping DTB compilation"
 fi
 
+_verify_symvers_for_env() {
+    local env_path=$1
+    local require_files=${2:-1}
+    if ! dijun_load_baseline_env "$env_path"; then
+        echo "FAIL  baseline env parse failed: $env_path" >&2
+        return 1
+    fi
+    local bl_id="${BL_BASELINE_ID:-$(basename "$env_path" .env)}"
+    local vm_sym="" vd_sym="" got_crc="" got_ipc="" got_anchor=""
+
+    [ -n "${BL_VMLINUX_SYMVERS:-}" ] && vm_sym=$(dijun_resolve_repo_path "$ROOT" "$BL_VMLINUX_SYMVERS")
+    [ -n "${BL_VENDOR_SYMVERS:-}" ] && vd_sym=$(dijun_resolve_repo_path "$ROOT" "$BL_VENDOR_SYMVERS")
+
+    if [ -n "$vm_sym" ]; then
+        if [ ! -s "$vm_sym" ]; then
+            if [ "$require_files" -eq 1 ]; then
+                echo "FAIL  baseline ${bl_id} missing vmlinux symvers: ${BL_VMLINUX_SYMVERS}" >&2
+                return 1
+            fi
+            echo "SKIP  baseline ${bl_id} symvers not present (${BL_VMLINUX_SYMVERS})"
+            return 0
+        fi
+        if [ -n "${BL_VMLINUX_SYMVERS_SHA256:-}" ]; then
+            local act_sha
+            act_sha=$(sha256sum "$vm_sym" | cut -d' ' -f1)
+            if [ "$act_sha" != "$BL_VMLINUX_SYMVERS_SHA256" ]; then
+                echo "FAIL  baseline ${bl_id} ${BL_VMLINUX_SYMVERS} SHA-256 mismatch ($act_sha != $BL_VMLINUX_SYMVERS_SHA256)" >&2
+                return 1
+            fi
+        fi
+        got_crc=$(dijun_symvers_get_crc "$vm_sym" "module_layout" "vmlinux" || true)
+        if [ -z "$got_crc" ]; then
+            echo "FAIL  baseline ${bl_id} ${BL_VMLINUX_SYMVERS} missing module_layout" >&2
+            return 1
+        fi
+        if [ -n "${BL_MODULE_LAYOUT_CRC:-}" ] && [ "$BL_MODULE_LAYOUT_CRC" != "auto" ] && [ "$got_crc" != "$BL_MODULE_LAYOUT_CRC" ]; then
+            echo "FAIL  baseline ${bl_id} module_layout CRC mismatch ($got_crc != $BL_MODULE_LAYOUT_CRC)" >&2
+            return 1
+        fi
+        if [ -n "${BL_HMOS_IPC_API_V2_CRC:-}" ]; then
+            got_ipc=$(dijun_symvers_get_crc "$vm_sym" "dijun_hmos_ipc_api_v2" "vmlinux" || true)
+            if [ "$BL_HMOS_IPC_API_V2_CRC" = "auto" ]; then
+                if [ -z "$got_ipc" ]; then
+                    echo "FAIL  baseline ${bl_id} ${BL_VMLINUX_SYMVERS} missing dijun_hmos_ipc_api_v2" >&2
+                    return 1
+                fi
+            elif [ "$got_ipc" != "$BL_HMOS_IPC_API_V2_CRC" ]; then
+                echo "FAIL  baseline ${bl_id} dijun_hmos_ipc_api_v2 CRC mismatch (${got_ipc:-MISSING} != $BL_HMOS_IPC_API_V2_CRC)" >&2
+                return 1
+            fi
+        fi
+    fi
+
+    if [ -n "$vd_sym" ] && [ -n "${BL_VENDOR_ANCHOR_SYMBOL:-}" ] && [ -n "${BL_VENDOR_ANCHOR_CRC:-}" ]; then
+        if [ -s "$vd_sym" ]; then
+            got_anchor=$(dijun_symvers_get_crc "$vd_sym" "$BL_VENDOR_ANCHOR_SYMBOL" "" || true)
+            if [ "$got_anchor" != "$BL_VENDOR_ANCHOR_CRC" ]; then
+                echo "FAIL  baseline ${bl_id} ${BL_VENDOR_SYMVERS} anchor ${BL_VENDOR_ANCHOR_SYMBOL} CRC mismatch (${got_anchor:-MISSING} != $BL_VENDOR_ANCHOR_CRC)" >&2
+                return 1
+            fi
+        elif [ "$require_files" -eq 1 ]; then
+            echo "FAIL  baseline ${bl_id} missing vendor symvers: ${BL_VENDOR_SYMVERS}" >&2
+            return 1
+        fi
+    fi
+    echo "PASS  baseline ${bl_id} (${BL_UTS_RELEASE:-unknown}, KMI=${BL_KMI_GENERATION:-?}) symvers contract verified (module_layout=${got_crc:-deferred})"
+    return 0
+}
+
 if declare -F dijun_load_baseline_env >/dev/null 2>&1; then
     env_parse_cnt=0
+    manifest_cnt=0
     for envf in configs/6.18/baseline.env configs/6.18/baselines/*.env; do
         [ -r "$envf" ] || continue
         dijun_load_baseline_env "$envf"
@@ -166,16 +236,105 @@ if declare -F dijun_load_baseline_env >/dev/null 2>&1; then
         test -n "${BL_VERMAGIC:-}"
         if [ -n "${BL_PATCH_MANIFEST:-}" ]; then
             dijun_collect_manifest_patches "$ROOT" "$BL_PATCH_MANIFEST"
+            manifest_cnt=$((manifest_cnt + 1))
+            if [ "${BL_KMI_GENERATION:-5}" != "5" ]; then
+                for mp in "${DIJUN_RESOLVED_PATCHES[@]}"; do
+                    case "$(basename "$mp")" in
+                        0012-cgroup-devices-kabi-zero-drift.patch|0001-opt4-mptcp-kabi-zero-drift.patch|0009-docker-podman-net-sysvipc-kabi-fused-with-mptcp.patch)
+                            echo "FAIL  KMI=${BL_KMI_GENERATION} baseline ${BL_BASELINE_ID:-$envf} must not include KMI-5 shim: $(basename "$mp")" >&2
+                            exit 1
+                            ;;
+                    esac
+                done
+            fi
         fi
         env_parse_cnt=$((env_parse_cnt + 1))
     done
-    if [ "$env_parse_cnt" -gt 0 ]; then
-        echo "PASS  baseline env & ordered patch manifests verified (count=${env_parse_cnt})"
+    if [ "$env_parse_cnt" -lt 5 ]; then
+        echo "FAIL  insufficient baseline .env count (${env_parse_cnt} < 5)" >&2
+        exit 1
+    fi
+    echo "PASS  baseline env & ordered patch manifests verified (envs=${env_parse_cnt}, manifests=${manifest_cnt}, zero KMI-5 shim leak)"
+
+    if [ -n "$VERIFY_BASELINE_ENV" ] || [ -n "$VERIFY_BASELINE" ]; then
+        dijun_load_baseline_env "$ACTIVE_VERIFY_ENV"
+        req_flag=1
+        if [ -z "${BL_MODULE_LAYOUT_CRC:-}" ] || [ "${BL_MODULE_LAYOUT_CRC:-}" = "auto" ]; then
+            req_flag=0
+        fi
+        _verify_symvers_for_env "$ACTIVE_VERIFY_ENV" "$req_flag"
+    else
+        test -s vendor-modules.symvers
+        if [ -r "$ROOT/configs/6.18/baselines/os4.0.4.0-pure.env" ]; then
+            _verify_symvers_for_env "$ROOT/configs/6.18/baselines/os4.0.4.0-pure.env" 0
+        fi
+        _verify_symvers_for_env "$ROOT/configs/6.18/baselines/os4.0.5.0-pure.env" 1
+        dijun_load_baseline_env "$ROOT/configs/6.18/baseline.env"
+        root_anchor=$(dijun_symvers_get_crc "vendor-modules.symvers" "$BL_VENDOR_ANCHOR_SYMBOL" "" || true)
+        if [ "$root_anchor" != "$BL_VENDOR_ANCHOR_CRC" ]; then
+            echo "FAIL  root vendor-modules.symvers anchor mismatch (${root_anchor:-MISSING} != ${BL_VENDOR_ANCHOR_CRC})" >&2
+            exit 1
+        fi
+        echo "PASS  root vendor-modules.symvers anchor verified (${BL_VENDOR_ANCHOR_SYMBOL}=${root_anchor})"
+
+        if [ -r "$ROOT/configs/6.18/baselines/os4.0.5.0-hmos-opt4.env" ]; then
+            _verify_symvers_for_env "$ROOT/configs/6.18/baselines/os4.0.5.0-hmos-opt4.env" 1
+            dijun_load_baseline_env "$ROOT/configs/6.18/baselines/os4.0.5.0-hmos-opt4.env"
+            hmos_sym=$(dijun_resolve_repo_path "$ROOT" "$BL_VMLINUX_SYMVERS")
+            python3 -B "${GKI_SDK_TOOLS}/kmi-check.py" \
+                --stock-symvers "$ROOT/symvers/6.18.32-os4.0.5.0/vmlinux-pure.symvers" \
+                --our-symvers "$hmos_sym" \
+                --strict-full-table \
+                --expect-count 4082 \
+                --require-symbol module_layout=0x60801db3 \
+                --require-symbol dijun_hmos_ipc_api_v2=0xcf4c0200 \
+                --require-symbol dijun_register_proc_sched_fops=0x17750956 \
+                --require-symbol dijun_unregister_proc_sched_fops=0xd272d446 \
+                --require-symbol init_ipc_ns=0xd7012f93 \
+                --require-symbol put_ipc_ns=0xcc4a9ee8 >/dev/null
+            python3 -B "${GKI_SDK_TOOLS}/kmi-check.py" \
+                --stock-symvers "$ROOT/symvers/vmlinux-hmos-opt4-v332.symvers" \
+                --our-symvers "$hmos_sym" \
+                --strict-full-table \
+                --expect-count 4082 >/dev/null
+            echo "PASS  HMOS v338 strict full-table symvers gate passed (4,082 exports, 0 drift vs pure & v332)"
+        fi
+
+        if [ -r "$ROOT/configs/6.18/baselines/6.18-lts-hmos.env" ]; then
+            _verify_symvers_for_env "$ROOT/configs/6.18/baselines/6.18-lts-hmos.env" 1
+        fi
     fi
 fi
+
+if [ -d tests/xpm ]; then
+    for xf in tests/xpm/*.sh; do
+        [ -f "$xf" ] || continue
+        bash -n "$xf"
+    done
+    if [ -f tests/xpm/verify_5part_kmi_gate.py ]; then
+        xpm_pyc=$(mktemp "${TMPDIR:-$ROOT/build}/xpm_gate_XXXXXX.pyc")
+        python3 -B -c "import py_compile, sys; py_compile.compile(sys.argv[1], cfile=sys.argv[2], doraise=True)" \
+            tests/xpm/verify_5part_kmi_gate.py "$xpm_pyc"
+        rm -f "$xpm_pyc"
+        python3 -B tests/xpm/verify_5part_kmi_gate.py --help >/dev/null
+    fi
+fi
+bash -n scripts/lib-baseline.sh scripts/build-kernel.sh scripts/build-extmod.sh scripts/verify.sh
+echo "PASS  core build, gate, and XPM scripts syntax & CLI verified"
+
+broken_links=$(find . \( -path ./.git -o -path ./build \) -prune -o -type l ! -exec test -e {} \; -print)
+if [ -n "$broken_links" ]; then
+    echo "FAIL  broken relative symlinks detected: $broken_links" >&2
+    exit 1
+fi
+echo "PASS  all relative symlinks intact"
 
 test -s vendor-modules.symvers
 python3 -B "${GKI_SDK_TOOLS}/module-inventory.py" --help >/dev/null
 python3 -B "${GKI_SDK_TOOLS}/kcfi-ko-gate.py" --help >/dev/null
-bash scripts/audit-public-ready.sh --check-history
+audit_args=()
+if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    audit_args+=(--check-history)
+fi
+bash scripts/audit-public-ready.sh "${audit_args[@]}"
 echo "VERIFY PASS"

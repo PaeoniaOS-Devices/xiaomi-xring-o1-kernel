@@ -69,7 +69,7 @@ class FsKmodsCoreP1RegressionTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        base = pathlib.Path.home() / ".cache/uniohos-tmp"
+        base = pathlib.Path.home() / ".cache/paeonia-tmp"
         if base.is_dir():
             cls.work_dir = pathlib.Path(tempfile.mkdtemp(prefix="ut-fsp1-", dir=str(base)))
         else:

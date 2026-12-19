@@ -25,12 +25,17 @@
  *        working-set state & preread hints.
  */
 #include <linux/atomic.h>
+#include <linux/capability.h>
 #include <linux/compat.h>
 #include <linux/cred.h>
 #include <linux/errno.h>
+#include <linux/eventfd.h>
 #include <linux/fs.h>
+#include <linux/fs_context.h>
 #include <linux/init.h>
 #include <linux/kernel.h>
+#include <linux/kref.h>
+#include <linux/list.h>
 #include <linux/miscdevice.h>
 #include <linux/mm.h>
 #include <linux/mmzone.h>
@@ -39,8 +44,11 @@
 #include <linux/netfilter.h>
 #include <linux/netfilter_ipv4.h>
 #include <linux/overflow.h>
+#include <linux/pid.h>
 #include <linux/proc_fs.h>
 #include <linux/rcupdate.h>
+#include <linux/sched/mm.h>
+#include <linux/sched/signal.h>
 #include <linux/seq_file.h>
 #include <linux/skbuff.h>
 #include <linux/slab.h>
@@ -721,6 +729,24 @@ static int dijun_sysctl_emit_str(const char *src, size_t src_len,
 	return 0;
 }
 
+static bool dijun_nmq_current_memctrl_allowed(enum dijun_memctrl_node_id node)
+{
+	u32 euid = from_kuid_munged(&init_user_ns, current_euid());
+
+	if (dijun_nmq_memctrl_write_allowed(euid, false, node))
+		return true;
+	return dijun_nmq_memctrl_write_allowed(euid, capable(CAP_SYS_ADMIN), node);
+}
+
+static bool dijun_memcg_current_write_allowed(void)
+{
+	u32 euid = from_kuid_munged(&init_user_ns, current_euid());
+
+	if (dijun_memcg_write_allowed(euid, false))
+		return true;
+	return dijun_memcg_write_allowed(euid, capable(CAP_SYS_ADMIN));
+}
+
 static int dijun_sysctl_mem_slice(const struct ctl_table *ctl, int write,
 				  void *buffer, size_t *lenp, loff_t *ppos)
 {
@@ -740,15 +766,17 @@ static int dijun_sysctl_mem_slice(const struct ctl_table *ctl, int write,
 		loff_t next_pos = 0;
 		const char *p = wbuf;
 
+		if (!dijun_nmq_current_memctrl_allowed(DIJUN_MEMCTRL_NODE_MEM_SLICE))
+			return -EACCES;
 		rc = dijun_nmq_check_ppos(ppos, wlen, &next_pos);
 		if (rc != 0)
 			return rc;
 		if (wlen == 0U || wlen >= sizeof(wbuf))
 			return -EINVAL;
 		memcpy(wbuf, buffer, wlen);
-		if (memchr(wbuf, '\0', wlen) != NULL)
-			return -EINVAL;
-		wbuf[wlen] = '\0';
+		rc = dijun_memcg_validate_write_buf(wbuf, wlen, sizeof(wbuf), NULL);
+		if (rc != 0)
+			return rc;
 		dijun_nmq_skip_ws(&p);
 		if (strncmp(p, "refresh", 7) == 0 || strncmp(p, "1", 1) == 0) {
 			p += (p[0] == 'r') ? 7 : 1;
@@ -797,15 +825,17 @@ static int dijun_sysctl_slab_threshold(const struct ctl_table *ctl, int write,
 		loff_t next_pos = 0;
 		int prc;
 
+		if (!dijun_nmq_current_memctrl_allowed(DIJUN_MEMCTRL_NODE_SLAB_THRESHOLD))
+			return -EACCES;
 		prc = dijun_nmq_check_ppos(ppos, wlen, &next_pos);
 		if (prc != 0)
 			return prc;
 		if (wlen == 0U || wlen >= sizeof(wbuf))
 			return -EINVAL;
 		memcpy(wbuf, buffer, wlen);
-		if (memchr(wbuf, '\0', wlen) != NULL)
-			return -EINVAL;
-		wbuf[wlen] = '\0';
+		prc = dijun_memcg_validate_write_buf(wbuf, wlen, sizeof(wbuf), NULL);
+		if (prc != 0)
+			return prc;
 		if (dijun_nmq_parse_u64_exact(wbuf, 0ULL, DIJUN_SLAB_THRESH_MAX_KB, &val) != 0)
 			return -EINVAL;
 		spin_lock(&g_mem_lock);
@@ -840,15 +870,17 @@ static int dijun_sysctl_seczone_adj(const struct ctl_table *ctl, int write,
 		loff_t next_pos = 0;
 		int prc;
 
+		if (!dijun_nmq_current_memctrl_allowed(DIJUN_MEMCTRL_NODE_SECZONE_ADJ))
+			return -EACCES;
 		prc = dijun_nmq_check_ppos(ppos, wlen, &next_pos);
 		if (prc != 0)
 			return prc;
 		if (wlen == 0U || wlen >= sizeof(wbuf))
 			return -EINVAL;
 		memcpy(wbuf, buffer, wlen);
-		if (memchr(wbuf, '\0', wlen) != NULL)
-			return -EINVAL;
-		wbuf[wlen] = '\0';
+		prc = dijun_memcg_validate_write_buf(wbuf, wlen, sizeof(wbuf), NULL);
+		if (prc != 0)
+			return prc;
 		if (dijun_nmq_parse_s32_exact(wbuf, -1000, 1000, &val) != 0)
 			return -EINVAL;
 		spin_lock(&g_mem_lock);
@@ -886,15 +918,17 @@ static int dijun_sysctl_memmgr_ctrl(const struct ctl_table *ctl, int write,
 		u64 v = 0ULL;
 		int prc;
 
+		if (!dijun_nmq_current_memctrl_allowed(DIJUN_MEMCTRL_NODE_MEMMGR_CTRL))
+			return -EACCES;
 		prc = dijun_nmq_check_ppos(ppos, wlen, &next_pos);
 		if (prc != 0)
 			return prc;
 		if (wlen == 0U || wlen >= sizeof(wbuf))
 			return -EINVAL;
 		memcpy(wbuf, buffer, wlen);
-		if (memchr(wbuf, '\0', wlen) != NULL)
-			return -EINVAL;
-		wbuf[wlen] = '\0';
+		prc = dijun_memcg_validate_write_buf(wbuf, wlen, sizeof(wbuf), NULL);
+		if (prc != 0)
+			return prc;
 		dijun_nmq_skip_ws(&p);
 
 		if (strncmp(p, "clear_pool", 10) == 0 || strncmp(p, "gpu_clearpool", 13) == 0) {
@@ -973,15 +1007,17 @@ static int dijun_sysctl_mem_ledger_event(const struct ctl_table *ctl, int write,
 		size_t k = 0U;
 		char clean[DIJUN_MEM_EVENT_TAG_MAX];
 
+		if (!dijun_nmq_current_memctrl_allowed(DIJUN_MEMCTRL_NODE_MEM_LEDGER_EVENT))
+			return -EACCES;
 		rc = dijun_nmq_check_ppos(ppos, wlen, &next_pos);
 		if (rc != 0)
 			return rc;
 		if (wlen == 0U || wlen >= sizeof(wbuf))
 			return -EINVAL;
 		memcpy(wbuf, buffer, wlen);
-		if (memchr(wbuf, '\0', wlen) != NULL)
-			return -EINVAL;
-		wbuf[wlen] = '\0';
+		rc = dijun_memcg_validate_write_buf(wbuf, wlen, sizeof(wbuf), NULL);
+		if (rc != 0)
+			return rc;
 		dijun_nmq_skip_ws(&p);
 		if (strncmp(p, "-event", 6) == 0) {
 			p += 6;
@@ -1129,25 +1165,25 @@ static const struct ctl_table g_memctrl_sysctl_table[] = {
 	{
 		.procname     = "mem_slice",
 		.maxlen       = 2048,
-		.mode         = 0644,
+		.mode         = 0666,
 		.proc_handler = dijun_sysctl_mem_slice,
 	},
 	{
 		.procname     = "slab_leakage_threshold",
 		.maxlen       = 32,
-		.mode         = 0644,
+		.mode         = 0666,
 		.proc_handler = dijun_sysctl_slab_threshold,
 	},
 	{
 		.procname     = "memmgr_ctrl",
 		.maxlen       = 384,
-		.mode         = 0644,
+		.mode         = 0666,
 		.proc_handler = dijun_sysctl_memmgr_ctrl,
 	},
 	{
 		.procname     = "seczone_kill_min_adj",
 		.maxlen       = 32,
-		.mode         = 0644,
+		.mode         = 0666,
 		.proc_handler = dijun_sysctl_seczone_adj,
 	},
 };
@@ -1156,7 +1192,7 @@ static const struct ctl_table g_memledger_sysctl_table[] = {
 	{
 		.procname     = "mem_ledger_event",
 		.maxlen       = 512,
-		.mode         = 0644,
+		.mode         = 0666,
 		.proc_handler = dijun_sysctl_mem_ledger_event,
 	},
 };
@@ -1448,6 +1484,9 @@ static struct miscdevice g_ws_misc = {
 	.mode  = 0660,
 };
 
+static bool g_memcg_fs_registered;
+static atomic_t g_memcg_mounts = ATOMIC_INIT(0);
+
 static int dijun_diag_show(struct seq_file *m, void *v)
 {
 	const struct dijun_net_qos_rcu_snap *snap;
@@ -1476,7 +1515,9 @@ static int dijun_diag_show(struct seq_file *m, void *v)
 		   "nf_fg_prio_pkts=%lld\n"
 		   "nf_bg_prio_pkts=%lld\n"
 		   "nf_neutral_pkts=%lld\n"
-		   "workingset_dev=%d\n",
+		   "workingset_dev=%d\n"
+		   "memcg_fs=%d\n"
+		   "memcg_mounts=%d\n",
 		   READ_ONCE(enable_net_qos) ? 1 : 0,
 		   g_nf_hooks_registered ? 1 : 0,
 		   p_fg,
@@ -1486,7 +1527,9 @@ static int dijun_diag_show(struct seq_file *m, void *v)
 		   (long long)atomic64_read(&g_nf_fg_prio_pkts),
 		   (long long)atomic64_read(&g_nf_bg_prio_pkts),
 		   (long long)atomic64_read(&g_nf_neutral_pkts),
-		   g_ws_misc_registered ? 1 : 0);
+		   g_ws_misc_registered ? 1 : 0,
+		   g_memcg_fs_registered ? 1 : 0,
+		   atomic_read(&g_memcg_mounts));
 	return 0;
 }
 
@@ -1500,6 +1543,1372 @@ static const struct proc_ops g_proc_diag_ops = {
 	.proc_read    = seq_read,
 	.proc_lseek   = seq_lseek,
 	.proc_release = single_release,
+};
+
+/* -------------------------------------------------------------------------
+ * Sub-feature C: Zero-KMI dijun_memcg Pseudofs (/dev/memcg)
+ * Satisfies HarmonyOS memmgrservice ReclaimStrategyManager without enabling
+ * CONFIG_MEMCG_V1 (preserving 6.18.67-4k 275-module KMI & zero mem regress).
+ * ------------------------------------------------------------------------- */
+#define DIJUN_MEMCG_SUPER_MAGIC 0x444d4347UL /* "DMCG" */
+
+enum dijun_memcg_file_id {
+	DIJUN_MCGF_NAME = 0,
+	DIJUN_MCGF_APP_SCORE,
+	DIJUN_MCGF_SINGLE_PARAM,
+	DIJUN_MCGF_SOFT_LIMIT_PARAM,
+	DIJUN_MCGF_SOFT_LIMIT_BYTES,
+	DIJUN_MCGF_LIMIT_BYTES,
+	DIJUN_MCGF_MEMSW_LIMIT_BYTES,
+	DIJUN_MCGF_AVAIL_LRU_ANON_WMARK,
+	DIJUN_MCGF_AVAIL_BUFFERS,
+	DIJUN_MCGF_ZSWAPD_ADAPTIVE,
+	DIJUN_MCGF_FORCE_SHRINK_ANON_BYCOUNT,
+	DIJUN_MCGF_FORCE_SHRINK_ANON,
+	DIJUN_MCGF_FORCE_SHRINK_ALL,
+	DIJUN_MCGF_FORCE_SHRINK_FILE,
+	DIJUN_MCGF_FORCE_SWAPOUT,
+	DIJUN_MCGF_RECLAIM_WMARK_SWAP,
+	DIJUN_MCGF_TOTAL_INFO_PER_APP,
+	DIJUN_MCGF_STAT,
+	DIJUN_MCGF_ZSWAPD_PRESURE_SHOW,
+	DIJUN_MCGF_ZSWAPD_PRESSURE,
+	DIJUN_MCGF_LEDGER_PRESSURE,
+	DIJUN_MCGF_ESWAP_INFO,
+	DIJUN_MCGF_SPACE_INFO,
+	DIJUN_MCGF_PSI_HEALTH_INFO,
+	DIJUN_MCGF_PSI_REPORT_DYNAMIC_PARAM,
+	DIJUN_MCGF_OOM_CONTROL,
+	DIJUN_MCGF_PRESSURE_LEVEL,
+	DIJUN_MCGF_CGROUP_PROCS,
+	DIJUN_MCGF_TASKS,
+	DIJUN_MCGF_EVENT_CONTROL,
+	DIJUN_MCGF_CGROUP_PROCS_INFO,
+	DIJUN_MCGF_ANON_REFAULT,
+	DIJUN_MCGF_FORCE_SHRINK_PURGEABLE,
+	DIJUN_MCGF_FORCE_SOFT_LIMIT_RECLAIM,
+	DIJUN_MCGF_FORCE_SWAPIN,
+	DIJUN_MCGF_GPU_RECLAIMED,
+	DIJUN_MCGF_LEDGER_LIMIT,
+	DIJUN_MCGF_LEDGER_STAT,
+	DIJUN_MCGF_PRE_DECOMPRESS_ENABLE,
+	DIJUN_MCGF_SWAP_FULL_RATIO,
+	DIJUN_MCGF_UB_UFS2ZRAM_RATIO,
+	DIJUN_MCGF_ZRAM_WM_RATIO,
+	DIJUN_MCGF_COUNT
+};
+
+static const char *const g_dijun_memcg_ctl_names[DIJUN_MCGF_COUNT] = {
+	[DIJUN_MCGF_NAME]                      = "memory.name",
+	[DIJUN_MCGF_APP_SCORE]                 = "memory.app_score",
+	[DIJUN_MCGF_SINGLE_PARAM]              = "memory.zswapd_single_memcg_param",
+	[DIJUN_MCGF_SOFT_LIMIT_PARAM]          = "memory.soft_limit_param",
+	[DIJUN_MCGF_SOFT_LIMIT_BYTES]          = "memory.soft_limit_in_bytes",
+	[DIJUN_MCGF_LIMIT_BYTES]               = "memory.limit_in_bytes",
+	[DIJUN_MCGF_MEMSW_LIMIT_BYTES]         = "memory.memsw.limit_in_bytes",
+	[DIJUN_MCGF_AVAIL_LRU_ANON_WMARK]      = "memory.avail_lru_anon_wmark",
+	[DIJUN_MCGF_AVAIL_BUFFERS]             = "memory.avail_buffers",
+	[DIJUN_MCGF_ZSWAPD_ADAPTIVE]           = "memory.zswapd_adaptive_enable",
+	[DIJUN_MCGF_FORCE_SHRINK_ANON_BYCOUNT] = "memory.force_shrink_anon_bycount",
+	[DIJUN_MCGF_FORCE_SHRINK_ANON]         = "memory.force_shrink_anon",
+	[DIJUN_MCGF_FORCE_SHRINK_ALL]          = "memory.force_shrink_all",
+	[DIJUN_MCGF_FORCE_SHRINK_FILE]         = "memory.force_shrink_file",
+	[DIJUN_MCGF_FORCE_SWAPOUT]             = "memory.force_swapout",
+	[DIJUN_MCGF_RECLAIM_WMARK_SWAP]        = "memory.reclaim_wmark_swap",
+	[DIJUN_MCGF_TOTAL_INFO_PER_APP]        = "memory.total_info_per_app",
+	[DIJUN_MCGF_STAT]                      = "memory.stat",
+	[DIJUN_MCGF_ZSWAPD_PRESURE_SHOW]       = "memory.zswapd_presure_show",
+	[DIJUN_MCGF_ZSWAPD_PRESSURE]           = "memory.zswapd_pressure",
+	[DIJUN_MCGF_LEDGER_PRESSURE]           = "memory.ledger_pressure",
+	[DIJUN_MCGF_ESWAP_INFO]                = "memory.eswap_info",
+	[DIJUN_MCGF_SPACE_INFO]                = "memory.space_info",
+	[DIJUN_MCGF_PSI_HEALTH_INFO]           = "memory.psi_health_info",
+	[DIJUN_MCGF_PSI_REPORT_DYNAMIC_PARAM]  = "memory.psi_report_dynamic_param",
+	[DIJUN_MCGF_OOM_CONTROL]               = "memory.oom_control",
+	[DIJUN_MCGF_PRESSURE_LEVEL]            = "memory.pressure_level",
+	[DIJUN_MCGF_CGROUP_PROCS]              = "cgroup.procs",
+	[DIJUN_MCGF_TASKS]                     = "tasks",
+	[DIJUN_MCGF_EVENT_CONTROL]             = "cgroup.event_control",
+	[DIJUN_MCGF_CGROUP_PROCS_INFO]         = "cgroup.procs_info",
+	[DIJUN_MCGF_ANON_REFAULT]              = "memory.anon_refault",
+	[DIJUN_MCGF_FORCE_SHRINK_PURGEABLE]    = "memory.force_shrink_purgeable_bysize",
+	[DIJUN_MCGF_FORCE_SOFT_LIMIT_RECLAIM]  = "memory.force_soft_limit_reclaim",
+	[DIJUN_MCGF_FORCE_SWAPIN]              = "memory.force_swapin",
+	[DIJUN_MCGF_GPU_RECLAIMED]             = "memory.gpu_reclaimed",
+	[DIJUN_MCGF_LEDGER_LIMIT]              = "memory.ledger_limit",
+	[DIJUN_MCGF_LEDGER_STAT]               = "memory.ledger_stat",
+	[DIJUN_MCGF_PRE_DECOMPRESS_ENABLE]     = "memory.pre_decompress_enable",
+	[DIJUN_MCGF_SWAP_FULL_RATIO]           = "memory.swap_full_ratio",
+	[DIJUN_MCGF_UB_UFS2ZRAM_RATIO]         = "memory.ub_ufs2zram_ratio",
+	[DIJUN_MCGF_ZRAM_WM_RATIO]             = "memory.zram_wm_ratio",
+};
+
+struct dijun_memcg_sb_state;
+
+struct dijun_memcg_group {
+	struct kref ref;
+	struct list_head sb_node;
+	struct dijun_memcg_sb_state *sb_state;
+	struct dijun_memcg_group *parent;
+	spinlock_t lock;
+	unsigned int depth;
+	unsigned int child_dir_count;
+	bool unlinked;
+	struct dijun_memcg_group_cfg cfg;
+	struct eventfd_ctx *zswapd_efds[DIJUN_MEMCG_PRESSURE_SLOTS];
+	struct eventfd_ctx *ledger_efds[DIJUN_MEMCG_PRESSURE_SLOTS];
+	struct dentry *ctl_dentries[DIJUN_MCGF_COUNT];
+};
+
+struct dijun_memcg_sb_state {
+	spinlock_t lock;
+	struct list_head groups;
+	unsigned int group_count;
+	atomic64_t next_ino;
+};
+
+struct dijun_memcg_inode_priv {
+	struct dijun_memcg_group *grp;
+	int file_id; /* -1 for directory, 0..DIJUN_MCGF_COUNT-1 for control file */
+};
+
+static void dijun_memcg_group_release(struct kref *kref)
+{
+	struct dijun_memcg_group *grp = container_of(kref, struct dijun_memcg_group, ref);
+	struct dijun_memcg_group *parent = grp->parent;
+	unsigned int i;
+
+	for (i = 0U; i < DIJUN_MEMCG_PRESSURE_SLOTS; i++) {
+		if (grp->zswapd_efds[i]) {
+			eventfd_ctx_put(grp->zswapd_efds[i]);
+			grp->zswapd_efds[i] = NULL;
+		}
+		if (grp->ledger_efds[i]) {
+			eventfd_ctx_put(grp->ledger_efds[i]);
+			grp->ledger_efds[i] = NULL;
+		}
+	}
+	kfree(grp);
+	if (parent)
+		kref_put(&parent->ref, dijun_memcg_group_release);
+}
+
+static void dijun_memcg_sample_group_rss(const s32 *pids, unsigned int pid_cnt,
+					 u64 *out_anon_kb, u64 *out_file_kb,
+					 u64 *out_swap_kb)
+{
+	u64 anon_pages = 0ULL;
+	u64 file_pages = 0ULL;
+	u64 swap_pages = 0ULL;
+	unsigned int i;
+
+	rcu_read_lock();
+	for (i = 0U; i < pid_cnt; i++) {
+		struct pid *vp;
+		struct task_struct *t;
+		struct mm_struct *mm;
+
+		if (pids[i] <= 0)
+			continue;
+		vp = find_vpid(pids[i]);
+		if (!vp)
+			continue;
+		t = pid_task(vp, PIDTYPE_PID);
+		if (!t)
+			continue;
+		task_lock(t);
+		mm = t->mm;
+		if (mm) {
+			anon_pages += (u64)percpu_counter_read_positive(&mm->rss_stat[MM_ANONPAGES]);
+			file_pages += (u64)percpu_counter_read_positive(&mm->rss_stat[MM_FILEPAGES]);
+			swap_pages += (u64)percpu_counter_read_positive(&mm->rss_stat[MM_SWAPENTS]);
+		}
+		task_unlock(t);
+	}
+	rcu_read_unlock();
+
+	*out_anon_kb = anon_pages << (PAGE_SHIFT - 10);
+	*out_file_kb = file_pages << (PAGE_SHIFT - 10);
+	*out_swap_kb = swap_pages << (PAGE_SHIFT - 10);
+}
+
+static int dijun_memcg_file_open(struct inode *inode, struct file *file)
+{
+	struct dijun_memcg_inode_priv *priv = inode->i_private;
+
+	if (!priv || !priv->grp)
+		return -ENOENT;
+	kref_get(&priv->grp->ref);
+	file->private_data = priv;
+	return 0;
+}
+
+static int dijun_memcg_file_release(struct inode *inode, struct file *file)
+{
+	struct dijun_memcg_inode_priv *priv = file->private_data;
+
+	(void)inode;
+	if (priv && priv->grp)
+		kref_put(&priv->grp->ref, dijun_memcg_group_release);
+	return 0;
+}
+
+static ssize_t dijun_memcg_read_total_info(struct dijun_memcg_sb_state *st,
+					   char __user *ubuf, size_t count, loff_t *ppos)
+{
+	struct dijun_memcg_group **snap_grps;
+	unsigned int ngrps = 0U;
+	unsigned int i;
+	struct dijun_memcg_group *g;
+	char *out;
+	size_t out_cap = 24576U;
+	size_t pos = 0U;
+	ssize_t ret;
+
+	snap_grps = kcalloc(DIJUN_MEMCG_MAX_GROUPS, sizeof(*snap_grps), GFP_KERNEL);
+	if (!snap_grps)
+		return -ENOMEM;
+	out = kmalloc(out_cap, GFP_KERNEL);
+	if (!out) {
+		kfree(snap_grps);
+		return -ENOMEM;
+	}
+
+	spin_lock(&st->lock);
+	list_for_each_entry(g, &st->groups, sb_node) {
+		if (ngrps >= DIJUN_MEMCG_MAX_GROUPS)
+			break;
+		if (!kref_get_unless_zero(&g->ref))
+			continue;
+		snap_grps[ngrps++] = g;
+	}
+	spin_unlock(&st->lock);
+
+	for (i = 0U; i < ngrps && pos + 96U < out_cap; i++) {
+		char gname[DIJUN_MEMCG_NAME_MAX];
+		s32 score;
+		s32 pids_copy[DIJUN_MEMCG_PIDS_PER_GROUP];
+		unsigned int pcnt;
+		u64 anon_kb = 0ULL, file_kb = 0ULL, swap_kb = 0ULL;
+
+		g = snap_grps[i];
+		spin_lock(&g->lock);
+		memcpy(gname, g->cfg.name, sizeof(gname));
+		score = g->cfg.app_score;
+		pcnt = g->cfg.pid_count;
+		if (pcnt > DIJUN_MEMCG_PIDS_PER_GROUP)
+			pcnt = DIJUN_MEMCG_PIDS_PER_GROUP;
+		if (pcnt > 0U)
+			memcpy(pids_copy, g->cfg.pids, pcnt * sizeof(s32));
+		spin_unlock(&g->lock);
+
+		if (pcnt > 0U)
+			dijun_memcg_sample_group_rss(pids_copy, pcnt, &anon_kb, &file_kb, &swap_kb);
+		pos += dijun_memcg_format_total_info_line(
+			gname, score, anon_kb, swap_kb, 0ULL,
+			out + pos, out_cap - pos);
+		kref_put(&g->ref, dijun_memcg_group_release);
+	}
+	for (; i < ngrps; i++)
+		kref_put(&snap_grps[i]->ref, dijun_memcg_group_release);
+
+	ret = simple_read_from_buffer(ubuf, count, ppos, out, pos);
+	kfree(out);
+	kfree(snap_grps);
+	return ret;
+}
+
+static ssize_t dijun_memcg_file_read(struct file *file, char __user *ubuf,
+				     size_t count, loff_t *ppos)
+{
+	struct dijun_memcg_inode_priv *priv = file->private_data;
+	struct dijun_memcg_group *grp;
+	char *kbuf;
+	size_t kcap;
+	size_t len = 0U;
+	ssize_t ret;
+
+	if (!priv || !priv->grp)
+		return -ENOENT;
+	grp = priv->grp;
+
+	if (priv->file_id == DIJUN_MCGF_TOTAL_INFO_PER_APP)
+		return dijun_memcg_read_total_info(grp->sb_state, ubuf, count, ppos);
+
+	if (priv->file_id == DIJUN_MCGF_CGROUP_PROCS_INFO) {
+		kcap = 4096U;
+		kbuf = kmalloc(4096U, GFP_KERNEL);
+	} else {
+		kcap = 2048U;
+		kbuf = kmalloc(2048U, GFP_KERNEL);
+	}
+	if (!kbuf)
+		return -ENOMEM;
+
+	switch (priv->file_id) {
+	case DIJUN_MCGF_NAME:
+		spin_lock(&grp->lock);
+		len = (size_t)scnprintf(kbuf, 2048U, "%s\n", grp->cfg.name);
+		spin_unlock(&grp->lock);
+		break;
+	case DIJUN_MCGF_APP_SCORE:
+		spin_lock(&grp->lock);
+		len = (size_t)scnprintf(kbuf, 2048U, "%d\n", grp->cfg.app_score);
+		spin_unlock(&grp->lock);
+		break;
+	case DIJUN_MCGF_SINGLE_PARAM:
+		spin_lock(&grp->lock);
+		len = dijun_memcg_format_single_param(&grp->cfg, kbuf, 2048U);
+		spin_unlock(&grp->lock);
+		break;
+	case DIJUN_MCGF_SOFT_LIMIT_PARAM:
+		spin_lock(&grp->lock);
+		len = (size_t)scnprintf(kbuf, 2048U, "%s\n", grp->cfg.soft_limit_param);
+		spin_unlock(&grp->lock);
+		break;
+	case DIJUN_MCGF_SOFT_LIMIT_BYTES:
+		spin_lock(&grp->lock);
+		len = (size_t)scnprintf(kbuf, 2048U, "%llu\n",
+					(unsigned long long)grp->cfg.soft_limit_bytes);
+		spin_unlock(&grp->lock);
+		break;
+	case DIJUN_MCGF_LIMIT_BYTES:
+		spin_lock(&grp->lock);
+		len = (size_t)scnprintf(kbuf, 2048U, "%llu\n",
+					(unsigned long long)grp->cfg.limit_bytes);
+		spin_unlock(&grp->lock);
+		break;
+	case DIJUN_MCGF_MEMSW_LIMIT_BYTES:
+		spin_lock(&grp->lock);
+		len = (size_t)scnprintf(kbuf, 2048U, "%llu\n",
+					(unsigned long long)grp->cfg.memsw_limit_bytes);
+		spin_unlock(&grp->lock);
+		break;
+	case DIJUN_MCGF_AVAIL_LRU_ANON_WMARK:
+		spin_lock(&grp->lock);
+		len = (size_t)scnprintf(kbuf, 2048U, "%u\n", grp->cfg.avail_lru_anon_wmark);
+		spin_unlock(&grp->lock);
+		break;
+	case DIJUN_MCGF_AVAIL_BUFFERS:
+		spin_lock(&grp->lock);
+		len = (size_t)scnprintf(kbuf, 2048U, "%s\n", grp->cfg.avail_buffers);
+		spin_unlock(&grp->lock);
+		break;
+	case DIJUN_MCGF_ZSWAPD_ADAPTIVE:
+		spin_lock(&grp->lock);
+		len = (size_t)scnprintf(kbuf, 2048U, "%u\n", grp->cfg.zswapd_adaptive_enable);
+		spin_unlock(&grp->lock);
+		break;
+	case DIJUN_MCGF_STAT: {
+		struct dijun_mem_ledger_sample sample;
+		s32 pids_copy[DIJUN_MEMCG_PIDS_PER_GROUP];
+		unsigned int pcnt;
+		u64 g_anon_kb = 0ULL, g_file_kb = 0ULL, g_swap_kb = 0ULL;
+
+		dijun_sample_live_mem_ledger(&sample);
+		spin_lock(&grp->lock);
+		pcnt = grp->cfg.pid_count;
+		if (pcnt > DIJUN_MEMCG_PIDS_PER_GROUP)
+			pcnt = DIJUN_MEMCG_PIDS_PER_GROUP;
+		if (pcnt > 0U)
+			memcpy(pids_copy, grp->cfg.pids, pcnt * sizeof(s32));
+		spin_unlock(&grp->lock);
+		if (pcnt > 0U)
+			dijun_memcg_sample_group_rss(pids_copy, pcnt, &g_anon_kb, &g_file_kb, &g_swap_kb);
+		else if (!grp->parent) {
+			g_anon_kb = sample.anon_kb;
+			g_file_kb = sample.file_kb;
+			g_swap_kb = sample.swap_used_kb;
+		}
+		len = dijun_memcg_format_stat(g_anon_kb, g_file_kb, g_swap_kb,
+					      &sample, kbuf, 2048U);
+		break;
+	}
+	case DIJUN_MCGF_ZSWAPD_PRESURE_SHOW: {
+		struct dijun_mem_ledger_sample sample;
+		u64 shrink_ops, swap_ops;
+
+		dijun_sample_live_mem_ledger(&sample);
+		spin_lock(&grp->lock);
+		shrink_ops = grp->cfg.force_shrink_ops;
+		swap_ops = grp->cfg.force_swapout_ops;
+		spin_unlock(&grp->lock);
+		len = (size_t)scnprintf(
+			kbuf, 2048U,
+			"buffer_size: %llu\n"
+			"buffer_size_mb: %llu\n"
+			"recent_refault: %llu\n"
+			"inactive_anon: %llu\n"
+			"active_anon: %llu\n"
+			"zswapd_wake_up: %llu\n"
+			"zswapd_swapout: %llu\n"
+			"zswapd_memcg_ratio_skip: 0\n"
+			"zswapd_swapout_size: %llu\n"
+			"gpu_curr_reclaim_size: 0\n"
+			"gpu_total_reclaim_size: 0\n",
+			(unsigned long long)(sample.mem_avail_kb >> 10),
+			(unsigned long long)(sample.mem_avail_kb >> 10),
+			(unsigned long long)sample.ws_refault_anon,
+			(unsigned long long)(sample.inactive_anon_kb >> 10),
+			(unsigned long long)(sample.active_anon_kb >> 10),
+			(unsigned long long)shrink_ops,
+			(unsigned long long)swap_ops,
+			(unsigned long long)sample.swap_used_kb);
+		break;
+	}
+	case DIJUN_MCGF_ESWAP_INFO:
+		len = (size_t)scnprintf(kbuf, 2048U,
+					"Total Swapout Size: 0 kB\n"
+					"eswap_used_kb: 0\n"
+					"eswap_total_kb: 0\n");
+		break;
+	case DIJUN_MCGF_SPACE_INFO: {
+		struct dijun_mem_ledger_sample sample;
+
+		dijun_sample_live_mem_ledger(&sample);
+		len = (size_t)scnprintf(kbuf, 2048U,
+					"zram_total_kb: %llu\nzram_used_kb: %llu\neswap_total_kb: 0\n",
+					(unsigned long long)sample.swap_total_kb,
+					(unsigned long long)sample.swap_used_kb);
+		break;
+	}
+	case DIJUN_MCGF_PSI_HEALTH_INFO: {
+		u64 shrink_ops;
+
+		spin_lock(&grp->lock);
+		shrink_ops = grp->cfg.force_shrink_ops;
+		spin_unlock(&grp->lock);
+		len = dijun_memcg_format_psi_health_info(shrink_ops, kbuf, 2048U);
+		break;
+	}
+	case DIJUN_MCGF_LEDGER_STAT: {
+		struct dijun_mem_ledger_sample sample;
+		s32 pids_copy[DIJUN_MEMCG_PIDS_PER_GROUP];
+		unsigned int pcnt;
+		u64 g_anon_kb = 0ULL, g_file_kb = 0ULL, g_swap_kb = 0ULL;
+
+		dijun_sample_live_mem_ledger(&sample);
+		spin_lock(&grp->lock);
+		pcnt = grp->cfg.pid_count;
+		if (pcnt > DIJUN_MEMCG_PIDS_PER_GROUP)
+			pcnt = DIJUN_MEMCG_PIDS_PER_GROUP;
+		if (pcnt > 0U)
+			memcpy(pids_copy, grp->cfg.pids, pcnt * sizeof(s32));
+		spin_unlock(&grp->lock);
+		if (pcnt > 0U) {
+			dijun_memcg_sample_group_rss(pids_copy, pcnt, &g_anon_kb, &g_file_kb, &g_swap_kb);
+		} else if (!grp->parent) {
+			g_anon_kb = sample.anon_kb;
+			g_swap_kb = sample.swap_used_kb;
+		}
+		len = dijun_memcg_format_ledger_stat(g_anon_kb, g_swap_kb, 0ULL, 0ULL, 0ULL, kbuf, 2048U);
+		break;
+	}
+	case DIJUN_MCGF_LEDGER_LIMIT: {
+		u64 lim;
+
+		spin_lock(&grp->lock);
+		lim = grp->cfg.ledger_limit_bytes;
+		spin_unlock(&grp->lock);
+		if (lim == ~0ULL)
+			len = (size_t)scnprintf(kbuf, 2048U, "max\n");
+		else
+			len = (size_t)scnprintf(kbuf, 2048U, "%llu\n", (unsigned long long)lim);
+		break;
+	}
+	case DIJUN_MCGF_ANON_REFAULT: {
+		struct dijun_mem_ledger_sample sample;
+
+		dijun_sample_live_mem_ledger(&sample);
+		len = (size_t)scnprintf(kbuf, 2048U, "%llu\n",
+					(unsigned long long)sample.ws_refault_anon);
+		break;
+	}
+	case DIJUN_MCGF_GPU_RECLAIMED:
+		spin_lock(&grp->lock);
+		len = (size_t)scnprintf(kbuf, 2048U, "%s\n", grp->cfg.gpu_reclaimed);
+		spin_unlock(&grp->lock);
+		break;
+	case DIJUN_MCGF_ZRAM_WM_RATIO:
+		spin_lock(&grp->lock);
+		len = (size_t)scnprintf(kbuf, 2048U, "%u\n", grp->cfg.zram_wm_ratio);
+		spin_unlock(&grp->lock);
+		break;
+	case DIJUN_MCGF_UB_UFS2ZRAM_RATIO:
+		spin_lock(&grp->lock);
+		len = (size_t)scnprintf(kbuf, 2048U, "%u\n", grp->cfg.ub_ufs2zram_ratio);
+		spin_unlock(&grp->lock);
+		break;
+	case DIJUN_MCGF_SWAP_FULL_RATIO:
+		spin_lock(&grp->lock);
+		len = (size_t)scnprintf(kbuf, 2048U, "%u\n", grp->cfg.swap_full_ratio);
+		spin_unlock(&grp->lock);
+		break;
+	case DIJUN_MCGF_PRE_DECOMPRESS_ENABLE:
+		spin_lock(&grp->lock);
+		len = (size_t)scnprintf(kbuf, 2048U, "%u\n", grp->cfg.pre_decompress_enable);
+		spin_unlock(&grp->lock);
+		break;
+	case DIJUN_MCGF_CGROUP_PROCS_INFO: {
+		s32 pids_copy[DIJUN_MEMCG_PIDS_PER_GROUP];
+		unsigned int pcnt, i;
+
+		spin_lock(&grp->lock);
+		pcnt = grp->cfg.pid_count;
+		if (pcnt > DIJUN_MEMCG_PIDS_PER_GROUP)
+			pcnt = DIJUN_MEMCG_PIDS_PER_GROUP;
+		if (pcnt > 0U)
+			memcpy(pids_copy, grp->cfg.pids, pcnt * sizeof(s32));
+		spin_unlock(&grp->lock);
+
+		for (i = 0U; i < pcnt && len + 34U <= kcap; i++) {
+			char comm[TASK_COMM_LEN];
+			short oom_adj = 0;
+			bool alive = false;
+
+			rcu_read_lock();
+			{
+				struct pid *vp = find_vpid(pids_copy[i]);
+				struct task_struct *t = vp ? pid_task(vp, PIDTYPE_PID) : NULL;
+
+				if (t) {
+					struct signal_struct *sig;
+
+					task_lock(t);
+					strscpy(comm, t->comm, sizeof(comm));
+					sig = READ_ONCE(t->signal);
+					if (sig)
+						oom_adj = READ_ONCE(sig->oom_score_adj);
+					task_unlock(t);
+					alive = true;
+				}
+			}
+			rcu_read_unlock();
+			if (alive)
+				len += (size_t)scnprintf(kbuf + len, kcap - len, "%d %hd %s\n",
+							 pids_copy[i], oom_adj, comm);
+		}
+		break;
+	}
+	case DIJUN_MCGF_PSI_REPORT_DYNAMIC_PARAM:
+		spin_lock(&grp->lock);
+		len = (size_t)scnprintf(kbuf, 2048U, "%s\n", grp->cfg.psi_report_dynamic_param);
+		spin_unlock(&grp->lock);
+		break;
+	case DIJUN_MCGF_OOM_CONTROL:
+		spin_lock(&grp->lock);
+		len = (size_t)scnprintf(kbuf, 2048U, "oom_kill_disable %u\nunder_oom 0\n",
+					grp->cfg.oom_kill_disable);
+		spin_unlock(&grp->lock);
+		break;
+	case DIJUN_MCGF_PRESSURE_LEVEL:
+		spin_lock(&grp->lock);
+		len = (size_t)scnprintf(kbuf, 2048U, "%s\n", grp->cfg.pressure_level);
+		spin_unlock(&grp->lock);
+		break;
+	case DIJUN_MCGF_CGROUP_PROCS:
+	case DIJUN_MCGF_TASKS: {
+		s32 pids_copy[DIJUN_MEMCG_PIDS_PER_GROUP];
+		unsigned int pcnt, i;
+
+		spin_lock(&grp->lock);
+		pcnt = grp->cfg.pid_count;
+		if (pcnt > DIJUN_MEMCG_PIDS_PER_GROUP)
+			pcnt = DIJUN_MEMCG_PIDS_PER_GROUP;
+		if (pcnt > 0U)
+			memcpy(pids_copy, grp->cfg.pids, pcnt * sizeof(s32));
+		spin_unlock(&grp->lock);
+
+		for (i = 0U; i < pcnt && len + 16U < 2048U; i++) {
+			rcu_read_lock();
+			if (find_vpid(pids_copy[i]))
+				len += (size_t)scnprintf(kbuf + len, 2048U - len, "%d\n", pids_copy[i]);
+			rcu_read_unlock();
+		}
+		break;
+	}
+	case DIJUN_MCGF_FORCE_SHRINK_ANON_BYCOUNT:
+	case DIJUN_MCGF_FORCE_SHRINK_ANON:
+	case DIJUN_MCGF_FORCE_SHRINK_ALL:
+	case DIJUN_MCGF_FORCE_SHRINK_FILE:
+	case DIJUN_MCGF_FORCE_SWAPOUT:
+	case DIJUN_MCGF_RECLAIM_WMARK_SWAP:
+	case DIJUN_MCGF_FORCE_SHRINK_PURGEABLE:
+	case DIJUN_MCGF_FORCE_SOFT_LIMIT_RECLAIM:
+	case DIJUN_MCGF_FORCE_SWAPIN:
+		spin_lock(&grp->lock);
+		len = (size_t)scnprintf(kbuf, 2048U,
+					"shrink=%llu swapout=%llu wmark_swap=%llu swapin=%llu soft_limit=%llu purgeable=%llu\n",
+					(unsigned long long)grp->cfg.force_shrink_ops,
+					(unsigned long long)grp->cfg.force_swapout_ops,
+					(unsigned long long)grp->cfg.reclaim_wmark_swap_ops,
+					(unsigned long long)grp->cfg.force_swapin_ops,
+					(unsigned long long)grp->cfg.force_soft_limit_ops,
+					(unsigned long long)grp->cfg.force_shrink_purgeable_ops);
+		spin_unlock(&grp->lock);
+		break;
+	default:
+		len = (size_t)scnprintf(kbuf, 2048U, "0\n");
+		break;
+	}
+
+	ret = simple_read_from_buffer(ubuf, count, ppos, kbuf, len);
+	kfree(kbuf);
+	return ret;
+}
+
+static int dijun_memcg_attach_pid(struct dijun_memcg_group *target, s32 pid)
+{
+	struct dijun_memcg_sb_state *st = target->sb_state;
+	struct dijun_memcg_group *g;
+	s32 root_pid = 0;
+	int rc;
+
+	if (pid < 0)
+		return -EINVAL;
+	if (pid == 0) {
+		root_pid = (s32)task_tgid_nr(current);
+	} else {
+		struct pid *vp;
+
+		rcu_read_lock();
+		vp = find_vpid(pid);
+		if (vp)
+			root_pid = (s32)pid_nr(vp);
+		rcu_read_unlock();
+	}
+	if (root_pid <= 0)
+		return -ESRCH;
+
+	/*
+	 * Insert into target FIRST before detaching from any previous group so
+	 * an -ENOSPC failure never orphans pid from its prior memcg. Preserves
+	 * strict st->lock -> grp->lock ordering with zero nested grp locks.
+	 */
+	spin_lock(&st->lock);
+	if (target->unlinked) {
+		spin_unlock(&st->lock);
+		return -ENOENT;
+	}
+	spin_lock(&target->lock);
+	rc = dijun_memcg_pid_add(&target->cfg, root_pid);
+	if (rc == -ENOSPC && task_tgid_nr(current) == task_tgid_vnr(current)) {
+		/* Prune exited root-ns PIDs (only when caller is in root pid_ns) and retry once */
+		unsigned int i = 0U;
+
+		rcu_read_lock();
+		while (i < target->cfg.pid_count) {
+			if (!find_vpid(target->cfg.pids[i])) {
+				(void)dijun_memcg_pid_remove(&target->cfg, target->cfg.pids[i]);
+				continue;
+			}
+			i++;
+		}
+		rcu_read_unlock();
+		rc = dijun_memcg_pid_add(&target->cfg, root_pid);
+	}
+	spin_unlock(&target->lock);
+	if (rc != 0) {
+		spin_unlock(&st->lock);
+		return rc;
+	}
+	list_for_each_entry(g, &st->groups, sb_node) {
+		if (g == target)
+			continue;
+		spin_lock(&g->lock);
+		(void)dijun_memcg_pid_remove(&g->cfg, root_pid);
+		spin_unlock(&g->lock);
+	}
+	spin_unlock(&st->lock);
+	return 0;
+}
+
+static ssize_t dijun_memcg_file_write(struct file *file, const char __user *ubuf,
+				      size_t count, loff_t *ppos)
+{
+	struct dijun_memcg_inode_priv *priv = file->private_data;
+	struct dijun_memcg_group *grp;
+	char kbuf[DIJUN_MEMCG_PARAM_BUF_MAX];
+	loff_t next_pos = 0;
+	int rc = 0;
+
+	if (!priv || !priv->grp)
+		return -ENOENT;
+	if (!dijun_memcg_current_write_allowed())
+		return -EACCES;
+	rc = dijun_nmq_check_ppos(ppos, count, &next_pos);
+	if (rc != 0)
+		return rc;
+	if (count == 0U || count >= sizeof(kbuf))
+		return -EINVAL;
+	if (copy_from_user(kbuf, ubuf, count))
+		return -EFAULT;
+	rc = dijun_memcg_validate_write_buf(kbuf, count, sizeof(kbuf), NULL);
+	if (rc != 0)
+		return rc;
+
+	grp = priv->grp;
+
+	/*
+	 * Eventfd registration and PID attachment acquire external/parent locks
+	 * or may sleep before updating grp; both enforce authoritative unlinked
+	 * checks under their final critical sections to close rmdir TOCTOU.
+	 */
+	if (priv->file_id == DIJUN_MCGF_ZSWAPD_PRESSURE ||
+	    priv->file_id == DIJUN_MCGF_LEDGER_PRESSURE) {
+		int efd = -1;
+		u32 lvl = 0U;
+		struct eventfd_ctx *ctx;
+		struct eventfd_ctx *old = NULL;
+
+		spin_lock(&grp->lock);
+		if (grp->unlinked) {
+			spin_unlock(&grp->lock);
+			return -ENOENT;
+		}
+		spin_unlock(&grp->lock);
+
+		if (priv->file_id == DIJUN_MCGF_LEDGER_PRESSURE)
+			rc = dijun_memcg_parse_ledger_pressure_reg(kbuf, &efd, &lvl);
+		else
+			rc = dijun_memcg_parse_pressure_reg(kbuf, &efd, &lvl);
+		if (rc != 0)
+			return rc;
+		ctx = eventfd_ctx_fdget(efd);
+		if (IS_ERR(ctx))
+			return PTR_ERR(ctx);
+		spin_lock(&grp->lock);
+		if (grp->unlinked) {
+			spin_unlock(&grp->lock);
+			eventfd_ctx_put(ctx);
+			return -ENOENT;
+		}
+		if (priv->file_id == DIJUN_MCGF_ZSWAPD_PRESSURE) {
+			old = grp->zswapd_efds[lvl % DIJUN_MEMCG_PRESSURE_SLOTS];
+			grp->zswapd_efds[lvl % DIJUN_MEMCG_PRESSURE_SLOTS] = ctx;
+		} else {
+			old = grp->ledger_efds[lvl % DIJUN_MEMCG_PRESSURE_SLOTS];
+			grp->ledger_efds[lvl % DIJUN_MEMCG_PRESSURE_SLOTS] = ctx;
+		}
+		spin_unlock(&grp->lock);
+		if (old)
+			eventfd_ctx_put(old);
+		if (ppos)
+			*ppos = next_pos;
+		return (ssize_t)count;
+	}
+
+	if (priv->file_id == DIJUN_MCGF_CGROUP_PROCS ||
+	    priv->file_id == DIJUN_MCGF_TASKS) {
+		s32 pid = 0;
+
+		spin_lock(&grp->lock);
+		if (grp->unlinked) {
+			spin_unlock(&grp->lock);
+			return -ENOENT;
+		}
+		spin_unlock(&grp->lock);
+
+		rc = dijun_nmq_parse_s32_exact(kbuf, 0, INT_MAX, &pid);
+		if (rc == 0)
+			rc = dijun_memcg_attach_pid(grp, pid);
+		if (rc == 0 && ppos)
+			*ppos = next_pos;
+		return (rc == 0) ? (ssize_t)count : (ssize_t)rc;
+	}
+
+	/*
+	 * All remaining control writes execute non-sleeping parsing and cfg
+	 * assignment under a single grp->lock hold with authoritative unlinked
+	 * verification (zero TOCTOU dirty writes vs concurrent dijun_memcg_rmdir).
+	 */
+	spin_lock(&grp->lock);
+	if (grp->unlinked) {
+		spin_unlock(&grp->lock);
+		return -ENOENT;
+	}
+
+	switch (priv->file_id) {
+	case DIJUN_MCGF_NAME:
+		rc = dijun_memcg_parse_name(&grp->cfg, kbuf);
+		break;
+	case DIJUN_MCGF_APP_SCORE:
+		rc = dijun_memcg_parse_score(&grp->cfg, kbuf);
+		break;
+	case DIJUN_MCGF_SINGLE_PARAM:
+		rc = dijun_memcg_parse_single_param(&grp->cfg, kbuf);
+		break;
+	case DIJUN_MCGF_SOFT_LIMIT_PARAM:
+		rc = dijun_memcg_parse_text_param(grp->cfg.soft_limit_param,
+						  sizeof(grp->cfg.soft_limit_param), kbuf);
+		break;
+	case DIJUN_MCGF_SOFT_LIMIT_BYTES: {
+		u64 uv = 0ULL;
+
+		rc = dijun_memcg_parse_limit_bytes(kbuf, &uv);
+		if (rc == 0)
+			grp->cfg.soft_limit_bytes = uv;
+		break;
+	}
+	case DIJUN_MCGF_LIMIT_BYTES: {
+		u64 uv = 0ULL;
+
+		rc = dijun_memcg_parse_limit_bytes(kbuf, &uv);
+		if (rc == 0)
+			grp->cfg.limit_bytes = uv;
+		break;
+	}
+	case DIJUN_MCGF_MEMSW_LIMIT_BYTES: {
+		u64 uv = 0ULL;
+
+		rc = dijun_memcg_parse_limit_bytes(kbuf, &uv);
+		if (rc == 0)
+			grp->cfg.memsw_limit_bytes = uv;
+		break;
+	}
+	case DIJUN_MCGF_AVAIL_LRU_ANON_WMARK: {
+		u64 v = 0ULL;
+
+		rc = dijun_nmq_parse_u64_exact(kbuf, 0ULL, 1048576ULL, &v);
+		if (rc == 0)
+			grp->cfg.avail_lru_anon_wmark = (u32)v;
+		break;
+	}
+	case DIJUN_MCGF_AVAIL_BUFFERS:
+		rc = dijun_memcg_parse_text_param(grp->cfg.avail_buffers,
+						  sizeof(grp->cfg.avail_buffers), kbuf);
+		break;
+	case DIJUN_MCGF_ZSWAPD_ADAPTIVE: {
+		u64 v = 0ULL;
+
+		rc = dijun_nmq_parse_u64_exact(kbuf, 0ULL, 1ULL, &v);
+		if (rc == 0)
+			grp->cfg.zswapd_adaptive_enable = (u32)v;
+		break;
+	}
+	case DIJUN_MCGF_FORCE_SHRINK_ANON_BYCOUNT:
+	case DIJUN_MCGF_FORCE_SHRINK_ANON:
+	case DIJUN_MCGF_FORCE_SHRINK_ALL:
+	case DIJUN_MCGF_FORCE_SHRINK_FILE: {
+		char tmp[DIJUN_MEMCG_PARAM_BUF_MAX];
+
+		rc = dijun_memcg_parse_text_param(tmp, sizeof(tmp), kbuf);
+		if (rc == 0)
+			grp->cfg.force_shrink_ops++;
+		break;
+	}
+	case DIJUN_MCGF_FORCE_SWAPOUT: {
+		char tmp[DIJUN_MEMCG_PARAM_BUF_MAX];
+
+		rc = dijun_memcg_parse_text_param(tmp, sizeof(tmp), kbuf);
+		if (rc == 0)
+			grp->cfg.force_swapout_ops++;
+		break;
+	}
+	case DIJUN_MCGF_RECLAIM_WMARK_SWAP: {
+		char tmp[DIJUN_MEMCG_PARAM_BUF_MAX];
+
+		rc = dijun_memcg_parse_text_param(tmp, sizeof(tmp), kbuf);
+		if (rc == 0)
+			grp->cfg.reclaim_wmark_swap_ops++;
+		break;
+	}
+	case DIJUN_MCGF_PSI_REPORT_DYNAMIC_PARAM:
+		rc = dijun_memcg_parse_text_param(grp->cfg.psi_report_dynamic_param,
+						  sizeof(grp->cfg.psi_report_dynamic_param), kbuf);
+		break;
+	case DIJUN_MCGF_OOM_CONTROL: {
+		u64 v = 0ULL;
+
+		rc = dijun_nmq_parse_u64_exact(kbuf, 0ULL, 1ULL, &v);
+		if (rc == 0)
+			grp->cfg.oom_kill_disable = (u32)v;
+		break;
+	}
+	case DIJUN_MCGF_PRESSURE_LEVEL:
+		rc = dijun_memcg_parse_text_param(grp->cfg.pressure_level,
+						  sizeof(grp->cfg.pressure_level), kbuf);
+		break;
+	case DIJUN_MCGF_EVENT_CONTROL: {
+		char tmp[DIJUN_MEMCG_PARAM_BUF_MAX];
+
+		rc = dijun_memcg_parse_text_param(tmp, sizeof(tmp), kbuf);
+		break;
+	}
+	case DIJUN_MCGF_LEDGER_LIMIT: {
+		u64 lim = ~0ULL;
+
+		rc = dijun_memcg_parse_ledger_limit(kbuf, &lim);
+		if (rc == 0)
+			grp->cfg.ledger_limit_bytes = lim;
+		break;
+	}
+	case DIJUN_MCGF_GPU_RECLAIMED:
+		rc = dijun_memcg_parse_text_param(grp->cfg.gpu_reclaimed,
+						  sizeof(grp->cfg.gpu_reclaimed), kbuf);
+		break;
+	case DIJUN_MCGF_ZRAM_WM_RATIO: {
+		u64 v = 0ULL;
+
+		rc = dijun_nmq_parse_u64_exact(kbuf, 0ULL, 100ULL, &v);
+		if (rc == 0)
+			grp->cfg.zram_wm_ratio = (u32)v;
+		break;
+	}
+	case DIJUN_MCGF_UB_UFS2ZRAM_RATIO: {
+		u64 v = 0ULL;
+
+		rc = dijun_nmq_parse_u64_exact(kbuf, 0ULL, 100ULL, &v);
+		if (rc == 0)
+			grp->cfg.ub_ufs2zram_ratio = (u32)v;
+		break;
+	}
+	case DIJUN_MCGF_SWAP_FULL_RATIO: {
+		u64 v = 0ULL;
+
+		rc = dijun_nmq_parse_u64_exact(kbuf, 0ULL, 100ULL, &v);
+		if (rc == 0)
+			grp->cfg.swap_full_ratio = (u32)v;
+		break;
+	}
+	case DIJUN_MCGF_PRE_DECOMPRESS_ENABLE: {
+		u64 v = 0ULL;
+
+		rc = dijun_nmq_parse_u64_exact(kbuf, 0ULL, 1ULL, &v);
+		if (rc == 0)
+			grp->cfg.pre_decompress_enable = (u32)v;
+		break;
+	}
+	case DIJUN_MCGF_FORCE_SHRINK_PURGEABLE: {
+		char tmp[DIJUN_MEMCG_PARAM_BUF_MAX];
+
+		rc = dijun_memcg_parse_text_param(tmp, sizeof(tmp), kbuf);
+		if (rc == 0)
+			grp->cfg.force_shrink_purgeable_ops++;
+		break;
+	}
+	case DIJUN_MCGF_FORCE_SOFT_LIMIT_RECLAIM: {
+		char tmp[DIJUN_MEMCG_PARAM_BUF_MAX];
+
+		rc = dijun_memcg_parse_text_param(tmp, sizeof(tmp), kbuf);
+		if (rc == 0)
+			grp->cfg.force_soft_limit_ops++;
+		break;
+	}
+	case DIJUN_MCGF_FORCE_SWAPIN: {
+		char tmp[DIJUN_MEMCG_PARAM_BUF_MAX];
+
+		rc = dijun_memcg_parse_text_param(tmp, sizeof(tmp), kbuf);
+		if (rc == 0)
+			grp->cfg.force_swapin_ops++;
+		break;
+	}
+	default:
+		rc = -EACCES;
+		break;
+	}
+	spin_unlock(&grp->lock);
+
+	if (rc == 0 && ppos)
+		*ppos = next_pos;
+	return (rc == 0) ? (ssize_t)count : (ssize_t)rc;
+}
+
+static const struct file_operations g_dijun_memcg_file_fops = {
+	.owner   = THIS_MODULE,
+	.open    = dijun_memcg_file_open,
+	.release = dijun_memcg_file_release,
+	.read    = dijun_memcg_file_read,
+	.write   = dijun_memcg_file_write,
+	.llseek  = generic_file_llseek,
+};
+
+static const struct inode_operations g_dijun_memcg_dir_iops;
+
+static struct inode *dijun_memcg_make_inode(struct super_block *sb, umode_t mode,
+					    kuid_t uid, kgid_t gid,
+					    struct dijun_memcg_group *grp, int file_id)
+{
+	struct dijun_memcg_sb_state *st = sb->s_fs_info;
+	struct dijun_memcg_inode_priv *priv;
+	struct inode *inode;
+
+	priv = kmalloc(sizeof(*priv), GFP_KERNEL);
+	if (!priv)
+		return NULL;
+	inode = new_inode(sb);
+	if (!inode) {
+		kfree(priv);
+		return NULL;
+	}
+	kref_get(&grp->ref);
+	priv->grp = grp;
+	priv->file_id = file_id;
+
+	inode->i_ino = (unsigned long)atomic64_inc_return(&st->next_ino);
+	inode->i_mode = mode;
+	inode->i_uid = uid;
+	inode->i_gid = gid;
+	simple_inode_init_ts(inode);
+	inode->i_private = priv;
+	if (S_ISDIR(mode)) {
+		set_nlink(inode, 2U);
+		inode->i_op = &g_dijun_memcg_dir_iops;
+		inode->i_fop = &simple_dir_operations;
+	} else {
+		inode->i_fop = &g_dijun_memcg_file_fops;
+	}
+	return inode;
+}
+
+static int dijun_memcg_populate_dir(struct super_block *sb, struct dentry *dir_dentry,
+				    kuid_t uid, kgid_t gid,
+				    struct dijun_memcg_group *grp)
+{
+	int i;
+
+	for (i = 0; i < DIJUN_MCGF_COUNT; i++) {
+		struct dentry *d;
+		struct inode *inode;
+
+		d = d_alloc_name(dir_dentry, g_dijun_memcg_ctl_names[i]);
+		if (!d)
+			goto err_rollback;
+		inode = dijun_memcg_make_inode(sb, S_IFREG | 0664, uid, gid, grp, i);
+		if (!inode) {
+			dput(d);
+			goto err_rollback;
+		}
+		d_add(d, inode);
+		grp->ctl_dentries[i] = d;
+	}
+	return 0;
+
+err_rollback:
+	while (--i >= 0) {
+		if (grp->ctl_dentries[i]) {
+			if (d_inode(grp->ctl_dentries[i]))
+				clear_nlink(d_inode(grp->ctl_dentries[i]));
+			d_drop(grp->ctl_dentries[i]);
+			dput(grp->ctl_dentries[i]);
+			grp->ctl_dentries[i] = NULL;
+		}
+	}
+	return -ENOMEM;
+}
+
+static struct dentry *dijun_memcg_mkdir(struct mnt_idmap *idmap, struct inode *dir,
+					struct dentry *dentry, umode_t mode)
+{
+	struct dijun_memcg_inode_priv *ppriv = dir->i_private;
+	struct dijun_memcg_group *parent;
+	struct dijun_memcg_sb_state *st;
+	struct dijun_memcg_group *grp;
+	struct inode *inode;
+	kuid_t owner_uid;
+	kgid_t owner_gid;
+	int rc;
+
+	(void)idmap;
+	if (!ppriv || !ppriv->grp)
+		return ERR_PTR(-ENOENT);
+	if (!dijun_memcg_current_write_allowed())
+		return ERR_PTR(-EACCES);
+
+	parent = ppriv->grp;
+	st = parent->sb_state;
+	if (parent->depth >= DIJUN_MEMCG_MAX_DEPTH)
+		return ERR_PTR(-ENOSPC);
+	if (dentry->d_name.len == 0U || dentry->d_name.len >= DIJUN_MEMCG_NAME_MAX)
+		return ERR_PTR(-ENAMETOOLONG);
+
+	grp = kzalloc(sizeof(*grp), GFP_KERNEL);
+	if (!grp)
+		return ERR_PTR(-ENOMEM);
+	kref_init(&grp->ref);
+	spin_lock_init(&grp->lock);
+	INIT_LIST_HEAD(&grp->sb_node);
+	grp->sb_state = st;
+	kref_get(&parent->ref);
+	grp->parent = parent;
+	grp->depth = parent->depth + 1U;
+	dijun_memcg_cfg_init(&grp->cfg, dentry->d_name.name);
+
+	spin_lock(&st->lock);
+	if (parent->unlinked) {
+		spin_unlock(&st->lock);
+		kref_put(&grp->ref, dijun_memcg_group_release);
+		return ERR_PTR(-ENOENT);
+	}
+	if (st->group_count >= DIJUN_MEMCG_MAX_GROUPS) {
+		spin_unlock(&st->lock);
+		kref_put(&grp->ref, dijun_memcg_group_release);
+		return ERR_PTR(-ENOSPC);
+	}
+	st->group_count++;
+	parent->child_dir_count++;
+	list_add_tail(&grp->sb_node, &st->groups);
+	spin_unlock(&st->lock);
+
+	owner_uid = current_fsuid();
+	owner_gid = (from_kuid_munged(&init_user_ns, owner_uid) == DIJUN_UID_ROOT) ?
+		    make_kgid(&init_user_ns, DIJUN_UID_SYSTEM) : current_fsgid();
+
+	inode = dijun_memcg_make_inode(dir->i_sb, S_IFDIR | (mode & 0777) | 0755,
+				       owner_uid, owner_gid, grp, -1);
+	if (!inode) {
+		rc = -ENOMEM;
+		goto err_unlist;
+	}
+	/* Hold child i_rwsem across d_instantiate + populate_dir:
+	 * 1) d_instantiate MUST precede d_add() so d_parent->d_inode is non-NULL
+	 *    when fsnotify_update_flags(child) reads parent i_fsnotify_mask;
+	 * 2) holding inode_lock_nested(I_MUTEX_CHILD) blocks concurrent lookup_slow
+	 *    and readdir until all 42 control dentries are hashed, avoiding ENOENT
+	 *    or duplicate negative-dentry races. */
+	inode_lock_nested(inode, I_MUTEX_CHILD);
+	d_instantiate(dentry, inode);
+	rc = dijun_memcg_populate_dir(dir->i_sb, dentry, owner_uid, owner_gid, grp);
+	if (rc != 0) {
+		inode->i_flags |= S_DEAD;
+		clear_nlink(inode);
+		d_drop(dentry);
+		inode_unlock(inode);
+		goto err_unlist;
+	}
+	dget(dentry); /* Pin directory dentry in core (matches ramfs / kill_litter_super) */
+	inc_nlink(dir);
+	inode_unlock(inode);
+	/* Tree-owned inodes now hold refs on grp; drop creator temp ref */
+	kref_put(&grp->ref, dijun_memcg_group_release);
+	return NULL;
+
+err_unlist:
+	spin_lock(&st->lock);
+	list_del_init(&grp->sb_node);
+	if (parent->child_dir_count > 0U)
+		parent->child_dir_count--;
+	if (st->group_count > 0U)
+		st->group_count--;
+	spin_lock(&grp->lock);
+	grp->unlinked = true;
+	spin_unlock(&grp->lock);
+	spin_unlock(&st->lock);
+	kref_put(&grp->ref, dijun_memcg_group_release);
+	return ERR_PTR(rc);
+}
+
+static int dijun_memcg_rmdir(struct inode *dir, struct dentry *dentry)
+{
+	struct inode *target_inode = d_inode(dentry);
+	struct dijun_memcg_inode_priv *tpriv = target_inode ? target_inode->i_private : NULL;
+	struct dijun_memcg_group *grp;
+	struct dijun_memcg_sb_state *st;
+	struct eventfd_ctx *stale_efds[DIJUN_MEMCG_PRESSURE_SLOTS * 2U];
+	unsigned int n_stale = 0U;
+	int i;
+
+	if (!tpriv || !tpriv->grp || !tpriv->grp->parent)
+		return -EBUSY;
+	if (!dijun_memcg_current_write_allowed())
+		return -EACCES;
+
+	grp = tpriv->grp;
+	st = grp->sb_state;
+
+	spin_lock(&st->lock);
+	if (grp->unlinked) {
+		spin_unlock(&st->lock);
+		return -ENOENT;
+	}
+	if (grp->child_dir_count > 0U) {
+		spin_unlock(&st->lock);
+		return -ENOTEMPTY;
+	}
+	spin_lock(&grp->lock);
+	grp->unlinked = true;
+	for (i = 0; i < (int)DIJUN_MEMCG_PRESSURE_SLOTS; i++) {
+		if (grp->zswapd_efds[i]) {
+			stale_efds[n_stale++] = grp->zswapd_efds[i];
+			grp->zswapd_efds[i] = NULL;
+		}
+		if (grp->ledger_efds[i]) {
+			stale_efds[n_stale++] = grp->ledger_efds[i];
+			grp->ledger_efds[i] = NULL;
+		}
+	}
+	spin_unlock(&grp->lock);
+	list_del_init(&grp->sb_node);
+	if (grp->parent->child_dir_count > 0U)
+		grp->parent->child_dir_count--;
+	if (st->group_count > 0U)
+		st->group_count--;
+	spin_unlock(&st->lock);
+
+	for (i = 0; i < (int)n_stale; i++)
+		eventfd_ctx_put(stale_efds[i]);
+
+	for (i = 0; i < DIJUN_MCGF_COUNT; i++) {
+		if (grp->ctl_dentries[i]) {
+			struct dentry *cd = grp->ctl_dentries[i];
+
+			grp->ctl_dentries[i] = NULL;
+			if (d_inode(cd))
+				clear_nlink(d_inode(cd));
+			d_drop(cd);
+			dput(cd);
+		}
+	}
+	clear_nlink(target_inode);
+	drop_nlink(dir);
+	dput(dentry); /* Drop extra pin taken in dijun_memcg_mkdir; vfs_rmdir unhashes */
+	return 0;
+}
+
+static const struct inode_operations g_dijun_memcg_dir_iops = {
+	.lookup = simple_lookup,
+	.mkdir  = dijun_memcg_mkdir,
+	.rmdir  = dijun_memcg_rmdir,
+};
+
+static void dijun_memcg_evict_inode(struct inode *inode)
+{
+	struct dijun_memcg_inode_priv *priv = inode->i_private;
+
+	clear_inode(inode);
+	if (priv) {
+		inode->i_private = NULL;
+		if (priv->grp)
+			kref_put(&priv->grp->ref, dijun_memcg_group_release);
+		kfree(priv);
+	}
+}
+
+static const struct super_operations g_dijun_memcg_sops = {
+	.statfs      = simple_statfs,
+	.evict_inode = dijun_memcg_evict_inode,
+};
+
+static int dijun_memcg_fill_super(struct super_block *sb, struct fs_context *fc)
+{
+	struct dijun_memcg_sb_state *st;
+	struct dijun_memcg_group *root_grp;
+	struct inode *root_inode;
+	struct dentry *root_dentry;
+	int rc;
+
+	(void)fc;
+	st = kzalloc(sizeof(*st), GFP_KERNEL);
+	if (!st)
+		return -ENOMEM;
+	spin_lock_init(&st->lock);
+	INIT_LIST_HEAD(&st->groups);
+	atomic64_set(&st->next_ino, 1);
+
+	root_grp = kzalloc(sizeof(*root_grp), GFP_KERNEL);
+	if (!root_grp) {
+		kfree(st);
+		return -ENOMEM;
+	}
+	kref_init(&root_grp->ref);
+	spin_lock_init(&root_grp->lock);
+	INIT_LIST_HEAD(&root_grp->sb_node);
+	root_grp->sb_state = st;
+	root_grp->parent = NULL;
+	root_grp->depth = 0U;
+	dijun_memcg_cfg_init(&root_grp->cfg, "Root");
+
+	sb->s_fs_info = st;
+	sb->s_op = &g_dijun_memcg_sops;
+	sb->s_d_flags = DCACHE_DONTCACHE;
+	sb->s_magic = DIJUN_MEMCG_SUPER_MAGIC;
+	sb->s_blocksize = PAGE_SIZE;
+	sb->s_blocksize_bits = PAGE_SHIFT;
+	sb->s_maxbytes = MAX_LFS_FILESIZE;
+	sb->s_time_gran = 1;
+
+	spin_lock(&st->lock);
+	st->group_count = 1U;
+	list_add_tail(&root_grp->sb_node, &st->groups);
+	spin_unlock(&st->lock);
+
+	root_inode = dijun_memcg_make_inode(sb, S_IFDIR | 0755,
+					    make_kuid(&init_user_ns, DIJUN_UID_ROOT),
+					    make_kgid(&init_user_ns, DIJUN_UID_SYSTEM),
+					    root_grp, -1);
+	if (!root_inode) {
+		rc = -ENOMEM;
+		goto err_root;
+	}
+	root_dentry = d_make_root(root_inode);
+	if (!root_dentry) {
+		rc = -ENOMEM;
+		goto err_root;
+	}
+	rc = dijun_memcg_populate_dir(sb, root_dentry,
+				      make_kuid(&init_user_ns, DIJUN_UID_ROOT),
+				      make_kgid(&init_user_ns, DIJUN_UID_SYSTEM),
+				      root_grp);
+	if (rc != 0) {
+		dput(root_dentry);
+		goto err_root;
+	}
+	sb->s_root = root_dentry;
+	kref_put(&root_grp->ref, dijun_memcg_group_release);
+	atomic_inc(&g_memcg_mounts);
+	return 0;
+
+err_root:
+	spin_lock(&st->lock);
+	list_del_init(&root_grp->sb_node);
+	st->group_count = 0U;
+	spin_unlock(&st->lock);
+	kref_put(&root_grp->ref, dijun_memcg_group_release);
+	sb->s_fs_info = NULL;
+	kfree(st);
+	return rc;
+}
+
+static int dijun_memcg_parse_param(struct fs_context *fc, struct fs_parameter *param)
+{
+	(void)fc;
+	(void)param;
+	return 0;
+}
+
+static int dijun_memcg_get_tree(struct fs_context *fc)
+{
+	return get_tree_nodev(fc, dijun_memcg_fill_super);
+}
+
+static const struct fs_context_operations g_dijun_memcg_fc_ops = {
+	.parse_param = dijun_memcg_parse_param,
+	.get_tree    = dijun_memcg_get_tree,
+};
+
+static int dijun_memcg_init_fs_context(struct fs_context *fc)
+{
+	fc->ops = &g_dijun_memcg_fc_ops;
+	return 0;
+}
+
+static void dijun_memcg_kill_sb(struct super_block *sb)
+{
+	struct dijun_memcg_sb_state *st = sb->s_fs_info;
+
+	kill_litter_super(sb);
+	if (st) {
+		sb->s_fs_info = NULL;
+		kfree(st);
+		atomic_dec(&g_memcg_mounts);
+	}
+}
+
+static struct file_system_type g_dijun_memcg_fs_type = {
+	.owner           = THIS_MODULE,
+	.name            = "dijun_memcg",
+	.init_fs_context = dijun_memcg_init_fs_context,
+	.kill_sb         = dijun_memcg_kill_sb,
 };
 
 /* -------------------------------------------------------------------------
@@ -1611,10 +3020,17 @@ static int __init dijun_hmos_net_mem_qos_init(void)
 			pr_warn("dijun_hmos_net_mem_qos: optional /dev/dijun_workingset skipped (%d)\n", rc);
 	}
 
+	rc = register_filesystem(&g_dijun_memcg_fs_type);
+	if (rc == 0)
+		g_memcg_fs_registered = true;
+	else
+		pr_warn("dijun_hmos_net_mem_qos: register_filesystem(dijun_memcg) failed (%d)\n", rc);
+
 	g_proc_diag = proc_create("dijun_hmos_net_mem_qos", 0444, NULL, &g_proc_diag_ops);
-	pr_info("dijun_hmos_net_mem_qos: loaded (nf_hooks=%d workingset_minor=%d)\n",
+	pr_info("dijun_hmos_net_mem_qos: loaded (nf_hooks=%d workingset_minor=%d memcg_fs=%d)\n",
 		g_nf_hooks_registered ? 1 : 0,
-		g_ws_misc_registered ? g_ws_misc.minor : -1);
+		g_ws_misc_registered ? g_ws_misc.minor : -1,
+		g_memcg_fs_registered ? 1 : 0);
 	return 0;
 
 err_clean_sysctls:
@@ -1643,6 +3059,10 @@ static void __exit dijun_hmos_net_mem_qos_exit(void)
 	if (g_proc_diag) {
 		proc_remove(g_proc_diag);
 		g_proc_diag = NULL;
+	}
+	if (g_memcg_fs_registered) {
+		unregister_filesystem(&g_dijun_memcg_fs_type);
+		g_memcg_fs_registered = false;
 	}
 	if (g_ws_misc_registered) {
 		misc_deregister(&g_ws_misc);
@@ -1677,6 +3097,7 @@ module_init(dijun_hmos_net_mem_qos_init);
 module_exit(dijun_hmos_net_mem_qos_exit);
 
 MODULE_IMPORT_NS("MINIDUMP");
+MODULE_IMPORT_NS("ANDROID_GKI_VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver");
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("dijun-hmos-port");
 MODULE_DESCRIPTION("HarmonyOS NEXT 7.0 foreground network low-latency QoS and MGLRU memory ledger");

@@ -49,12 +49,16 @@ static struct request {
 } req = { .length = 65536 };
 
 #define SET         _IOW('x', 1, struct request)
+#define SET_OWNERID _IOW('x', 2, struct request)
 #define JIT_ENABLE  _IOW('x', 3, unsigned long)
 #define JIT_DISABLE _IOW('x', 4, unsigned long)
+#define SET_APPDIST _IOW('x', 8, char[64])
 
 _Static_assert(SET == 0x40587801, "LP64");
+_Static_assert(SET_OWNERID == 0x40587802, "LP64");
 _Static_assert(JIT_ENABLE == 0x40087803, "LP64");
 _Static_assert(JIT_DISABLE == 0x40087804, "LP64");
+_Static_assert(SET_APPDIST == 0x40407808, "LP64");
 
 static unsigned long region(const char *path)
 {
@@ -298,12 +302,19 @@ int main(int argc, char **argv)
 	}
 	CHECK(dev >= 0);
 	if (!access("/deny", F_OK)) {
+		char dist[64] = { 1 };
+		struct request oreq = { .type = 2, .owner = "5765880207854347801", .api = 14 };
+
+		/* Empty .fs-verity/.hmos_code_sign trust root must fail closed -EACCES */
 		CHECK(ioctl(dev, SET, &req) < 0 && errno == EACCES && !region(self));
+		CHECK(ioctl(dev, SET_OWNERID, &oreq) < 0 && errno == EACCES && !region(self));
+		CHECK(ioctl(dev, SET_APPDIST, dist) < 0 && errno == EACCES && !region(self));
 		CHECK(ioctl(dev, JIT_ENABLE, 1) < 0 && errno == EACCES && !region(self));
 		CHECK(ioctl(dev, JIT_DISABLE, 0) < 0 && errno == EACCES && !region(self));
 		CHECK(ioctl(dev, 0, &req) < 0 && errno == ENOTTY);
-		CHECK(ioctl(dev, 0x40587802, &req) < 0 && errno == ENOTTY);
-		CHECK(ioctl(dev, 0x40407808, &req) < 0 && errno == ENOTTY);
+		CHECK(ioctl(dev, 0x40487805, &req) < 0 && errno == ENOTTY);
+		CHECK(ioctl(dev, 0x4b487806, &req) < 0 && errno == ENOTTY);
+		CHECK(ioctl(dev, 0x40187807, &req) < 0 && errno == ENOTTY);
 		puts("XPM DENY PASS");
 		reboot(RB_POWER_OFF);
 	}
@@ -320,13 +331,33 @@ int main(int argc, char **argv)
 	elf = sample("/mnt/elf", 3);
 	puts("PASS fsverity signed, unsigned and changed payload");
 
-	/* Unknown UAPI commands fail closed with ENOTTY */
+	/* Unknown UAPI commands fail closed with ENOTTY; ownerid/dist validate and seal */
 	CHECK(ioctl(dev, 0, &req) < 0 && errno == ENOTTY);
-	CHECK(ioctl(dev, 0x40587802, &req) < 0 && errno == ENOTTY);
 	CHECK(ioctl(dev, 0x40487805, &req) < 0 && errno == ENOTTY);
 	CHECK(ioctl(dev, 0x4b487806, &req) < 0 && errno == ENOTTY);
 	CHECK(ioctl(dev, 0x40187807, &req) < 0 && errno == ENOTTY);
-	CHECK(ioctl(dev, 0x40407808, &req) < 0 && errno == ENOTTY);
+	{
+		struct request oreq = { .type = 1, .api = 14 };
+		char dist[64] = { 1 };
+
+		/* Reject non-zero length on SET_OWNERID and out-of-range dist */
+		oreq.length = 4096;
+		CHECK(ioctl(dev, SET_OWNERID, &oreq) < 0 && errno == EINVAL);
+		oreq.length = 0;
+		CHECK(!ioctl(dev, SET_OWNERID, &oreq));
+		CHECK(!ioctl(dev, SET_OWNERID, &oreq));
+		oreq.type = 2;
+		strcpy(oreq.owner, "5765880207854347801");
+		CHECK(ioctl(dev, SET_OWNERID, &oreq) < 0 && errno == EEXIST);
+
+		dist[0] = 9;
+		CHECK(ioctl(dev, SET_APPDIST, dist) < 0 && errno == EINVAL);
+		dist[0] = 1;
+		CHECK(!ioctl(dev, SET_APPDIST, dist));
+		CHECK(!ioctl(dev, SET_APPDIST, dist));
+		dist[0] = 2;
+		CHECK(ioctl(dev, SET_APPDIST, dist) < 0 && errno == EEXIST);
+	}
 	req.type = 1;
 	CHECK(ioctl(dev, SET, &req) < 0 && errno == EOPNOTSUPP);
 	req.type = 0;

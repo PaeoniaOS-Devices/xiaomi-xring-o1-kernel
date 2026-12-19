@@ -1381,18 +1381,90 @@ static inline int dijun_vip_bridge_handle_rtg_enable(
 	return 0;
 }
 
-static inline int dijun_vip_bridge_bind_single_rtg_tid(
+static inline bool dijun_vip_group_contains_tid(
+	const struct dijun_rtg_group_entry *grp, int tid)
+{
+	unsigned int i;
+
+	if (!grp || tid <= 0)
+		return false;
+	for (i = 0U; i < grp->tid_count; i++) {
+		if (grp->tids[i] == tid)
+			return true;
+	}
+	return false;
+}
+
+static inline void dijun_vip_restore_group_order(
+	struct dijun_rtg_group_entry *grp,
+	const int *orig_tids,
+	unsigned int orig_tid_count)
+{
+	int ordered[DIJUN_RTG_GRP_THREAD_CAP];
+	unsigned int out_n = 0U;
+	unsigned int i, j;
+
+	if (!grp || !orig_tids)
+		return;
+	if (orig_tid_count > DIJUN_RTG_GRP_THREAD_CAP)
+		orig_tid_count = DIJUN_RTG_GRP_THREAD_CAP;
+
+	memset(ordered, 0, sizeof(ordered));
+	for (i = 0U; i < orig_tid_count; i++) {
+		int t = orig_tids[i];
+
+		if (t <= 0 || !dijun_vip_group_contains_tid(grp, t))
+			continue;
+		if (out_n < DIJUN_RTG_GRP_THREAD_CAP)
+			ordered[out_n++] = t;
+	}
+	for (i = 0U; i < grp->tid_count; i++) {
+		int t = grp->tids[i];
+		bool seen = false;
+
+		if (t <= 0)
+			continue;
+		for (j = 0U; j < out_n; j++) {
+			if (ordered[j] == t) {
+				seen = true;
+				break;
+			}
+		}
+		if (!seen && out_n < DIJUN_RTG_GRP_THREAD_CAP)
+			ordered[out_n++] = t;
+	}
+	memcpy(grp->tids, ordered, sizeof(ordered));
+	grp->tid_count = out_n;
+}
+
+static inline int dijun_vip_bridge_bind_single_rtg_tid_ex(
 	struct dijun_vip_bridge_state *st,
 	struct dijun_rtg_group_entry *grp,
 	int tid,
 	const struct dijun_vip_caller_ctx *caller,
-	const struct dijun_vip_bridge_ops *ops)
+	const struct dijun_vip_bridge_ops *ops,
+	int *out_evicted_tid,
+	bool defer_victim_sched_restore)
 {
 	int target_tgid = 0;
 	u32 target_uid = 0U;
 	u64 target_start = 0ULL;
+	int existing_idx;
 	int idx;
+	int old_grp_id = 0;
+	int rc;
+	bool already_in_grp;
+	bool need_evict = false;
+	bool evict_pushed = false;
+	int evicted_tid = 0;
+	int evicted_idx = -1;
+	int evict_rc = 0;
+	struct dijun_vip_slot evicted_cand;
+	struct dijun_vip_slot cand;
 	struct dijun_vip_slot *slot;
+
+	if (out_evicted_tid)
+		*out_evicted_tid = 0;
 
 	if (tid <= 0)
 		return -EINVAL;
@@ -1408,38 +1480,128 @@ static inline int dijun_vip_bridge_bind_single_rtg_tid(
 		target_uid = caller->uid;
 	}
 
-	idx = dijun_vip_find_slot_idx(st, tid, true, ops);
+	existing_idx = dijun_vip_find_slot_idx(st, tid, false, ops);
+	if (existing_idx >= 0) {
+		cand = st->slots[existing_idx];
+		old_grp_id = cand.rtg_group;
+	} else {
+		memset(&cand, 0, sizeof(cand));
+		cand.tid = tid;
+		cand.uclamp_max = 1024;
+		cand.active = true;
+	}
+	cand.tgid = target_tgid;
+	cand.start_time = target_start;
+	if (caller && cand.owner_tag == 0ULL)
+		cand.owner_tag = caller->owner_tag;
+	cand.rtg_group = grp->grp_id;
+
+	/*
+	 * P2-03: If the target group is full and tid is not yet a member,
+	 * validate and apply the evicted victim's scheduler reset BEFORE
+	 * mutating any group/slot state. If victim reset fails, fail closed
+	 * with zero state drift.
+	 */
+	already_in_grp = dijun_vip_group_contains_tid(grp, tid);
+	need_evict = (!already_in_grp && grp->tid_count >= DIJUN_RTG_GRP_THREAD_CAP);
+	if (need_evict) {
+		evicted_tid = grp->tids[0];
+		if (evicted_tid > 0 && evicted_tid != tid) {
+			evicted_idx = dijun_vip_find_slot_idx(st, evicted_tid, false, ops);
+			if (evicted_idx >= 0 && st->slots[evicted_idx].rtg_group == grp->grp_id) {
+				evicted_cand = st->slots[evicted_idx];
+				evicted_cand.rtg_group = 0;
+				evict_rc = dijun_vip_push_slot_sched(st, &evicted_cand, ops);
+				if (evict_rc != 0 && evict_rc != -ESRCH)
+					return evict_rc;
+				evict_pushed = true;
+			}
+		}
+	}
+
+	/*
+	 * P2-03: apply scheduler state against candidate slot BEFORE allocating
+	 * a slot or committing old_grp/grp membership. If this fails after a
+	 * victim was reset:
+	 *   - When defer_victim_sched_restore is true (batch ADD transaction),
+	 *     NEVER push victim restore here while grp->grp_type is still
+	 *     temporary or member slot order is not yet restored; commit the
+	 *     victim's reset state so SW == kernel and return evicted_tid so
+	 *     the batch rollback restores prev_grp_type and original slot order
+	 *     ahead of the very first dijun_vip_push_slot_sched().
+	 *   - Otherwise (single non-batch path), compensate immediately as
+	 *     before (or commit victim removal on double-fault so SW == HW).
+	 */
+	rc = dijun_vip_push_slot_sched(st, &cand, ops);
+	if (rc != 0) {
+		if (evict_pushed) {
+			if (defer_victim_sched_restore && out_evicted_tid) {
+				dijun_vip_remove_tid_from_group_list(grp, evicted_tid);
+				if (grp->tid_count == 0U)
+					grp->had_members = false;
+				st->slots[evicted_idx] = evicted_cand;
+				if (!st->slots[evicted_idx].in_qos)
+					dijun_vip_free_slot_idx(
+						st, (unsigned int)evicted_idx, ops);
+				if (evict_rc == 0)
+					*out_evicted_tid = evicted_tid;
+			} else {
+				int comp_rc = -ESRCH;
+
+				if (evict_rc == 0)
+					comp_rc = dijun_vip_push_slot_sched(
+						st, &st->slots[evicted_idx], ops);
+				if (comp_rc != 0) {
+					dijun_vip_remove_tid_from_group_list(
+						grp, evicted_tid);
+					if (grp->tid_count == 0U)
+						grp->had_members = false;
+					st->slots[evicted_idx] = evicted_cand;
+					if (!st->slots[evicted_idx].in_qos)
+						dijun_vip_free_slot_idx(
+							st, (unsigned int)evicted_idx, ops);
+				}
+			}
+		}
+		return rc;
+	}
+
+	if (evict_pushed) {
+		dijun_vip_remove_tid_from_group_list(grp, evicted_tid);
+		st->slots[evicted_idx] = evicted_cand;
+		if (!st->slots[evicted_idx].in_qos)
+			dijun_vip_free_slot_idx(st, (unsigned int)evicted_idx, ops);
+		if (out_evicted_tid && evict_rc == 0)
+			*out_evicted_tid = evicted_tid;
+	}
+
+	idx = (existing_idx >= 0) ? existing_idx :
+	      dijun_vip_find_slot_idx(st, tid, true, ops);
 	slot = &st->slots[idx];
-	if (slot->rtg_group > 0 && slot->rtg_group != grp->grp_id) {
+	if (old_grp_id > 0 && old_grp_id != grp->grp_id) {
 		struct dijun_rtg_group_entry *old_grp =
-			dijun_vip_find_rtg_group(st, slot->rtg_group);
+			dijun_vip_find_rtg_group(st, old_grp_id);
 		dijun_vip_remove_tid_from_group_list(old_grp, tid);
 		if (old_grp && old_grp->tid_count == 0U)
 			old_grp->had_members = false;
 	}
-	slot->tgid = target_tgid;
-	slot->start_time = target_start;
-	if (caller && slot->owner_tag == 0ULL)
-		slot->owner_tag = caller->owner_tag;
-	slot->rtg_group = grp->grp_id;
+	*slot = cand;
 	if (ops && ops->bind_slot_ref)
 		ops->bind_slot_ref((unsigned int)idx, tid, target_start, ops->ctx);
 
-	{
-		int evicted = dijun_vip_add_tid_to_group_list(grp, tid);
+	(void)dijun_vip_add_tid_to_group_list(grp, tid);
+	return 0;
+}
 
-		if (evicted > 0 && evicted != tid) {
-			int eidx = dijun_vip_find_slot_idx(st, evicted, false, ops);
-
-			if (eidx >= 0 && st->slots[eidx].rtg_group == grp->grp_id) {
-				st->slots[eidx].rtg_group = 0;
-				(void)dijun_vip_push_slot_sched(st, &st->slots[eidx], ops);
-				if (!st->slots[eidx].in_qos)
-					dijun_vip_free_slot_idx(st, (unsigned int)eidx, ops);
-			}
-		}
-	}
-	return dijun_vip_push_slot_sched(st, slot, ops);
+static inline int dijun_vip_bridge_bind_single_rtg_tid(
+	struct dijun_vip_bridge_state *st,
+	struct dijun_rtg_group_entry *grp,
+	int tid,
+	const struct dijun_vip_caller_ctx *caller,
+	const struct dijun_vip_bridge_ops *ops)
+{
+	return dijun_vip_bridge_bind_single_rtg_tid_ex(
+		st, grp, tid, caller, ops, NULL, false);
 }
 
 static inline int dijun_vip_bridge_unbind_single_rtg_tid(
@@ -1451,6 +1613,7 @@ static inline int dijun_vip_bridge_unbind_single_rtg_tid(
 {
 	int idx;
 	struct dijun_vip_slot *slot;
+	struct dijun_vip_slot cand;
 	struct dijun_rtg_group_entry *grp;
 	int rc;
 
@@ -1473,15 +1636,20 @@ static inline int dijun_vip_bridge_unbind_single_rtg_tid(
 		}
 	}
 
+	cand = *slot;
+	cand.rtg_group = 0;
+	rc = dijun_vip_push_slot_sched(st, &cand, ops);
+	if (rc != 0 && rc != -ESRCH)
+		return rc;
+
 	grp = dijun_vip_find_rtg_group(st, slot->rtg_group);
 	dijun_vip_remove_tid_from_group_list(grp, tid);
 	if (grp && grp->tid_count == 0U)
 		grp->had_members = false;
-	slot->rtg_group = 0;
-	rc = dijun_vip_push_slot_sched(st, slot, ops);
+	*slot = cand;
 	if (!slot->in_qos)
 		dijun_vip_free_slot_idx(st, (unsigned int)idx, ops);
-	return rc;
+	return (rc == -ESRCH) ? 0 : rc;
 }
 
 /* Handle .115 / OHOS 40-byte struct rtg_grp_data commands (create/add/remove/clear/destroy) */
@@ -1545,11 +1713,50 @@ static inline int dijun_vip_bridge_handle_rtg_grp(
 		st->rtg_grp_created++;
 
 		if (gd->tid_num > 0 && gd->tid_num <= (int)DIJUN_RTG_MAX_TID_NUM) {
+			struct {
+				int tid;
+				int prev_grp_id;
+			} bound[DIJUN_RTG_MAX_TID_NUM];
+			int n_bound = 0;
 			int k;
+
 			for (k = 0; k < gd->tid_num; k++) {
-				if (gd->tids[k] > 0)
-					(void)dijun_vip_bridge_bind_single_rtg_tid(
-						st, grp, gd->tids[k], caller, ops);
+				int tid = gd->tids[k];
+				int prev_idx;
+				int prev_grp_id;
+
+				if (tid <= 0)
+					continue;
+				prev_idx = dijun_vip_find_slot_idx(st, tid, false, ops);
+				prev_grp_id = (prev_idx >= 0) ? st->slots[prev_idx].rtg_group : 0;
+				rc = dijun_vip_bridge_bind_single_rtg_tid_ex(
+					st, grp, tid, caller, ops, NULL, false);
+				if (rc != 0) {
+					int j;
+
+					for (j = n_bound - 1; j >= 0; j--) {
+						if (bound[j].prev_grp_id > 0 &&
+						    bound[j].prev_grp_id != grp->grp_id) {
+							struct dijun_rtg_group_entry *pg =
+								dijun_vip_find_rtg_group(
+									st, bound[j].prev_grp_id);
+							if (pg)
+								(void)dijun_vip_bridge_bind_single_rtg_tid_ex(
+									st, pg, bound[j].tid, NULL, ops, NULL, false);
+							else
+								(void)dijun_vip_bridge_unbind_single_rtg_tid(
+									st, bound[j].tid, grp->grp_id, NULL, ops);
+						} else if (bound[j].prev_grp_id == 0) {
+							(void)dijun_vip_bridge_unbind_single_rtg_tid(
+								st, bound[j].tid, grp->grp_id, NULL, ops);
+						}
+					}
+					dijun_vip_rollback_new_rtg(st, grp);
+					return rc;
+				}
+				bound[n_bound].tid = tid;
+				bound[n_bound].prev_grp_id = prev_grp_id;
+				n_bound++;
 			}
 		}
 		st->rtg_cmd_ok++;
@@ -1557,8 +1764,19 @@ static inline int dijun_vip_bridge_handle_rtg_grp(
 	}
 
 	case DIJUN_CMD_ADD_RTG_THREAD: {
+		struct {
+			int tid;
+			int prev_grp_id;
+			int evicted_tid;
+			bool rb_ok;
+		} bound[DIJUN_RTG_MAX_TID_NUM];
+		int orig_tids[DIJUN_RTG_GRP_THREAD_CAP];
+		unsigned int orig_tid_count;
+		bool prev_had_members;
+		int n_bound = 0;
 		int k;
-		int fail_cnt = 0;
+		int prev_grp_type;
+		bool grp_type_changed;
 		bool created;
 
 		if (gd->grp_id <= 0 || gd->tid_num <= 0 || gd->tid_num > (int)DIJUN_RTG_MAX_TID_NUM) {
@@ -1579,28 +1797,197 @@ static inline int dijun_vip_bridge_handle_rtg_grp(
 			st->qos_perm_denied++;
 			return -EPERM;
 		}
+		prev_grp_type = grp->grp_type;
+		prev_had_members = grp->had_members;
+		orig_tid_count = grp->tid_count;
+		memcpy(orig_tids, grp->tids, sizeof(orig_tids));
 		if (gd->grp_type > 0 && gd->grp_type <= 8)
 			grp->grp_type = gd->grp_type;
+		grp_type_changed = (grp->grp_type != prev_grp_type);
 		for (k = 0; k < gd->tid_num; k++) {
-			rc = dijun_vip_bridge_bind_single_rtg_tid(st, grp, gd->tids[k], caller, ops);
-			if (rc == -EPERM) {
+			int tid = gd->tids[k];
+			int prev_idx = dijun_vip_find_slot_idx(st, tid, false, ops);
+			int prev_grp_id = (prev_idx >= 0) ? st->slots[prev_idx].rtg_group : 0;
+			int evicted_tid = 0;
+
+			rc = dijun_vip_bridge_bind_single_rtg_tid_ex(
+				st, grp, tid, caller, ops, &evicted_tid, true);
+			if (rc != 0) {
+				struct {
+					int tid;
+					int tgid;
+					u64 start_time;
+				} restore_ev[DIJUN_RTG_MAX_TID_NUM];
+				int n_restore = 0;
+				int j, r;
+				unsigned int m;
+
+				/*
+				 * P2-03 R5: restore original group type first, unbind newly
+				 * bound members, then place ALL restorable evicted victims
+				 * (including any deferred victim from the failing step) back
+				 * into grp->tids and run dijun_vip_restore_group_order()
+				 * BEFORE the very first rollback restore
+				 * dijun_vip_push_slot_sched() so prev_grp_type and exact
+				 * member slot order are 100% restored ahead of scheduler
+				 * re-application.
+				 */
+				grp->grp_type = prev_grp_type;
+				for (j = n_bound - 1; j >= 0; j--) {
+					int rb_rc = 0;
+
+					if (bound[j].prev_grp_id > 0 &&
+					    bound[j].prev_grp_id != grp->grp_id) {
+						struct dijun_rtg_group_entry *pg =
+							dijun_vip_find_rtg_group(
+								st, bound[j].prev_grp_id);
+						if (pg)
+							rb_rc = dijun_vip_bridge_bind_single_rtg_tid_ex(
+								st, pg, bound[j].tid, NULL, ops, NULL, false);
+						else
+							rb_rc = dijun_vip_bridge_unbind_single_rtg_tid(
+								st, bound[j].tid, grp->grp_id, NULL, ops);
+					} else if (bound[j].prev_grp_id == 0) {
+						rb_rc = dijun_vip_bridge_unbind_single_rtg_tid(
+							st, bound[j].tid, grp->grp_id, NULL, ops);
+					}
+					bound[j].rb_ok = (rb_rc == 0);
+				}
+				for (j = 0; j < n_bound; j++) {
+					int ev_tid = bound[j].evicted_tid;
+					int ev_tgid = 0;
+					u32 ev_uid = 0U;
+					u64 ev_start = 0ULL;
+
+					if (ev_tid <= 0 || !bound[j].rb_ok ||
+					    n_restore >= (int)DIJUN_RTG_MAX_TID_NUM ||
+					    grp->tid_count >= DIJUN_RTG_GRP_THREAD_CAP ||
+					    dijun_vip_group_contains_tid(grp, ev_tid))
+						continue;
+					if (ops && ops->query_task &&
+					    !ops->query_task(ev_tid, &ev_tgid, &ev_uid,
+							     &ev_start, ops->ctx))
+						continue;
+					(void)ev_uid;
+					restore_ev[n_restore].tid = ev_tid;
+					restore_ev[n_restore].tgid = ev_tgid;
+					restore_ev[n_restore].start_time = ev_start;
+					n_restore++;
+					grp->tids[grp->tid_count++] = ev_tid;
+					grp->had_members = true;
+				}
+				if (evicted_tid > 0 &&
+				    n_restore < (int)DIJUN_RTG_MAX_TID_NUM &&
+				    grp->tid_count < DIJUN_RTG_GRP_THREAD_CAP &&
+				    !dijun_vip_group_contains_tid(grp, evicted_tid)) {
+					int ev_tgid = 0;
+					u32 ev_uid = 0U;
+					u64 ev_start = 0ULL;
+
+					if (!ops || !ops->query_task ||
+					    ops->query_task(evicted_tid, &ev_tgid, &ev_uid,
+							    &ev_start, ops->ctx)) {
+						(void)ev_uid;
+						restore_ev[n_restore].tid = evicted_tid;
+						restore_ev[n_restore].tgid = ev_tgid;
+						restore_ev[n_restore].start_time = ev_start;
+						n_restore++;
+						grp->tids[grp->tid_count++] = evicted_tid;
+						grp->had_members = true;
+					}
+				}
+				dijun_vip_restore_group_order(grp, orig_tids, orig_tid_count);
+				for (r = 0; r < n_restore; r++) {
+					int ev_tid = restore_ev[r].tid;
+					int existing_idx = dijun_vip_find_slot_idx(
+						st, ev_tid, false, ops);
+					int old_grp_id = 0;
+					struct dijun_vip_slot cand;
+					int ev_rc;
+
+					if (existing_idx >= 0) {
+						cand = st->slots[existing_idx];
+						old_grp_id = cand.rtg_group;
+					} else {
+						memset(&cand, 0, sizeof(cand));
+						cand.tid = ev_tid;
+						cand.uclamp_max = 1024;
+						cand.active = true;
+					}
+					cand.tgid = restore_ev[r].tgid;
+					cand.start_time = restore_ev[r].start_time;
+					cand.rtg_group = grp->grp_id;
+
+					ev_rc = dijun_vip_push_slot_sched(st, &cand, ops);
+					if (ev_rc != 0) {
+						dijun_vip_remove_tid_from_group_list(grp, ev_tid);
+						if (grp->tid_count == 0U)
+							grp->had_members = false;
+						continue;
+					}
+					if (old_grp_id > 0 && old_grp_id != grp->grp_id) {
+						struct dijun_rtg_group_entry *old_grp =
+							dijun_vip_find_rtg_group(st, old_grp_id);
+						dijun_vip_remove_tid_from_group_list(
+							old_grp, ev_tid);
+						if (old_grp && old_grp->tid_count == 0U)
+							old_grp->had_members = false;
+					}
+					{
+						int idx = (existing_idx >= 0) ? existing_idx :
+							  dijun_vip_find_slot_idx(
+								st, ev_tid, true, ops);
+						struct dijun_vip_slot *slot = &st->slots[idx];
+
+						*slot = cand;
+						if (ops && ops->bind_slot_ref)
+							ops->bind_slot_ref(
+								(unsigned int)idx, ev_tid,
+								restore_ev[r].start_time, ops->ctx);
+					}
+				}
+				if (grp_type_changed) {
+					for (m = 0U; m < grp->tid_count; m++) {
+						int m_idx = dijun_vip_find_slot_idx(
+							st, grp->tids[m], false, ops);
+
+						if (m_idx >= 0 &&
+						    st->slots[m_idx].rtg_group == grp->grp_id) {
+							struct dijun_vip_sched_req want;
+
+							dijun_vip_compute_effective_req(
+								st, &st->slots[m_idx], &want);
+							if (st->slots[m_idx].vip_prio != want.vip_prio ||
+							    st->slots[m_idx].nice != want.nice ||
+							    st->slots[m_idx].uclamp_min != want.uclamp_min ||
+							    st->slots[m_idx].uclamp_max != want.uclamp_max ||
+							    st->slots[m_idx].rt_prio != want.rt_prio)
+								(void)dijun_vip_push_slot_sched(
+									st, &st->slots[m_idx], ops);
+						}
+					}
+				}
+				grp->had_members = (grp->tid_count > 0U) ? true : prev_had_members;
 				if (created)
 					dijun_vip_rollback_new_rtg(st, grp);
-				return -EPERM;
+				return rc;
 			}
-			if (rc != 0)
-				fail_cnt++;
-		}
-		if (fail_cnt == gd->tid_num) {
-			if (created)
-				dijun_vip_rollback_new_rtg(st, grp);
-			return -ESRCH;
+			bound[n_bound].tid = tid;
+			bound[n_bound].prev_grp_id = prev_grp_id;
+			bound[n_bound].evicted_tid = evicted_tid;
+			bound[n_bound].rb_ok = false;
+			n_bound++;
 		}
 		st->rtg_cmd_ok++;
 		return 0;
 	}
 
 	case DIJUN_CMD_REMOVE_RTG_THREAD: {
+		struct {
+			int tid;
+			int prev_grp_id;
+		} unbound[DIJUN_RTG_MAX_TID_NUM];
+		int n_unbound = 0;
 		int k;
 
 		if (gd->tid_num <= 0 || gd->tid_num > (int)DIJUN_RTG_MAX_TID_NUM) {
@@ -1608,10 +1995,31 @@ static inline int dijun_vip_bridge_handle_rtg_grp(
 			return -EINVAL;
 		}
 		for (k = 0; k < gd->tid_num; k++) {
+			int tid = gd->tids[k];
+			int prev_idx = dijun_vip_find_slot_idx(st, tid, false, ops);
+			int prev_grp_id = (prev_idx >= 0) ? st->slots[prev_idx].rtg_group : 0;
+			bool will_unbind = (prev_grp_id > 0 &&
+					    (gd->grp_id <= 0 || prev_grp_id == gd->grp_id));
+
 			rc = dijun_vip_bridge_unbind_single_rtg_tid(
-				st, gd->tids[k], gd->grp_id, caller, ops);
-			if (rc == -EPERM)
-				return -EPERM;
+				st, tid, gd->grp_id, caller, ops);
+			if (rc != 0) {
+				int j;
+
+				for (j = n_unbound - 1; j >= 0; j--) {
+					struct dijun_rtg_group_entry *pg =
+						dijun_vip_find_rtg_group(st, unbound[j].prev_grp_id);
+					if (pg)
+						(void)dijun_vip_bridge_bind_single_rtg_tid_ex(
+							st, pg, unbound[j].tid, NULL, ops, NULL, false);
+				}
+				return rc;
+			}
+			if (will_unbind) {
+				unbound[n_unbound].tid = tid;
+				unbound[n_unbound].prev_grp_id = prev_grp_id;
+				n_unbound++;
+			}
 		}
 		st->rtg_cmd_ok++;
 		return 0;
@@ -1620,6 +2028,7 @@ static inline int dijun_vip_bridge_handle_rtg_grp(
 	case DIJUN_CMD_CLEAR_RTG_GRP:
 	case DIJUN_CMD_DESTROY_RTG_GRP: {
 		bool destroy = (gd->rtg_cmd == DIJUN_CMD_DESTROY_RTG_GRP);
+		int first_err = 0;
 
 		grp = dijun_vip_find_rtg_group(st, gd->grp_id);
 		if (!grp) {
@@ -1632,13 +2041,25 @@ static inline int dijun_vip_bridge_handle_rtg_grp(
 			return -EPERM;
 		}
 		for (i = 0U; i < DIJUN_VIP_TRACK_CAP; i++) {
+			struct dijun_vip_slot cand;
+
 			if (!st->slots[i].active || st->slots[i].rtg_group != gd->grp_id)
 				continue;
-			st->slots[i].rtg_group = 0;
-			(void)dijun_vip_push_slot_sched(st, &st->slots[i], ops);
+			cand = st->slots[i];
+			cand.rtg_group = 0;
+			rc = dijun_vip_push_slot_sched(st, &cand, ops);
+			if (rc != 0 && rc != -ESRCH) {
+				if (first_err == 0)
+					first_err = rc;
+				continue;
+			}
+			dijun_vip_remove_tid_from_group_list(grp, st->slots[i].tid);
+			st->slots[i] = cand;
 			if (!st->slots[i].in_qos)
 				dijun_vip_free_slot_idx(st, i, ops);
 		}
+		if (first_err != 0)
+			return first_err;
 		grp->tid_count = 0U;
 		grp->had_members = false;
 		memset(grp->tids, 0, sizeof(grp->tids));

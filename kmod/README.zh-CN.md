@@ -8,4 +8,4 @@
 - `dijun_rekernel_hmos.c`：面向冻结后台任务的事件驱动唤醒通知模块。
 - `dijun_pps_smartfv_unlock.c`：可选的 PD-PPS 充电策略实验模块（仅限自测，风险自担）。
 
-通过 `scripts/build-extmod.sh` 编译并自动调用 [`UniOHOS/gki-sdk`](https://github.com/UniOHOS/gki-sdk)（克隆至 `.gki-sdk` 或设置 `GKI_SDK_TOOLS`）执行 ABI 与 KCFI 门禁校验。
+通过 `scripts/build-extmod.sh` 编译并自动调用 [`PaeoniaOS/gki-sdk`](https://github.com/PaeoniaOS/gki-sdk)（克隆至 `.gki-sdk` 或设置 `GKI_SDK_TOOLS`）执行 ABI 与 KCFI 门禁校验。

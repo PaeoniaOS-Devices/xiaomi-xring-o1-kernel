@@ -30,6 +30,7 @@ import shutil
 import stat
 import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -172,7 +173,7 @@ class KmiAndBuildGatesTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        base = pathlib.Path.home() / ".cache/uniohos-tmp"
+        base = pathlib.Path.home() / ".cache/paeonia-tmp"
         if base.is_dir():
             cls.work_dir = pathlib.Path(tempfile.mkdtemp(prefix="ut-gates-", dir=str(base)))
         else:
@@ -1494,6 +1495,107 @@ class KmiAndBuildGatesTests(unittest.TestCase):
         self.assertIn("复用准备缓存", r_hz_250_100.stdout)
         self.assertIn("CONFIG_HZ 必须保持 250", r_hz_250_100.stderr)
         self.assertNotIn("FAKE_MAKE_INVOKED", r_hz_250_100.stderr)
+
+    def test_p1_01_hmos_v338_full_table_symvers_gate(self) -> None:
+        """P1-01: Default HMOS KMI baseline aligns to v338 (4,082 exports) with strict full-table gate."""
+        kmi_check = KERNEL_REPO / "tools/kmi-check.py"
+        if not kmi_check.is_file():
+            _sdk_env = os.environ.get("GKI_SDK_TOOLS", "").strip()
+            _sdk_cands = []
+            if _sdk_env:
+                _sdk_cands.append(pathlib.Path(_sdk_env))
+            _sdk_cands.extend([
+                KERNEL_REPO / ".gki-sdk/gki_porting_sdk/tools",
+                KERNEL_REPO.parents[1] / "PaeoniaOS/gki-sdk/gki_porting_sdk/tools",
+                KERNEL_REPO.parent / "gki-sdk/gki_porting_sdk/tools",
+            ])
+            for _cand in _sdk_cands:
+                if (_cand / "kmi-check.py").is_file():
+                    kmi_check = _cand / "kmi-check.py"
+                    break
+            else:
+                try:
+                    import gki_porting_sdk as _gki_sdk
+                    _pkg_tool = pathlib.Path(_gki_sdk.__file__).resolve().parent / "tools/kmi-check.py"
+                    if _pkg_tool.is_file():
+                        kmi_check = _pkg_tool
+                except ImportError:
+                    pass
+        v338_sym = KERNEL_REPO / "symvers/vmlinux-hmos-opt4-v338.symvers"
+        v332_sym = KERNEL_REPO / "symvers/vmlinux-hmos-opt4-v332.symvers"
+        pure_sym = KERNEL_REPO / "symvers/6.18.32-os4.0.5.0/vmlinux-pure.symvers"
+        hmos_env = KERNEL_REPO / "configs/6.18/baselines/os4.0.5.0-hmos-opt4.env"
+
+        self.assertTrue(v338_sym.is_file())
+        env_txt = hmos_env.read_text(encoding="utf-8")
+        self.assertIn("VMLINUX_SYMVERS=symvers/vmlinux-hmos-opt4-v338.symvers", env_txt)
+
+        # Positive: full-table alignment against pure (3,642) & v332 (4,078) + 4 newly aligned exports
+        for base_sym in (pure_sym, v332_sym):
+            r_ok = _run(
+                [
+                    sys.executable, "-B", str(kmi_check),
+                    "--stock-symvers", str(base_sym),
+                    "--our-symvers", str(v338_sym),
+                    "--strict-full-table",
+                    "--expect-count", "4082",
+                    "--require-symbol", "module_layout=0x60801db3",
+                    "--require-symbol", "dijun_hmos_ipc_api_v2=0xcf4c0200",
+                    "--require-symbol", "dijun_register_proc_sched_fops=0x17750956",
+                    "--require-symbol", "dijun_unregister_proc_sched_fops=0xd272d446",
+                    "--require-symbol", "init_ipc_ns=0xd7012f93",
+                    "--require-symbol", "put_ipc_ns=0xcc4a9ee8",
+                ],
+                check=False,
+            )
+            self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+
+        # Negative 1: missing 1 of the 4 v338 exports MUST fail closed
+        v338_lines = v338_sym.read_text(encoding="utf-8").splitlines()
+        missing_sym = self.work_dir / "v338_missing_one.symvers"
+        missing_sym.write_text(
+            "\n".join(ln for ln in v338_lines if "\tput_ipc_ns\t" not in ln) + "\n",
+            encoding="utf-8",
+        )
+        r_miss = _run(
+            [
+                sys.executable, "-B", str(kmi_check),
+                "--stock-symvers", str(v332_sym),
+                "--our-symvers", str(missing_sym),
+                "--strict-full-table",
+                "--expect-count", "4082",
+                "--require-symbol", "put_ipc_ns=0xcc4a9ee8",
+            ],
+            check=False,
+        )
+        self.assertNotEqual(r_miss.returncode, 0)
+        self.assertIn("KMI_FULL_TABLE_GATE_FAIL", r_miss.stderr)
+        self.assertIn("put_ipc_ns", r_miss.stderr)
+
+        # Negative 2: single CRC drift in any of 4,078 baseline symbols MUST fail closed
+        drifted_lines = []
+        drifted_done = False
+        for ln in v338_lines:
+            if not drifted_done and "\tclear_page\t" in ln:
+                drifted_lines.append(ln.replace("0x5ce70f36", "0xdeadbeef", 1))
+                drifted_done = True
+            else:
+                drifted_lines.append(ln)
+        self.assertTrue(drifted_done)
+        drifted_sym = self.work_dir / "v338_crc_drift.symvers"
+        drifted_sym.write_text("\n".join(drifted_lines) + "\n", encoding="utf-8")
+        r_drift = _run(
+            [
+                sys.executable, "-B", str(kmi_check),
+                "--stock-symvers", str(v332_sym),
+                "--our-symvers", str(drifted_sym),
+                "--strict-full-table",
+                "--expect-count", "4082",
+            ],
+            check=False,
+        )
+        self.assertNotEqual(r_drift.returncode, 0)
+        self.assertIn("crc_diff=1(clear_page)", r_drift.stderr)
 
 
 if __name__ == "__main__":

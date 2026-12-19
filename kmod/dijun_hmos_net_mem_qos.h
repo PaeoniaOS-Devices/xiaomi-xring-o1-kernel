@@ -69,6 +69,41 @@ typedef int32_t s32;
 #define DIJUN_WORKINGSET_NAME_MAX       64U
 #define DIJUN_MEM_EVENT_TAG_MAX         64U
 
+/* HarmonyOS UIDs for strict write authorization on /proc/sys/vm/memctrl/ & /dev/memcg */
+#define DIJUN_UID_ROOT                  0U
+#define DIJUN_UID_SYSTEM                1000U
+#define DIJUN_UID_MEMMGR                1111U
+#define DIJUN_UID_HIVIEW                1201U
+
+enum dijun_memctrl_node_id {
+	DIJUN_MEMCTRL_NODE_MEM_SLICE        = 1,
+	DIJUN_MEMCTRL_NODE_SLAB_THRESHOLD   = 2,
+	DIJUN_MEMCTRL_NODE_MEMMGR_CTRL      = 3,
+	DIJUN_MEMCTRL_NODE_SECZONE_ADJ      = 4,
+	DIJUN_MEMCTRL_NODE_MEM_LEDGER_EVENT = 5,
+};
+
+/* Zero-KMI dijun_memcg pseudofs limits & defaults (ReclaimStrategyManager contract) */
+#define DIJUN_MEMCG_MAX_GROUPS          256U
+#define DIJUN_MEMCG_NAME_MAX            64U
+#define DIJUN_MEMCG_PARAM_BUF_MAX       128U
+#define DIJUN_MEMCG_PIDS_PER_GROUP      128U
+#define DIJUN_MEMCG_MAX_DEPTH           4U
+#define DIJUN_MEMCG_PRESSURE_SLOTS      4U
+#define DIJUN_MEMCG_DEFAULT_SCORE       300
+#define DIJUN_MEMCG_DEFAULT_MEM2ZRAM    60U
+#define DIJUN_MEMCG_DEFAULT_ZRAM2UFS    0U
+#define DIJUN_MEMCG_DEFAULT_REFAULT     50U
+#define DIJUN_MEMCG_DEFAULT_ANON_WMARK  2500U
+#define DIJUN_MEMCG_DEFAULT_ZRAM_WM     37U
+#define DIJUN_MEMCG_DEFAULT_SWAP_FULL   80U
+/*
+ * Linux 64-bit 4K memcg v1 PAGE_COUNTER_MAX << PAGE_SHIFT
+ * ((INT64_MAX / 4096) * 4096 = 0x7ffffffffffff000ULL <= INT64_MAX),
+ * ensuring signed int64_t strtoll/std::stoll readbacks never overflow ERANGE.
+ */
+#define DIJUN_MEMCG_LIMIT_UNLIMITED     0x7ffffffffffff000ULL /* 9223372036854771712ULL */
+
 enum dijun_workingset_state_id {
 	DIJUN_WS_STATE_IDLE        = 0,
 	DIJUN_WS_STATE_RECORDING   = 1,
@@ -1127,6 +1162,568 @@ static inline int dijun_workingset_handle_write(
 	}
 
 	return -EINVAL;
+}
+
+/* -------------------------------------------------------------------------
+ * Sub-feature C: Strict UID Write Auth & Zero-KMI dijun_memcg Core Logic
+ * ------------------------------------------------------------------------- */
+static inline bool dijun_nmq_memctrl_write_allowed(
+	u32 euid, bool has_cap_sys_admin, enum dijun_memctrl_node_id node)
+{
+	if (euid == DIJUN_UID_ROOT || has_cap_sys_admin)
+		return true;
+	switch (node) {
+	case DIJUN_MEMCTRL_NODE_MEM_SLICE:
+	case DIJUN_MEMCTRL_NODE_MEMMGR_CTRL:
+	case DIJUN_MEMCTRL_NODE_SECZONE_ADJ:
+	case DIJUN_MEMCTRL_NODE_MEM_LEDGER_EVENT:
+		return (euid == DIJUN_UID_MEMMGR);
+	case DIJUN_MEMCTRL_NODE_SLAB_THRESHOLD:
+		return (euid == DIJUN_UID_HIVIEW);
+	default:
+		return false;
+	}
+}
+
+static inline bool dijun_memcg_write_allowed(u32 euid, bool has_cap_sys_admin)
+{
+	return (euid == DIJUN_UID_ROOT ||
+		euid == DIJUN_UID_SYSTEM ||
+		euid == DIJUN_UID_MEMMGR ||
+		has_cap_sys_admin);
+}
+
+struct dijun_memcg_group_cfg {
+	char name[DIJUN_MEMCG_NAME_MAX];
+	s32 app_score;
+	u32 ub_mem2zram_ratio;
+	u32 ub_zram2ufs_ratio;
+	u32 refault_threshold;
+	u32 avail_lru_anon_wmark;
+	u32 zswapd_adaptive_enable;
+	u32 oom_kill_disable;
+	u32 zram_wm_ratio;
+	u32 ub_ufs2zram_ratio;
+	u32 swap_full_ratio;
+	u32 pre_decompress_enable;
+	u64 soft_limit_bytes;
+	u64 limit_bytes;
+	u64 memsw_limit_bytes;
+	u64 ledger_limit_bytes;
+	u64 force_shrink_ops;
+	u64 force_swapout_ops;
+	u64 reclaim_wmark_swap_ops;
+	u64 force_swapin_ops;
+	u64 force_soft_limit_ops;
+	u64 force_shrink_purgeable_ops;
+	char soft_limit_param[DIJUN_MEMCG_PARAM_BUF_MAX];
+	char avail_buffers[DIJUN_MEMCG_PARAM_BUF_MAX];
+	char psi_report_dynamic_param[DIJUN_MEMCG_PARAM_BUF_MAX];
+	char pressure_level[32];
+	char gpu_reclaimed[32];
+	unsigned int pid_count;
+	s32 pids[DIJUN_MEMCG_PIDS_PER_GROUP];
+};
+
+static inline void dijun_memcg_cfg_init(struct dijun_memcg_group_cfg *cfg, const char *name)
+{
+	size_t nlen;
+
+	if (!cfg)
+		return;
+	memset(cfg, 0, sizeof(*cfg));
+	if (name && name[0] != '\0') {
+		nlen = strnlen(name, DIJUN_MEMCG_NAME_MAX - 1U);
+		memcpy(cfg->name, name, nlen);
+		cfg->name[nlen] = '\0';
+	} else {
+		memcpy(cfg->name, "Root", 5U);
+	}
+	cfg->app_score = DIJUN_MEMCG_DEFAULT_SCORE;
+	cfg->ub_mem2zram_ratio = DIJUN_MEMCG_DEFAULT_MEM2ZRAM;
+	cfg->ub_zram2ufs_ratio = DIJUN_MEMCG_DEFAULT_ZRAM2UFS;
+	cfg->refault_threshold = DIJUN_MEMCG_DEFAULT_REFAULT;
+	cfg->avail_lru_anon_wmark = DIJUN_MEMCG_DEFAULT_ANON_WMARK;
+	cfg->zswapd_adaptive_enable = 1U;
+	cfg->zram_wm_ratio = DIJUN_MEMCG_DEFAULT_ZRAM_WM;
+	cfg->ub_ufs2zram_ratio = 0U;
+	cfg->swap_full_ratio = DIJUN_MEMCG_DEFAULT_SWAP_FULL;
+	cfg->pre_decompress_enable = 0U;
+	cfg->soft_limit_bytes = DIJUN_MEMCG_LIMIT_UNLIMITED;
+	cfg->limit_bytes = DIJUN_MEMCG_LIMIT_UNLIMITED;
+	cfg->memsw_limit_bytes = DIJUN_MEMCG_LIMIT_UNLIMITED;
+	cfg->ledger_limit_bytes = ~0ULL;
+	memcpy(cfg->avail_buffers, "0 0 0 0", 8U);
+	memcpy(cfg->pressure_level, "low", 4U);
+	memcpy(cfg->gpu_reclaimed, "0", 2U);
+}
+
+/*
+ * Validate userspace write buffer copied into kbuf[0..count-1]:
+ * allows at most one optional trailing NUL (memmgrservice strlen + 1),
+ * and unconditionally rejects any embedded NUL or empty payload.
+ */
+static inline int dijun_memcg_validate_write_buf(
+	char *kbuf, size_t count, size_t cap, size_t *out_eff_len)
+{
+	size_t eff_len;
+
+	if (!kbuf || count == 0U || count >= cap)
+		return -EINVAL;
+	eff_len = (count > 1U && kbuf[count - 1U] == '\0') ? (count - 1U) : count;
+	if (eff_len == 0U || memchr(kbuf, '\0', eff_len) != NULL)
+		return -EINVAL;
+	kbuf[eff_len] = '\0';
+	if (out_eff_len)
+		*out_eff_len = eff_len;
+	return 0;
+}
+
+static inline int dijun_memcg_parse_name(struct dijun_memcg_group_cfg *cfg, const char *buf)
+{
+	const char *p = buf;
+	size_t raw_len = 0U;
+	size_t len = 0U;
+	char clean[DIJUN_MEMCG_NAME_MAX];
+
+	if (!cfg || !buf)
+		return -EINVAL;
+	dijun_nmq_skip_ws(&p);
+	while (p[raw_len] != '\0' && p[raw_len] != '\r' && p[raw_len] != '\n') {
+		unsigned char ch = (unsigned char)p[raw_len];
+
+		if ((ch < 0x20U && ch != '\t') || ch > 0x7eU || ch == '/')
+			return -EINVAL;
+		if (raw_len + 1U >= sizeof(clean))
+			return -ENAMETOOLONG;
+		clean[raw_len] = p[raw_len];
+		raw_len++;
+	}
+	len = raw_len;
+	while (len > 0U && (clean[len - 1U] == ' ' || clean[len - 1U] == '\t'))
+		len--;
+	clean[len] = '\0';
+	p += raw_len;
+	dijun_nmq_skip_ws(&p);
+	if (len == 0U || *p != '\0' || memchr(clean, '\t', len) != NULL)
+		return -EINVAL;
+	if ((len == 1U && clean[0] == '.') ||
+	    (len == 2U && clean[0] == '.' && clean[1] == '.'))
+		return -EINVAL;
+	memcpy(cfg->name, clean, len + 1U);
+	return 0;
+}
+
+static inline int dijun_memcg_parse_score(struct dijun_memcg_group_cfg *cfg, const char *buf)
+{
+	s32 val = 0;
+
+	if (!cfg || !buf)
+		return -EINVAL;
+	if (dijun_nmq_parse_s32_exact(buf, -1000, 1000, &val) != 0)
+		return -EINVAL;
+	cfg->app_score = val;
+	return 0;
+}
+
+/*
+ * Parse memory.zswapd_single_memcg_param write:
+ *   "<ub_mem2zram_ratio> <ub_zram2ufs_ratio> <refault_threshold>"
+ * (matches Memcg::SetMemcgParamToKernel and memmgrservice.cfg).
+ */
+static inline int dijun_memcg_parse_single_param(
+	struct dijun_memcg_group_cfg *cfg, const char *buf)
+{
+	const char *p = buf;
+	int64_t r1 = 0, r2 = 0, r3 = 0;
+
+	if (!cfg || !buf)
+		return -EINVAL;
+	dijun_nmq_skip_ws(&p);
+	if (dijun_nmq_parse_s64_tok(&p, &r1) != 0 || r1 < 0 || r1 > 100)
+		return -EINVAL;
+	if (*p != ' ' && *p != '\t')
+		return -EINVAL;
+	dijun_nmq_skip_ws(&p);
+	if (dijun_nmq_parse_s64_tok(&p, &r2) != 0 || r2 < 0 || r2 > 100)
+		return -EINVAL;
+	if (*p != ' ' && *p != '\t')
+		return -EINVAL;
+	dijun_nmq_skip_ws(&p);
+	if (dijun_nmq_parse_s64_tok(&p, &r3) != 0 || r3 < 0 || r3 > 10000)
+		return -EINVAL;
+	dijun_nmq_skip_ws(&p);
+	if (*p != '\0')
+		return -EINVAL;
+
+	cfg->ub_mem2zram_ratio = (u32)r1;
+	cfg->ub_zram2ufs_ratio = (u32)r2;
+	cfg->refault_threshold = (u32)r3;
+	return 0;
+}
+
+/*
+ * Exact readback format required by libmemmgrservice.z.so
+ * ReadScoreAndReclaimRatiosFromKernel_ (0x19bb68):
+ *   memcg score:\s*(\d+)[\s\S]*?memcg ub_mem2zram_ratio:\s*(\d+)[\s\S]*?
+ *   memcg ub_zram2ufs_ratio:\s*(\d+)[\s\S]*?memcg refault_threshold:\s*(\d+)[\s\S]*?
+ */
+static inline size_t dijun_memcg_format_single_param(
+	const struct dijun_memcg_group_cfg *cfg, char *buf, size_t cap)
+{
+	int n;
+
+	if (!cfg || !buf || cap == 0U)
+		return 0U;
+	n = DIJUN_NMQ_SNPRINTF(
+		buf, cap,
+		"memcg score: %d\n"
+		"memcg ub_mem2zram_ratio: %u\n"
+		"memcg ub_zram2ufs_ratio: %u\n"
+		"memcg refault_threshold: %u\n",
+		cfg->app_score,
+		cfg->ub_mem2zram_ratio,
+		cfg->ub_zram2ufs_ratio,
+		cfg->refault_threshold);
+	if (n < 0)
+		return 0U;
+	return ((size_t)n >= cap) ? (cap - 1U) : (size_t)n;
+}
+
+static inline int dijun_memcg_parse_pressure_reg(
+	const char *buf, int *out_efd, u32 *out_level)
+{
+	const char *p = buf;
+	int64_t efd = -1;
+	int64_t lvl = 0;
+
+	if (!buf || !out_efd || !out_level)
+		return -EINVAL;
+	dijun_nmq_skip_ws(&p);
+	if (dijun_nmq_parse_s64_tok(&p, &efd) != 0 || efd < 0 || efd > 1048576)
+		return -EINVAL;
+	if (*p != ' ' && *p != '\t')
+		return -EINVAL;
+	dijun_nmq_skip_ws(&p);
+	if (dijun_nmq_parse_s64_tok(&p, &lvl) != 0 || lvl < 0 || lvl > 16)
+		return -EINVAL;
+	dijun_nmq_skip_ws(&p);
+	if (*p != '\0')
+		return -EINVAL;
+	*out_efd = (int)efd;
+	*out_level = (u32)lvl;
+	return 0;
+}
+
+/*
+ * Parse memory.ledger_pressure eventfd registration:
+ * libmemmgrservice.z.so LedgerObserver (0x11ee78) writes "%d" (1 token, lvl=0),
+ * while optional 2-token "<efd> <level>" is also accepted.
+ */
+static inline int dijun_memcg_parse_ledger_pressure_reg(
+	const char *buf, int *out_efd, u32 *out_level)
+{
+	const char *p = buf;
+	int64_t efd = -1;
+	int64_t lvl = 0;
+
+	if (!buf || !out_efd || !out_level)
+		return -EINVAL;
+	dijun_nmq_skip_ws(&p);
+	if (dijun_nmq_parse_s64_tok(&p, &efd) != 0 || efd < 0 || efd > 1048576)
+		return -EINVAL;
+	if (*p == ' ' || *p == '\t') {
+		dijun_nmq_skip_ws(&p);
+		if (*p != '\0') {
+			if (dijun_nmq_parse_s64_tok(&p, &lvl) != 0 || lvl < 0 || lvl > 16)
+				return -EINVAL;
+			dijun_nmq_skip_ws(&p);
+		}
+	} else {
+		dijun_nmq_skip_ws(&p);
+	}
+	if (*p != '\0')
+		return -EINVAL;
+	*out_efd = (int)efd;
+	*out_level = (u32)lvl;
+	return 0;
+}
+
+static inline int dijun_memcg_parse_text_param(char *dst, size_t dst_cap, const char *buf)
+{
+	const char *p = buf;
+	size_t raw_len = 0U;
+	size_t len = 0U;
+	size_t limit;
+	char clean[DIJUN_MEMCG_PARAM_BUF_MAX];
+
+	if (!dst || dst_cap < 2U || !buf)
+		return -EINVAL;
+	limit = (dst_cap < sizeof(clean)) ? dst_cap : sizeof(clean);
+	dijun_nmq_skip_ws(&p);
+	while (p[raw_len] != '\0' && p[raw_len] != '\r' && p[raw_len] != '\n') {
+		unsigned char ch = (unsigned char)p[raw_len];
+
+		if ((ch < 0x20U && ch != '\t') || ch > 0x7eU)
+			return -EINVAL;
+		if (raw_len + 1U >= limit)
+			return -ENAMETOOLONG;
+		clean[raw_len] = p[raw_len];
+		raw_len++;
+	}
+	len = raw_len;
+	while (len > 0U && (clean[len - 1U] == ' ' || clean[len - 1U] == '\t'))
+		len--;
+	clean[len] = '\0';
+	p += raw_len;
+	dijun_nmq_skip_ws(&p);
+	if (len == 0U || *p != '\0')
+		return -EINVAL;
+	memcpy(dst, clean, len + 1U);
+	return 0;
+}
+
+static inline int dijun_memcg_parse_limit_bytes(const char *buf, u64 *out_bytes)
+{
+	const char *p = buf;
+	s32 sv = 0;
+	int64_t val = 0;
+	u64 uv = 0ULL;
+	int shift = 0;
+
+	if (!buf || !out_bytes)
+		return -EINVAL;
+	dijun_nmq_skip_ws(&p);
+	if (strncmp(p, "max", 3) == 0) {
+		p += 3;
+		dijun_nmq_skip_ws(&p);
+		if (*p != '\0')
+			return -EINVAL;
+		*out_bytes = DIJUN_MEMCG_LIMIT_UNLIMITED;
+		return 0;
+	}
+	if (dijun_nmq_parse_s32_exact(buf, -1, -1, &sv) == 0) {
+		*out_bytes = DIJUN_MEMCG_LIMIT_UNLIMITED;
+		return 0;
+	}
+	if (*p == '-')
+		return -EINVAL;
+	if (dijun_nmq_parse_s64_tok(&p, &val) != 0 || val < 0)
+		return -EINVAL;
+	uv = (u64)val;
+	if (*p == 'K' || *p == 'k') {
+		shift = 10;
+		p++;
+	} else if (*p == 'M' || *p == 'm') {
+		shift = 20;
+		p++;
+	} else if (*p == 'G' || *p == 'g') {
+		shift = 30;
+		p++;
+	} else if (*p == 'T' || *p == 't') {
+		shift = 40;
+		p++;
+	}
+	dijun_nmq_skip_ws(&p);
+	if (*p != '\0')
+		return -EINVAL;
+	if (shift > 0) {
+		if (uv > (9223372036854775807ULL >> shift))
+			return -EINVAL;
+		uv <<= shift;
+	}
+	if (uv > DIJUN_MEMCG_LIMIT_UNLIMITED)
+		uv = DIJUN_MEMCG_LIMIT_UNLIMITED;
+	*out_bytes = uv;
+	return 0;
+}
+
+static inline int dijun_memcg_parse_ledger_limit(const char *buf, u64 *out_bytes)
+{
+	const char *p = buf;
+	s32 sv = 0;
+	u64 uv = 0ULL;
+
+	if (!buf || !out_bytes)
+		return -EINVAL;
+	dijun_nmq_skip_ws(&p);
+	if (strncmp(p, "max", 3) == 0) {
+		p += 3;
+		dijun_nmq_skip_ws(&p);
+		if (*p != '\0')
+			return -EINVAL;
+		*out_bytes = ~0ULL;
+		return 0;
+	}
+	if (dijun_nmq_parse_s32_exact(buf, -1, -1, &sv) == 0) {
+		*out_bytes = ~0ULL;
+		return 0;
+	}
+	if (dijun_nmq_parse_u64_exact(buf, 0ULL, 9223372036854775807ULL, &uv) != 0)
+		return -EINVAL;
+	*out_bytes = uv;
+	return 0;
+}
+
+/*
+ * Format memory.stat combining standard Linux memcg v1 byte counters with
+ * exact HarmonyOS colon-delimited kB fields required by libmemmgrservice.z.so
+ * TryReclaimMemcg (0x5a443), HandleRootReclaim (0x5a4b8), and
+ * GetMemcgCurReclaimRatio (0x5a5c0).
+ */
+static inline size_t dijun_memcg_format_stat(
+	u64 g_anon_kb, u64 g_file_kb, u64 g_swap_kb,
+	const struct dijun_mem_ledger_sample *sample,
+	char *buf, size_t cap)
+{
+	int n;
+
+	if (!sample || !buf || cap == 0U)
+		return 0U;
+	n = DIJUN_NMQ_SNPRINTF(
+		buf, cap,
+		"cache %llu\n"
+		"rss %llu\n"
+		"swap %llu\n"
+		"total_cache %llu\n"
+		"total_rss %llu\n"
+		"total_swap %llu\n"
+		"active_anon %llu\n"
+		"inactive_anon %llu\n"
+		"active_file %llu\n"
+		"inactive_file %llu\n"
+		"Anon: %llu kB\n"
+		"File: %llu kB\n"
+		"Swap: %llu kB\n"
+		"Zram: %llu kB\n"
+		"Eswap: 0 kB\n",
+		(unsigned long long)(g_file_kb << 10),
+		(unsigned long long)(g_anon_kb << 10),
+		(unsigned long long)(g_swap_kb << 10),
+		(unsigned long long)(sample->file_kb << 10),
+		(unsigned long long)(sample->anon_kb << 10),
+		(unsigned long long)(sample->swap_used_kb << 10),
+		(unsigned long long)(sample->active_anon_kb << 10),
+		(unsigned long long)(sample->inactive_anon_kb << 10),
+		(unsigned long long)(sample->active_file_kb << 10),
+		(unsigned long long)(sample->inactive_file_kb << 10),
+		(unsigned long long)g_anon_kb,
+		(unsigned long long)g_file_kb,
+		(unsigned long long)g_swap_kb,
+		(unsigned long long)g_swap_kb);
+	if (n < 0)
+		return 0U;
+	return ((size_t)n >= cap) ? (cap - 1U) : (size_t)n;
+}
+
+static inline size_t dijun_memcg_format_ledger_stat(
+	u64 anon_kb, u64 zram_kb, u64 eswap_kb, u64 dmabuf_kb, u64 gpu_kb,
+	char *buf, size_t cap)
+{
+	int n;
+
+	if (!buf || cap == 0U)
+		return 0U;
+	n = DIJUN_NMQ_SNPRINTF(
+		buf, cap,
+		"Anon: %llu kB\n"
+		"Zram: %llu kB\n"
+		"Eswap: %llu kB\n"
+		"Dmabuf: %llu kB\n"
+		"Gpu: %llu kB\n",
+		(unsigned long long)anon_kb,
+		(unsigned long long)zram_kb,
+		(unsigned long long)eswap_kb,
+		(unsigned long long)dmabuf_kb,
+		(unsigned long long)gpu_kb);
+	if (n < 0)
+		return 0U;
+	return ((size_t)n >= cap) ? (cap - 1U) : (size_t)n;
+}
+
+static inline size_t dijun_memcg_format_psi_health_info(
+	u64 shrink_ops, char *buf, size_t cap)
+{
+	int n;
+
+	if (!buf || cap == 0U)
+		return 0U;
+	n = DIJUN_NMQ_SNPRINTF(
+		buf, cap,
+		"pageoutrun0: 0\n"
+		"allocstall: 0\n"
+		"lruanonrun: %llu\n"
+		"ReclaimASyncReq: %llu\n"
+		"ReclaimASyncReclaimed: %llu\n"
+		"ReclaimASyncFileReq: 0\n"
+		"ReclaimASyncFile: 0\n"
+		"ReclaimASyncAnonReq: %llu\n"
+		"ReclaimASyncAnon: %llu\n"
+		"ReclaimASyncFsSlabReq: 0\n"
+		"ReclaimASyncFsSlab: 0\n"
+		"ReclaimASyncDevhostReq: 0\n"
+		"ReclaimASyncDevhost: 0\n",
+		(unsigned long long)shrink_ops,
+		(unsigned long long)shrink_ops,
+		(unsigned long long)shrink_ops,
+		(unsigned long long)shrink_ops,
+		(unsigned long long)shrink_ops);
+	if (n < 0)
+		return 0U;
+	return ((size_t)n >= cap) ? (cap - 1U) : (size_t)n;
+}
+
+static inline int dijun_memcg_pid_add(struct dijun_memcg_group_cfg *cfg, s32 pid)
+{
+	unsigned int i;
+
+	if (!cfg || pid <= 0)
+		return -EINVAL;
+	for (i = 0U; i < cfg->pid_count; i++) {
+		if (cfg->pids[i] == pid)
+			return 0;
+	}
+	if (cfg->pid_count >= DIJUN_MEMCG_PIDS_PER_GROUP)
+		return -ENOSPC;
+	cfg->pids[cfg->pid_count++] = pid;
+	return 0;
+}
+
+static inline bool dijun_memcg_pid_remove(struct dijun_memcg_group_cfg *cfg, s32 pid)
+{
+	unsigned int i, j;
+
+	if (!cfg || pid <= 0)
+		return false;
+	for (i = 0U; i < cfg->pid_count; i++) {
+		if (cfg->pids[i] == pid) {
+			for (j = i; j + 1U < cfg->pid_count; j++)
+				cfg->pids[j] = cfg->pids[j + 1U];
+			cfg->pid_count--;
+			return true;
+		}
+	}
+	return false;
+}
+
+static inline size_t dijun_memcg_format_total_info_line(
+	const char *name, s32 score, u64 anon_kb, u64 zram_kb, u64 eswap_kb,
+	char *buf, size_t cap)
+{
+	int n;
+
+	if (!name || !buf || cap == 0U)
+		return 0U;
+	n = DIJUN_NMQ_SNPRINTF(
+		buf, cap,
+		"%-31s %6d %10llu %10llu %10llu\n",
+		name, score,
+		(unsigned long long)anon_kb,
+		(unsigned long long)zram_kb,
+		(unsigned long long)eswap_kb);
+	if (n < 0)
+		return 0U;
+	return ((size_t)n >= cap) ? (cap - 1U) : (size_t)n;
 }
 
 #endif /* DIJUN_HMOS_NET_MEM_QOS_H */

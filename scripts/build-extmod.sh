@@ -27,7 +27,7 @@ export PYTHONDONTWRITEBYTECODE=1
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 if [ -z "${GKI_SDK_TOOLS:-}" ]; then
-    for _cand in "$ROOT/.gki-sdk/gki_porting_sdk/tools" "$ROOT/../../UniOHOS/gki-sdk/gki_porting_sdk/tools" "$ROOT/../gki-sdk/gki_porting_sdk/tools"; do
+    for _cand in "$ROOT/.gki-sdk/gki_porting_sdk/tools" "$ROOT/../../PaeoniaOS/gki-sdk/gki_porting_sdk/tools" "$ROOT/../gki-sdk/gki_porting_sdk/tools"; do
         if [ -f "$_cand/mkdtboimg.py" ]; then GKI_SDK_TOOLS="$_cand"; break; fi
     done
 fi
@@ -254,7 +254,7 @@ else
 fi
 echo "== 工具链版本清单: clang='${CLANG_VER_LINE}' | rustc='${RUSTC_VER_LINE:-disabled}' | bindgen='${BINDGEN_VER_LINE:-disabled}'"
 
-TMP_BASE="${TMPDIR:-${XDG_CACHE_HOME:-$HOME/.cache}/uniohos-tmp}"
+TMP_BASE="${TMPDIR:-${XDG_CACHE_HOME:-$HOME/.cache}/paeonia-tmp}"
 mkdir -p "$TMP_BASE"
 WORK=$(mktemp -d -p "$TMP_BASE" extmod-sdk.XXXXXX)
 cleanup() {

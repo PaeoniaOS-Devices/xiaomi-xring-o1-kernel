@@ -3,7 +3,7 @@
 set -euo pipefail
 unset PAHOLE_VERSION
 
-CLANG_BIN=${CLANG_BIN:-$HOME/uniohos-toolchains/llvm/bin}
+CLANG_BIN=${CLANG_BIN:-$HOME/paeonia-toolchains/llvm/bin}
 PAHOLE_BIN=${PAHOLE:-$(command -v pahole 2>/dev/null || true)}
 if [ -d "$CLANG_BIN" ]; then
     export PATH="$CLANG_BIN:$PATH"

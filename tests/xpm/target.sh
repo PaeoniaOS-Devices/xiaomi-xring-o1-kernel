@@ -5,11 +5,11 @@ unset PAHOLE_VERSION
 
 B=${1:?private output}
 V=${2:?v338 archive}
-export RUSTC=${RUSTC:-$HOME/uniohos-toolchains/rust191p3/1.91.1.p3/bin/rustc}
+export RUSTC=${RUSTC:-$HOME/paeonia-toolchains/rust191p3/1.91.1.p3/bin/rustc}
 export HOSTRUSTC=${HOSTRUSTC:-$RUSTC}
 export RUST_LIB_SRC=${RUST_LIB_SRC:-${RUSTC%/bin/rustc}/lib/rustlib/src/rust/library}
 export BINDGEN=${BINDGEN:-/usr/bin/bindgen}
-CLANG_BIN=${CLANG_BIN:-$HOME/uniohos-toolchains/llvm/bin}
+CLANG_BIN=${CLANG_BIN:-$HOME/paeonia-toolchains/llvm/bin}
 export LIBCLANG_PATH=${LIBCLANG_PATH:-${CLANG_BIN%/bin}/lib}
 export PATH=${RUSTC%/*}:$CLANG_BIN:$PATH
 export TMPDIR=$B/tmp

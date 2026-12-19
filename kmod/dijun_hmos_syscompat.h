@@ -205,7 +205,17 @@ _Static_assert(sizeof(struct dijun_user_lv_encaps) == 0x10U, "dijun_user_lv_enca
  * 3. Native container (aoco) handshake constants
  * ------------------------------------------------------------------------- */
 #define DIJUN_HM_VERSION_IOCTL_CHECK  _IO('D', 0x00)
-#define DIJUN_HM_VERSION_DEFAULT_STR  "HongMeng Kernel 1.9.3 (Linux 6.18.32-4k) #1 SMP PREEMPT\n"
+#ifdef __KERNEL__
+#include <generated/utsrelease.h>
+#define DIJUN_HM_VERSION_DEFAULT_STR \
+	"HongMeng Kernel 1.9.3 (Linux " UTS_RELEASE ") #1 SMP PREEMPT\n"
+#else
+#ifndef DIJUN_HM_KERNEL_RELEASE
+#define DIJUN_HM_KERNEL_RELEASE "6.18-4k"
+#endif
+#define DIJUN_HM_VERSION_DEFAULT_STR \
+	"HongMeng Kernel 1.9.3 (Linux " DIJUN_HM_KERNEL_RELEASE ") #1 SMP PREEMPT\n"
+#endif
 
 #define DIJUN_CONTAINER_SLOTS         16U
 #define DIJUN_CONTAINER_NAME_MAX      64U

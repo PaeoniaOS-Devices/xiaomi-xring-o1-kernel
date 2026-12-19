@@ -28,13 +28,14 @@ BASELINE_ENV = KERNEL_REPO / "configs/6.18/baselines/6.18-lts-hmos.env"
 MANIFEST_FILE = KERNEL_REPO / "configs/6.18/baselines/6.18-lts-hmos.patches"
 LIB_BASELINE = KERNEL_REPO / "scripts/lib-baseline.sh"
 
-# Exact 7 patches whose upstream target files are outside the 47-file ref_61867 slice
+# Exact 8 patches whose upstream target files are outside the 47-file ref_61867 slice
 OUTSIDE_REF_61867 = {
     "patches/10-xring-opt/0003-arm64-armv92a-and-two-pass-thinlto-kabi.patch",
     "patches/10-xring-opt/0010-bluetooth-hci-sync-cache-conn-params-count-for-ubsan.patch",
     "patches/20-hmos/0003-fs-crypto-drop-encrypt-dentry-sysctl.patch",
     "patches/20-hmos/0004-selinux-add-hmos-15-native-security-classes.patch",
     "patches/20-hmos/0005-time-support-hmos-clock-poweroff-alarm-12.patch",
+    "patches/30-lts-61867/0011-dijun-xpm-sealed-verity-window-61867-rebase.patch",
     "patches/30-lts-61867/0012-ipc-export-init-and-put-ipc-ns-for-rust-binder-kmi6.patch",
     "patches/30-lts-61867/0013-kbuild-gen-btf-skip-empty-rust-excluded-module-btf-61867.patch",
 }
@@ -55,7 +56,7 @@ def _locate_ref_61867() -> pathlib.Path | None:
     if env_p:
         p = pathlib.Path(env_p)
         return p if p.is_dir() else None
-    cand = pathlib.Path.home() / ".cache/uniohos-tmp/step_kb_kb1_prep_20261213/ref_61867"
+    cand = pathlib.Path.home() / ".cache/paeonia-tmp/step_kb_kb1_prep_20261213/ref_61867"
     return cand if cand.is_dir() else None
 
 
@@ -83,7 +84,7 @@ class Lts61867ZramAndManifestTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        base = pathlib.Path.home() / ".cache/uniohos-tmp"
+        base = pathlib.Path.home() / ".cache/paeonia-tmp"
         if base.is_dir():
             cls.work_dir = pathlib.Path(tempfile.mkdtemp(prefix="ut-lts61867-", dir=str(base)))
         else:
@@ -183,7 +184,7 @@ class Lts61867ZramAndManifestTests(unittest.TestCase):
 
         entries = _parse_manifest_entries(MANIFEST_FILE)
         covered = [e for e in entries if e not in OUTSIDE_REF_61867]
-        self.assertEqual(len(covered), 15)
+        self.assertEqual(len(covered), 14)
 
         for rel in covered:
             pf = str(KERNEL_REPO / rel)
@@ -766,6 +767,112 @@ int main(void) {
             "get_qos_lvl",
         ):
             self.assertIn(req_sym, entries, f"Missing required 6.18.67 vendor export: {req_sym}")
+
+    def test_06_xpm173_0011_full_61867_bidirectional_cascade(self) -> None:
+        entries = _parse_manifest_entries(MANIFEST_FILE)
+        xpm_rel = "patches/30-lts-61867/0011-dijun-xpm-sealed-verity-window-61867-rebase.patch"
+        self.assertIn(xpm_rel, entries)
+        xpm_patch_txt = (KERNEL_REPO / xpm_rel).read_text(encoding="utf-8")
+        # Static regression guard: 0011 must never delete upstream 6.18.67 Kconfig/comments
+        self.assertNotIn("\n-config PTSHARE\n", xpm_patch_txt)
+        self.assertNotIn("\n-\t * longer possible!) it must set S_VERITY", xpm_patch_txt)
+        self.assertIn("\n+config DIJUN_XPM\n", xpm_patch_txt)
+        self.assertIn("\n+config DIJUN_XPM_TEST\n", xpm_patch_txt)
+
+        src67 = pathlib.Path.home() / "kernel-src/aosp-6.18-lts-61867"
+        if not (src67 / ".git").exists():
+            self.skipTest("Full aosp-6.18-lts-61867 tree not present locally")
+        # Extract files touched across the full 22-patch 6.18.67 manifest
+        touched = set()
+        for rel in entries:
+            txt = (KERNEL_REPO / rel).read_text(encoding="utf-8")
+            for m in re.finditer(r"^(?:\+\+\+ b/|--- a/)(.+)$", txt, re.M):
+                if m.group(1) != "/dev/null":
+                    touched.add(m.group(1))
+        tree = self.work_dir / "full67_0011_chk"
+        if tree.exists():
+            shutil.rmtree(tree)
+        tree.mkdir(parents=True)
+        for path_rel in sorted(touched):
+            src_f = src67 / path_rel
+            if src_f.is_file():
+                dst_f = tree / path_rel
+                dst_f.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src_f, dst_f)
+        _run(["git", "init", "-q"], cwd=tree)
+        _run(["git", "config", "user.name", "Test"], cwd=tree)
+        _run(["git", "config", "user.email", "test@example.invalid"], cwd=tree)
+        _run(["git", "add", "."], cwd=tree)
+        _run(["git", "commit", "-q", "-m", "base67"], cwd=tree)
+
+        orig_kconfig = (src67 / "mm/Kconfig").read_text(encoding="utf-8")
+        ptshare_m = re.search(r"(config PTSHARE\n.*?\n\t  If unsure, say N\.\n)", orig_kconfig, re.S)
+        self.assertIsNotNone(ptshare_m, "Upstream 6.18.67 mm/Kconfig missing config PTSHARE")
+        expected_ptshare_block = ptshare_m.group(1)
+
+        for rel in entries:
+            pf = str(KERNEL_REPO / rel)
+            if rel == xpm_rel:
+                _run(["git", "apply", "--check", "--whitespace=error", pf], cwd=tree)
+                _run(["git", "apply", "--whitespace=error", pf], cwd=tree)
+                _run(["git", "apply", "--reverse", "--check", pf], cwd=tree)
+                patched_kconfig = (tree / "mm/Kconfig").read_text(encoding="utf-8")
+                self.assertIn(expected_ptshare_block, patched_kconfig)
+                self.assertIn("\nconfig DIJUN_XPM\n", patched_kconfig)
+                patched_fsv = (tree / "include/linux/fsverity.h").read_text(encoding="utf-8")
+                self.assertIn("Finally, on success (only when rollback is no", patched_fsv)
+            else:
+                _run(["git", "apply", pf], cwd=tree)
+        # Verify reverse cascade across all 22 patches back to upstream base
+        for rel in reversed(entries):
+            pf = str(KERNEL_REPO / rel)
+            _run(["git", "apply", "--reverse", pf], cwd=tree)
+        diff_after = _run(["git", "status", "--porcelain"], cwd=tree)
+        self.assertEqual(diff_after.stdout.strip(), "")
+
+    def test_07_xpm173_61867_config_fragment_and_env_guidance(self) -> None:
+        frag67 = KERNEL_REPO / "configs/6.18/fragments/hmos-xpm-61867.config"
+        frag32 = KERNEL_REPO / "configs/6.18/fragments/hmos-xpm.config"
+        self.assertTrue(frag67.is_file(), f"Missing 6.18.67 XPM fragment: {frag67}")
+        txt67 = frag67.read_text(encoding="utf-8")
+        self.assertNotIn("\u00b7", txt67)
+        self.assertNotIn("\u30fb", txt67)
+        lines67 = [ln.strip() for ln in txt67.splitlines()]
+        self.assertIn("CONFIG_DIJUN_XPM=y", lines67)
+        self.assertIn("CONFIG_CRYPTO_ECDSA=y", lines67)
+        self.assertIn("CONFIG_PTSHARE=y", lines67)
+        self.assertIn("# CONFIG_DIJUN_XPM_TEST is not set", lines67)
+        self.assertNotIn("CONFIG_DIJUN_XPM_TEST=y", lines67)
+
+        # Keep 6.18.32-4k fragment strictly untouched (no CONFIG_PTSHARE)
+        txt32 = frag32.read_text(encoding="utf-8")
+        self.assertNotIn("CONFIG_PTSHARE", txt32)
+
+        # Verify 6.18-lts-hmos.env optional comment guidance points to 0011 + hmos-xpm-61867.config
+        # without altering active non-XPM baseline keys.
+        env_txt = BASELINE_ENV.read_text(encoding="utf-8")
+        self.assertNotIn("\u00b7", env_txt)
+        self.assertNotIn("\u30fb", env_txt)
+        self.assertIn("patches/30-lts-61867/0011-dijun-xpm-sealed-verity-window-61867-rebase.patch", env_txt)
+        self.assertIn("# OPTIONAL_XPM_FRAGMENT=configs/6.18/fragments/hmos-xpm-61867.config", env_txt)
+
+        cmd = (
+            f'source "{LIB_BASELINE}"; '
+            f'dijun_load_baseline_env "{BASELINE_ENV}"; '
+            f'printf "CONFIG=%s\\nFRAGMENTS=%s\\nVMLINUX_SYMVERS=%s\\nML=%s\\n" '
+            f'"$BL_CONFIG" "$BL_FRAGMENTS" "$BL_VMLINUX_SYMVERS" "$BL_MODULE_LAYOUT_CRC"'
+        )
+        res = _run(["bash", "-euo", "pipefail", "-c", cmd])
+        kv = dict(ln.split("=", 1) for ln in res.stdout.strip().splitlines() if "=" in ln)
+        self.assertEqual(kv["CONFIG"], "configs/6.18/dijun-os4.0.5.0.config")
+        self.assertEqual(
+            kv["FRAGMENTS"],
+            "configs/6.18/fragments/os4-ultra-v331.config "
+            "configs/6.18/fragments/k1-bbml2-docker-podman.config "
+            "configs/6.18/fragments/hmos-opt4-v331.config",
+        )
+        self.assertEqual(kv["VMLINUX_SYMVERS"], "symvers/6.18.67-hmos/vmlinux-hmos-lts.symvers")
+        self.assertEqual(kv["ML"], "0x52fccfcc")
 
 
 if __name__ == "__main__":

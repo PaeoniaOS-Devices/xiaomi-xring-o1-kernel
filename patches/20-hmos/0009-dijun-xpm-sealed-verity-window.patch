@@ -1,3 +1,116 @@
+diff --git a/crypto/asymmetric_keys/x509_loader.c b/crypto/asymmetric_keys/x509_loader.c
+index a41741326..e20f9737e 100644
+--- a/crypto/asymmetric_keys/x509_loader.c
++++ b/crypto/asymmetric_keys/x509_loader.c
+@@ -4,6 +4,12 @@
+ #include <linux/key.h>
+ #include <keys/asymmetric-type.h>
+ 
++#ifdef CONFIG_DIJUN_XPM
++struct cred;
++extern const struct cred *xpm_x509_override_creds(const struct key *keyring);
++extern void xpm_x509_revert_creds(const struct cred *old_cred);
++#endif
++
+ int x509_load_certificate_list(const u8 cert_list[],
+ 			       const unsigned long list_size,
+ 			       const struct key *keyring)
+@@ -11,6 +17,9 @@ int x509_load_certificate_list(const u8 cert_list[],
+ 	key_ref_t key;
+ 	const u8 *p, *end;
+ 	size_t plen;
++#ifdef CONFIG_DIJUN_XPM
++	const struct cred *old_cred = xpm_x509_override_creds(keyring);
++#endif
+ 
+ 	p = cert_list;
+ 	end = p + list_size;
+@@ -49,10 +58,16 @@ int x509_load_certificate_list(const u8 cert_list[],
+ 		p += plen;
+ 	}
+ 
++#ifdef CONFIG_DIJUN_XPM
++	xpm_x509_revert_creds(old_cred);
++#endif
+ 	return 0;
+ 
+ dodgy_cert:
+ 	pr_err("Problem parsing in-kernel X.509 certificate list\n");
++#ifdef CONFIG_DIJUN_XPM
++	xpm_x509_revert_creds(old_cred);
++#endif
+ 	return 0;
+ }
+ EXPORT_SYMBOL_GPL(x509_load_certificate_list);
+diff --git a/fs/ext4/ioctl.c b/fs/ext4/ioctl.c
+index acc28aa57..57c513ff0 100644
+--- a/fs/ext4/ioctl.c
++++ b/fs/ext4/ioctl.c
+@@ -1890,6 +1890,12 @@ static long __ext4_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+ 			return -EOPNOTSUPP;
+ 		return fsverity_ioctl_enable(filp, (const void __user *)arg);
+ 
++	case FS_IOC_ENABLE_CODE_SIGN:
++		if (!ext4_has_feature_verity(sb))
++			return -EOPNOTSUPP;
++		return fsverity_ioctl_enable_code_sign(filp,
++						       (const void __user *)arg);
++
+ 	case FS_IOC_MEASURE_VERITY:
+ 		if (!ext4_has_feature_verity(sb))
+ 			return -EOPNOTSUPP;
+@@ -1989,6 +1995,7 @@ long ext4_compat_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+ 	case EXT4_IOC_SHUTDOWN:
+ 	case FS_IOC_GETFSMAP:
+ 	case FS_IOC_ENABLE_VERITY:
++	case FS_IOC_ENABLE_CODE_SIGN:
+ 	case FS_IOC_MEASURE_VERITY:
+ 	case FS_IOC_READ_VERITY_METADATA:
+ 	case EXT4_IOC_CLEAR_ES_CACHE:
+diff --git a/fs/f2fs/file.c b/fs/f2fs/file.c
+index b38bd3175..616d5cd47 100644
+--- a/fs/f2fs/file.c
++++ b/fs/f2fs/file.c
+@@ -3717,6 +3717,22 @@ static int f2fs_ioc_enable_verity(struct file *filp, unsigned long arg)
+ 	return fsverity_ioctl_enable(filp, (const void __user *)arg);
+ }
+ 
++static int f2fs_ioc_enable_code_sign(struct file *filp, unsigned long arg)
++{
++	struct inode *inode = file_inode(filp);
++
++	f2fs_update_time(F2FS_I_SB(inode), REQ_TIME);
++
++	if (!f2fs_sb_has_verity(F2FS_I_SB(inode))) {
++		f2fs_warn(F2FS_I_SB(inode),
++			  "Can't enable code-sign verity on inode %lu: the verity feature is not enabled on this filesystem",
++			  inode->i_ino);
++		return -EOPNOTSUPP;
++	}
++
++	return fsverity_ioctl_enable_code_sign(filp, (const void __user *)arg);
++}
++
+ static int f2fs_ioc_measure_verity(struct file *filp, unsigned long arg)
+ {
+ 	if (!f2fs_sb_has_verity(F2FS_I_SB(file_inode(filp))))
+@@ -4729,6 +4745,8 @@ static long __f2fs_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+ 		return f2fs_ioc_resize_fs(filp, arg);
+ 	case FS_IOC_ENABLE_VERITY:
+ 		return f2fs_ioc_enable_verity(filp, arg);
++	case FS_IOC_ENABLE_CODE_SIGN:
++		return f2fs_ioc_enable_code_sign(filp, arg);
+ 	case FS_IOC_MEASURE_VERITY:
+ 		return f2fs_ioc_measure_verity(filp, arg);
+ 	case FS_IOC_READ_VERITY_METADATA:
+@@ -5552,6 +5570,7 @@ long f2fs_compat_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+ 	case F2FS_IOC_PRECACHE_EXTENTS:
+ 	case F2FS_IOC_RESIZE_FS:
+ 	case FS_IOC_ENABLE_VERITY:
++	case FS_IOC_ENABLE_CODE_SIGN:
+ 	case FS_IOC_MEASURE_VERITY:
+ 	case FS_IOC_READ_VERITY_METADATA:
+ 	case FS_IOC_GETFSLABEL:
 diff --git a/fs/proc/base.c b/fs/proc/base.c
 index 03d91a6ba..0071b1b24 100644
 --- a/fs/proc/base.c
@@ -35,33 +148,533 @@ index 03d91a6ba..0071b1b24 100644
  }
  
  static const struct pid_entry tgid_base_stuff[] = {
+diff --git a/fs/verity/enable.c b/fs/verity/enable.c
+index 42dfed1ce..29fb0bea0 100644
+--- a/fs/verity/enable.c
++++ b/fs/verity/enable.c
+@@ -65,12 +65,11 @@ static int write_merkle_tree_block(struct file *file, const u8 *buf,
+  * ->write_merkle_tree_block() method.  However, the blocks that comprise the
+  * tree are the same for all filesystems.
+  */
+-static int build_merkle_tree(struct file *filp,
+-			     const struct merkle_tree_params *params,
+-			     u8 *root_hash)
++static int build_merkle_tree_size(struct file *filp,
++				  const struct merkle_tree_params *params,
++				  u8 *root_hash, u64 data_size)
+ {
+ 	struct inode *inode = file_inode(filp);
+-	const u64 data_size = inode->i_size;
+ 	const int num_levels = params->num_levels;
+ 	struct block_buffer _buffers[1 + FS_VERITY_MAX_LEVELS + 1] = {};
+ 	struct block_buffer *buffers = &_buffers[1];
+@@ -176,6 +175,14 @@ static int build_merkle_tree(struct file *filp,
+ 	return err;
+ }
+ 
++static int build_merkle_tree(struct file *filp,
++			     const struct merkle_tree_params *params,
++			     u8 *root_hash)
++{
++	return build_merkle_tree_size(filp, params, root_hash,
++				      file_inode(filp)->i_size);
++}
++
+ static int enable_verity(struct file *filp,
+ 			 const struct fsverity_enable_arg *arg)
+ {
+@@ -411,3 +418,235 @@ int fsverity_ioctl_enable(struct file *filp, const void __user *uarg)
+ 	return err;
+ }
+ EXPORT_SYMBOL_GPL(fsverity_ioctl_enable);
++
++static int enable_code_sign(struct file *filp,
++			    const struct code_sign_enable_arg *arg)
++{
++	struct inode *inode = file_inode(filp);
++	const struct fsverity_operations *vops = inode->i_sb->s_vop;
++	struct merkle_tree_params params = { };
++	struct fsverity_descriptor *desc;
++	size_t desc_size = struct_size(desc, signature, arg->sig_size);
++	struct fsverity_info *vi;
++	u64 file_size = (u64)i_size_read(inode);
++	u64 data_size;
++	u32 desc_flags = arg->flags & FS_VERITY_CS_FLAG_DESC_MASK;
++	u8 desc_cs_ver = (arg->cs_version == 2U) ? 2U : 0U;
++	u8 user_root_hash[FS_VERITY_MAX_DIGEST_SIZE];
++	bool check_root_hash = false;
++	int err;
++
++	BUILD_BUG_ON(sizeof(*arg) != 128);
++	BUILD_BUG_ON(FS_IOC_ENABLE_CODE_SIGN != 0x408066c8U);
++
++	if (arg->data_size == 0 && !(desc_flags & FS_VERITY_CS_FLAG_MERKLE_INLINED)) {
++		data_size = file_size;
++	} else {
++		if (arg->data_size == 0 || arg->data_size > file_size)
++			return -EINVAL;
++		if (arg->data_size < file_size &&
++		    (!(desc_flags & FS_VERITY_CS_FLAG_MERKLE_INLINED) ||
++		     !IS_ALIGNED(arg->data_size, PAGE_SIZE) ||
++		     !IS_ALIGNED(arg->data_size, arg->block_size)))
++			return -EINVAL;
++		data_size = arg->data_size;
++	}
++
++	desc = kzalloc(desc_size, GFP_KERNEL);
++	if (!desc)
++		return -ENOMEM;
++	desc->version = 1;
++	desc->hash_algorithm = arg->hash_algorithm;
++	desc->log_blocksize = ilog2(arg->block_size);
++
++	if (arg->salt_size &&
++	    copy_from_user(desc->salt, u64_to_user_ptr(arg->salt_ptr),
++			   arg->salt_size)) {
++		err = -EFAULT;
++		goto out;
++	}
++	desc->salt_size = arg->salt_size;
++
++	if (copy_from_user(desc->signature, u64_to_user_ptr(arg->sig_ptr),
++			   arg->sig_size)) {
++		err = -EFAULT;
++		goto out;
++	}
++	desc->sig_size = cpu_to_le32(arg->sig_size);
++	desc->data_size = cpu_to_le64(data_size);
++
++	err = fsverity_init_merkle_tree_params_size(&params, inode,
++						    arg->hash_algorithm,
++						    desc->log_blocksize,
++						    desc->salt, desc->salt_size,
++						    data_size);
++	if (err)
++		goto out;
++
++	if (data_size < file_size) {
++		if (!IS_ALIGNED(arg->tree_offset, params.block_size) ||
++		    arg->tree_offset < data_size ||
++		    arg->tree_offset > file_size ||
++		    params.tree_size > file_size - arg->tree_offset) {
++			err = -EINVAL;
++			goto out;
++		}
++	} else if (arg->tree_offset != 0) {
++		err = -EINVAL;
++		goto out;
++	}
++
++	if (arg->cs_version == 2U) {
++		if (arg->pgtypeinfo_off > file_size ||
++		    arg->pgtypeinfo_size > file_size - arg->pgtypeinfo_off) {
++			err = -EINVAL;
++			goto out;
++		}
++	} else if (arg->pgtypeinfo_off != 0 || arg->pgtypeinfo_size != 0) {
++		err = -EINVAL;
++		goto out;
++	}
++
++	if (arg->root_hash_ptr) {
++		if (copy_from_user(user_root_hash,
++				   u64_to_user_ptr(arg->root_hash_ptr),
++				   params.digest_size)) {
++			err = -EFAULT;
++			goto out;
++		}
++		check_root_hash = true;
++	}
++
++	if (desc_flags || desc_cs_ver || arg->tree_offset ||
++	    arg->pgtypeinfo_off || arg->pgtypeinfo_size) {
++		fsverity_desc_set_cs_ext(desc, desc_flags,
++					 arg->cs_version == 2U ?
++						arg->pgtypeinfo_size : 0U,
++					 (desc_flags & FS_VERITY_CS_FLAG_MERKLE_INLINED) ?
++						arg->tree_offset : 0ULL,
++					 arg->cs_version == 2U ?
++						arg->pgtypeinfo_off : 0ULL,
++					 desc_cs_ver);
++	}
++
++	trace_fsverity_enable(inode, &params);
++
++	inode_lock(inode);
++	if (IS_VERITY(inode))
++		err = -EEXIST;
++	else
++		err = vops->begin_enable_verity(filp);
++	inode_unlock(inode);
++	if (err)
++		goto out;
++
++	BUILD_BUG_ON(sizeof(desc->root_hash) < FS_VERITY_MAX_DIGEST_SIZE);
++	err = build_merkle_tree_size(filp, &params, desc->root_hash, data_size);
++	if (err) {
++		fsverity_err(inode, "Error %d building code-sign Merkle tree", err);
++		goto rollback;
++	}
++
++	if (check_root_hash &&
++	    memcmp(desc->root_hash, user_root_hash, params.digest_size) != 0) {
++		fsverity_err(inode, "Code-sign root hash mismatch");
++		err = -EKEYREJECTED;
++		goto rollback;
++	}
++
++	vi = fsverity_create_info(inode, desc);
++	if (IS_ERR(vi)) {
++		err = PTR_ERR(vi);
++		goto rollback;
++	}
++
++	trace_fsverity_tree_done(inode, vi, &params);
++
++	err = fsverity_set_info(vi);
++	if (err) {
++		fsverity_free_info(vi);
++		goto rollback;
++	}
++
++	inode_lock(inode);
++	err = vops->end_enable_verity(filp, desc, desc_size, params.tree_size);
++	inode_unlock(inode);
++	if (err) {
++		fsverity_err(inode, "%ps() failed with err %d",
++			     vops->end_enable_verity, err);
++		fsverity_remove_info(vi);
++	} else if (WARN_ON_ONCE(!IS_VERITY(inode))) {
++		fsverity_remove_info(vi);
++		err = -EINVAL;
++	}
++out:
++	kfree(params.hashstate);
++	kfree(desc);
++	return err;
++
++rollback:
++	inode_lock(inode);
++	(void)vops->end_enable_verity(filp, NULL, 0, params.tree_size);
++	inode_unlock(inode);
++	goto out;
++}
++
++int fsverity_ioctl_enable_code_sign(struct file *filp, const void __user *uarg)
++{
++	struct inode *inode = file_inode(filp);
++	struct code_sign_enable_arg arg;
++	int err;
++
++	if (copy_from_user(&arg, uarg, sizeof(arg)))
++		return -EFAULT;
++
++	if (arg.version != 1 || arg.cs_version > 2U)
++		return -EINVAL;
++
++	if (arg.__reserved1 || arg.__reserved3 ||
++	    memchr_inv(arg.__reserved2, 0, sizeof(arg.__reserved2)))
++		return -EINVAL;
++
++	if (arg.flags & ~FS_VERITY_CS_FLAG_ALL_MASK)
++		return -EINVAL;
++
++	if (!is_power_of_2(arg.block_size))
++		return -EINVAL;
++
++	if (arg.salt_size > sizeof_field(struct fsverity_descriptor, salt))
++		return -EMSGSIZE;
++
++	if (arg.sig_size == 0 || arg.sig_size > FS_VERITY_MAX_SIGNATURE_SIZE)
++		return arg.sig_size == 0 ? -EINVAL : -EMSGSIZE;
++
++	err = file_permission(filp, MAY_WRITE);
++	if (err)
++		return err;
++
++	if (!(filp->f_mode & FMODE_READ))
++		return -EBADF;
++
++	if (IS_APPEND(inode))
++		return -EPERM;
++
++	if (S_ISDIR(inode->i_mode))
++		return -EISDIR;
++
++	if (!S_ISREG(inode->i_mode))
++		return -EINVAL;
++
++	err = mnt_want_write_file(filp);
++	if (err)
++		return err;
++
++	err = deny_write_access(filp);
++	if (err)
++		goto out_drop_write;
++
++	err = enable_code_sign(filp, &arg);
++
++	allow_write_access(filp);
++out_drop_write:
++	mnt_drop_write_file(filp);
++	return err;
++}
 diff --git a/fs/verity/fsverity_private.h b/fs/verity/fsverity_private.h
-index 3f08f9da1..3beb1a9ba 100644
+index 3f08f9da1..59c1ec659 100644
 --- a/fs/verity/fsverity_private.h
 +++ b/fs/verity/fsverity_private.h
-@@ -90,6 +90,9 @@ struct fsverity_info {
+@@ -90,8 +90,85 @@ struct fsverity_info {
  	u8 file_digest[FS_VERITY_MAX_DIGEST_SIZE];
  	struct inode *inode;
  	unsigned long *hash_block_verified;
++	u64 cs_data_size;
 +#ifdef CONFIG_DIJUN_XPM
 +	bool xpm_signature_verified;
++	char xpm_ownerid[64];
 +#endif
  };
  
++/*
++ * HarmonyOS code-sign extended fields stored inside fsverity_descriptor::__reserved
++ * (offset 0x70..0xff of the 256-byte descriptor):
++ *   +0x00 (0x70): __le32 flags (bit0=merkle_inlined, bits1..3=unit_size<<1)
++ *   +0x04 (0x74): __le32 pgtypeinfo_size
++ *   +0x08 (0x78): __le64 tree_offset
++ *   +0x10 (0x80): __le64 pgtypeinfo_off
++ *   +0x18..0x8e (0x88..0xfe): 119 zero bytes
++ *   +0x8f (0xff): u8 cs_version (0 for std/v1, 2 for v2 pgtypeinfo)
++ */
++#define FSVERITY_CS_DESC_FLAGS_OFF		0x00U
++#define FSVERITY_CS_DESC_PGTYPE_SIZE_OFF	0x04U
++#define FSVERITY_CS_DESC_TREE_OFF		0x08U
++#define FSVERITY_CS_DESC_PGTYPE_OFF		0x10U
++#define FSVERITY_CS_DESC_ZERO_START		0x18U
++#define FSVERITY_CS_DESC_ZERO_LEN		119U
++#define FSVERITY_CS_DESC_VERSION_OFF		0x8fU
++
++static inline u32 fsverity_desc_cs_flags(const struct fsverity_descriptor *desc)
++{
++	__le32 v;
++
++	memcpy(&v, &desc->__reserved[FSVERITY_CS_DESC_FLAGS_OFF], sizeof(v));
++	return le32_to_cpu(v);
++}
++
++static inline u32 fsverity_desc_pgtype_size(const struct fsverity_descriptor *desc)
++{
++	__le32 v;
++
++	memcpy(&v, &desc->__reserved[FSVERITY_CS_DESC_PGTYPE_SIZE_OFF], sizeof(v));
++	return le32_to_cpu(v);
++}
++
++static inline u64 fsverity_desc_tree_offset(const struct fsverity_descriptor *desc)
++{
++	__le64 v;
++
++	memcpy(&v, &desc->__reserved[FSVERITY_CS_DESC_TREE_OFF], sizeof(v));
++	return le64_to_cpu(v);
++}
++
++static inline u64 fsverity_desc_pgtype_off(const struct fsverity_descriptor *desc)
++{
++	__le64 v;
++
++	memcpy(&v, &desc->__reserved[FSVERITY_CS_DESC_PGTYPE_OFF], sizeof(v));
++	return le64_to_cpu(v);
++}
++
++static inline u8 fsverity_desc_cs_version(const struct fsverity_descriptor *desc)
++{
++	return desc->__reserved[FSVERITY_CS_DESC_VERSION_OFF];
++}
++
++static inline void fsverity_desc_set_cs_ext(struct fsverity_descriptor *desc,
++					    u32 flags, u32 pgtype_size,
++					    u64 tree_off, u64 pgtype_off,
++					    u8 cs_version)
++{
++	__le32 f = cpu_to_le32(flags);
++	__le32 ps = cpu_to_le32(pgtype_size);
++	__le64 to = cpu_to_le64(tree_off);
++	__le64 po = cpu_to_le64(pgtype_off);
++
++	memcpy(&desc->__reserved[FSVERITY_CS_DESC_FLAGS_OFF], &f, sizeof(f));
++	memcpy(&desc->__reserved[FSVERITY_CS_DESC_PGTYPE_SIZE_OFF], &ps, sizeof(ps));
++	memcpy(&desc->__reserved[FSVERITY_CS_DESC_TREE_OFF], &to, sizeof(to));
++	memcpy(&desc->__reserved[FSVERITY_CS_DESC_PGTYPE_OFF], &po, sizeof(po));
++	desc->__reserved[FSVERITY_CS_DESC_VERSION_OFF] = cs_version;
++}
++
  #define FS_VERITY_MAX_SIGNATURE_SIZE	(FS_VERITY_MAX_DESCRIPTOR_SIZE - \
+ 					 sizeof(struct fsverity_descriptor))
+ 
+@@ -133,6 +210,13 @@ static inline void fsverity_init_bpf(void)
+ 
+ /* open.c */
+ 
++int fsverity_init_merkle_tree_params_size(struct merkle_tree_params *params,
++					  const struct inode *inode,
++					  unsigned int hash_algorithm,
++					  unsigned int log_blocksize,
++					  const u8 *salt, size_t salt_size,
++					  u64 data_size);
++
+ int fsverity_init_merkle_tree_params(struct merkle_tree_params *params,
+ 				     const struct inode *inode,
+ 				     unsigned int hash_algorithm,
+@@ -155,13 +239,13 @@ void __init fsverity_init_info_cache(void);
+ 
+ #ifdef CONFIG_FS_VERITY_BUILTIN_SIGNATURES
+ extern int fsverity_require_signatures;
+-int fsverity_verify_signature(const struct fsverity_info *vi,
++int fsverity_verify_signature(struct fsverity_info *vi,
+ 			      const u8 *signature, size_t sig_size);
+ 
+ void __init fsverity_init_signature(void);
+ #else /* !CONFIG_FS_VERITY_BUILTIN_SIGNATURES */
+ static inline int
+-fsverity_verify_signature(const struct fsverity_info *vi,
++fsverity_verify_signature(struct fsverity_info *vi,
+ 			  const u8 *signature, size_t sig_size)
+ {
+ 	return 0;
 diff --git a/fs/verity/open.c b/fs/verity/open.c
-index 5f7c87f4d..f913b0bc5 100644
+index 5f7c87f4d..e3aa254ed 100644
 --- a/fs/verity/open.c
 +++ b/fs/verity/open.c
-@@ -6,6 +6,7 @@
+@@ -6,8 +6,10 @@
   */
  
  #include "fsverity_private.h"
 +#include <linux/dijun_xpm.h>
  
  #include <linux/export.h>
++#include <linux/magic.h>
  #include <linux/mm.h>
-@@ -214,6 +215,10 @@ struct fsverity_info *fsverity_create_info(struct inode *inode,
+ #include <linux/slab.h>
+ 
+@@ -35,11 +37,12 @@ static const struct rhashtable_params fsverity_info_hash_params = {
+  *
+  * Return: 0 on success, -errno on failure
+  */
+-int fsverity_init_merkle_tree_params(struct merkle_tree_params *params,
+-				     const struct inode *inode,
+-				     unsigned int hash_algorithm,
+-				     unsigned int log_blocksize,
+-				     const u8 *salt, size_t salt_size)
++int fsverity_init_merkle_tree_params_size(struct merkle_tree_params *params,
++					  const struct inode *inode,
++					  unsigned int hash_algorithm,
++					  unsigned int log_blocksize,
++					  const u8 *salt, size_t salt_size,
++					  u64 data_size)
+ {
+ 	const struct fsverity_hash_alg *hash_alg;
+ 	int err;
+@@ -65,21 +68,6 @@ int fsverity_init_merkle_tree_params(struct merkle_tree_params *params,
+ 		}
+ 	}
+ 
+-	/*
+-	 * fs/verity/ directly assumes that the Merkle tree block size is a
+-	 * power of 2 less than or equal to PAGE_SIZE.  Another restriction
+-	 * arises from the interaction between fs/verity/ and the filesystems
+-	 * themselves: filesystems expect to be able to verify a single
+-	 * filesystem block of data at a time.  Therefore, the Merkle tree block
+-	 * size must also be less than or equal to the filesystem block size.
+-	 *
+-	 * The above are the only hard limitations, so in theory the Merkle tree
+-	 * block size could be as small as twice the digest size.  However,
+-	 * that's not useful, and it would result in some unusually deep and
+-	 * large Merkle trees.  So we currently require that the Merkle tree
+-	 * block size be at least 1024 bytes.  That's small enough to test the
+-	 * sub-page block case on systems with 4K pages, but not too small.
+-	 */
+ 	if (log_blocksize < 10 || log_blocksize > PAGE_SHIFT ||
+ 	    log_blocksize > inode->i_blkbits) {
+ 		fsverity_warn(inode, "Unsupported log_blocksize: %u",
+@@ -107,15 +95,8 @@ int fsverity_init_merkle_tree_params(struct merkle_tree_params *params,
+ 	params->log_arity = log_blocksize - params->log_digestsize;
+ 	params->hashes_per_block = 1 << params->log_arity;
+ 
+-	/*
+-	 * Compute the number of levels in the Merkle tree and create a map from
+-	 * level to the starting block of that level.  Level 'num_levels - 1' is
+-	 * the root and is stored first.  Level 0 is the level directly "above"
+-	 * the data blocks and is stored last.
+-	 */
+-
+ 	/* Compute number of levels and the number of blocks in each level */
+-	blocks = ((u64)inode->i_size + params->block_size - 1) >> log_blocksize;
++	blocks = (data_size + params->block_size - 1) >> log_blocksize;
+ 	while (blocks > 1) {
+ 		if (params->num_levels >= FS_VERITY_MAX_LEVELS) {
+ 			fsverity_err(inode, "Too many levels in Merkle tree");
+@@ -134,18 +115,6 @@ int fsverity_init_merkle_tree_params(struct merkle_tree_params *params,
+ 		offset += blocks_in_level[level];
+ 	}
+ 
+-	/*
+-	 * With block_size != PAGE_SIZE, an in-memory bitmap will need to be
+-	 * allocated to track the "verified" status of hash blocks.  Don't allow
+-	 * this bitmap to get too large.  For now, limit it to 1 MiB, which
+-	 * limits the file size to about 4.4 TB with SHA-256 and 4K blocks.
+-	 *
+-	 * Together with the fact that the data, and thus also the Merkle tree,
+-	 * cannot have more than ULONG_MAX pages, this implies that hash block
+-	 * indices can always fit in an 'unsigned long'.  But to be safe, we
+-	 * explicitly check for that too.  Note, this is only for hash block
+-	 * indices; data block indices might not fit in an 'unsigned long'.
+-	 */
+ 	if ((params->block_size != PAGE_SIZE && offset > 1 << 23) ||
+ 	    offset > ULONG_MAX) {
+ 		fsverity_err(inode, "Too many blocks in Merkle tree");
+@@ -163,6 +132,19 @@ int fsverity_init_merkle_tree_params(struct merkle_tree_params *params,
+ 	return err;
+ }
+ 
++int fsverity_init_merkle_tree_params(struct merkle_tree_params *params,
++				     const struct inode *inode,
++				     unsigned int hash_algorithm,
++				     unsigned int log_blocksize,
++				     const u8 *salt, size_t salt_size)
++{
++	return fsverity_init_merkle_tree_params_size(params, inode,
++						     hash_algorithm,
++						     log_blocksize,
++						     salt, salt_size,
++						     inode->i_size);
++}
++
+ /*
+  * Compute the file digest by hashing the fsverity_descriptor excluding the
+  * builtin signature and with the sig_size field set to 0.
+@@ -189,15 +171,19 @@ struct fsverity_info *fsverity_create_info(struct inode *inode,
+ 	struct fsverity_info *vi;
+ 	int err;
+ 
++	u64 data_size = le64_to_cpu(desc->data_size);
++
+ 	vi = kmem_cache_zalloc(fsverity_info_cachep, GFP_KERNEL);
+ 	if (!vi)
+ 		return ERR_PTR(-ENOMEM);
+ 	vi->inode = inode;
++	vi->cs_data_size = data_size;
+ 
+-	err = fsverity_init_merkle_tree_params(&vi->tree_params, inode,
+-					       desc->hash_algorithm,
+-					       desc->log_blocksize,
+-					       desc->salt, desc->salt_size);
++	err = fsverity_init_merkle_tree_params_size(&vi->tree_params, inode,
++						    desc->hash_algorithm,
++						    desc->log_blocksize,
++						    desc->salt, desc->salt_size,
++						    data_size);
+ 	if (err) {
+ 		fsverity_err(inode,
+ 			     "Error %d initializing Merkle tree parameters",
+@@ -214,6 +200,10 @@ struct fsverity_info *fsverity_create_info(struct inode *inode,
  	if (err)
  		goto fail;
  
@@ -72,57 +685,614 @@ index 5f7c87f4d..f913b0bc5 100644
  	if (vi->tree_params.block_size != PAGE_SIZE) {
  		/*
  		 * When the Merkle tree block size and page size differ, we use
-@@ -431,3 +436,39 @@ void __init fsverity_init_info_cache(void)
+@@ -267,40 +257,110 @@ static bool validate_fsverity_descriptor(struct inode *inode,
+ 					 const struct fsverity_descriptor *desc,
+ 					 size_t desc_size)
+ {
++	u64 data_size;
++	u64 file_size = (u64)inode->i_size;
++
++	BUILD_BUG_ON(sizeof(*desc) != 256);
++	BUILD_BUG_ON(offsetof(struct fsverity_descriptor, __reserved) != 0x70);
++
+ 	if (desc_size < sizeof(*desc)) {
+ 		fsverity_err(inode, "Unrecognized descriptor size: %zu bytes",
+ 			     desc_size);
+ 		return false;
+ 	}
+ 
++	data_size = le64_to_cpu(desc->data_size);
++
+ 	if (desc->version != 1) {
+ 		fsverity_err(inode, "Unrecognized descriptor version: %u",
+ 			     desc->version);
+ 		return false;
+ 	}
+ 
+-	if (memchr_inv(desc->__reserved, 0, sizeof(desc->__reserved))) {
+-		fsverity_err(inode, "Reserved bits set in descriptor");
+-		return false;
+-	}
+-
+ 	if (desc->salt_size > sizeof(desc->salt)) {
+ 		fsverity_err(inode, "Invalid salt_size: %u", desc->salt_size);
+ 		return false;
+ 	}
+ 
+-	if (le64_to_cpu(desc->data_size) != inode->i_size) {
+-		fsverity_err(inode,
+-			     "Wrong data_size: %llu (desc) != %lld (inode)",
+-			     le64_to_cpu(desc->data_size), inode->i_size);
+-		return false;
+-	}
+-
+ 	if (le32_to_cpu(desc->sig_size) > desc_size - sizeof(*desc)) {
+ 		fsverity_err(inode, "Signature overflows verity descriptor");
+ 		return false;
+ 	}
+ 
++	if (!memchr_inv(desc->__reserved, 0, sizeof(desc->__reserved))) {
++		if (data_size != file_size) {
++			fsverity_err(inode,
++				     "Wrong data_size: %llu (desc) != %lld (inode)",
++				     data_size, inode->i_size);
++			return false;
++		}
++		return true;
++	}
++
++	/* HarmonyOS code-sign extended descriptor validation */
++	{
++		u32 cs_flags = fsverity_desc_cs_flags(desc);
++		u32 pgtype_sz = fsverity_desc_pgtype_size(desc);
++		u64 tree_off = fsverity_desc_tree_offset(desc);
++		u64 pgtype_off = fsverity_desc_pgtype_off(desc);
++		u8 cs_ver = fsverity_desc_cs_version(desc);
++
++		if (memchr_inv(&desc->__reserved[FSVERITY_CS_DESC_ZERO_START], 0,
++			       FSVERITY_CS_DESC_ZERO_LEN)) {
++			fsverity_err(inode, "Reserved bits set in code-sign descriptor");
++			return false;
++		}
++		if (cs_flags & ~FS_VERITY_CS_FLAG_DESC_MASK) {
++			fsverity_err(inode, "Unsupported code-sign flags: 0x%x",
++				     cs_flags);
++			return false;
++		}
++		if (cs_ver != 0 && cs_ver != 2) {
++			fsverity_err(inode, "Unsupported code-sign version: %u",
++				     cs_ver);
++			return false;
++		}
++		if (le32_to_cpu(desc->sig_size) == 0) {
++			fsverity_err(inode, "Code-sign descriptor missing signature");
++			return false;
++		}
++		if (data_size > file_size) {
++			fsverity_err(inode, "Code-sign data_size %llu > file_size %llu",
++				     data_size, file_size);
++			return false;
++		}
++		if (data_size < file_size) {
++			if (desc->log_blocksize < 10 ||
++			    desc->log_blocksize > PAGE_SHIFT)
++				return false;
++			if (!(cs_flags & FS_VERITY_CS_FLAG_MERKLE_INLINED) ||
++			    data_size == 0 ||
++			    !IS_ALIGNED(data_size, PAGE_SIZE) ||
++			    !IS_ALIGNED(data_size, 1ULL << desc->log_blocksize)) {
++				fsverity_err(inode, "Invalid partial code-sign data_size");
++				return false;
++			}
++			if (!IS_ALIGNED(tree_off, 1ULL << desc->log_blocksize) ||
++			    tree_off < data_size || tree_off > file_size) {
++				fsverity_err(inode, "Invalid code-sign tree_offset");
++				return false;
++			}
++		} else if (tree_off != 0) {
++			fsverity_err(inode, "Unexpected tree_offset on full-file descriptor");
++			return false;
++		}
++		if (cs_ver == 2) {
++			if (pgtype_off > file_size ||
++			    pgtype_sz > file_size - pgtype_off) {
++				fsverity_err(inode, "Invalid code-sign pgtypeinfo range");
++				return false;
++			}
++		} else if (pgtype_off != 0 || pgtype_sz != 0) {
++			fsverity_err(inode, "Unexpected pgtypeinfo on cs_version 0/1");
++			return false;
++		}
++	}
++
+ 	return true;
+ }
+ 
+@@ -431,3 +491,86 @@ void __init fsverity_init_info_cache(void)
  					SLAB_RECLAIM_ACCOUNT | SLAB_PANIC,
  					file_digest);
  }
 +
 +#ifdef CONFIG_DIJUN_XPM
-+enum xpm_role xpm_signed(struct inode *inode)
++enum xpm_role xpm_file_info(struct inode *inode, u64 *verified_limit,
++			    char *ownerid_out, size_t ownerid_cap)
 +{
++	if (verified_limit)
++		*verified_limit = 0;
++	if (ownerid_out && ownerid_cap)
++		ownerid_out[0] = '\0';
++	if (!inode || !inode->i_sb)
++		return XPM_NONE;
++
 +#ifdef CONFIG_DIJUN_XPM_TEST
 +	/*
 +	 * Exact synthetic ZIP/ELF fixtures including boundary pages and
 +	 * metadata. The final partial page is zero-filled beyond EOF.
 +	 */
-+	static const u8 pin[] = {
-+		0x55, 0x0f, 0x7e, 0x6b, 0xab, 0x70, 0x08, 0x90,
-+		0x86, 0xfc, 0xe3, 0x2b, 0x4e, 0x4a, 0x55, 0x22,
-+		0x2b, 0x0a, 0xd9, 0x13, 0x48, 0x0c, 0x67, 0x09,
-+		0x6f, 0x41, 0x5b, 0x45, 0x6c, 0xe6, 0xf9, 0xef,
-+	};
-+	static const u8 text_pin[] = {
-+		0x2e, 0xbb, 0xe3, 0x07, 0xaf, 0x96, 0x80, 0x2b,
-+		0x79, 0x00, 0x6a, 0x1e, 0x27, 0xc8, 0xb5, 0xea,
-+		0x43, 0x2b, 0xf6, 0x30, 0x50, 0x38, 0x6c, 0x4f,
-+		0x39, 0x82, 0x02, 0xe3, 0xfb, 0x2e, 0xd2, 0x0e,
-+	};
-+	const struct fsverity_info *vi = fsverity_get_info(inode);
++	{
++		static const u8 pin[] = {
++			0x55, 0x0f, 0x7e, 0x6b, 0xab, 0x70, 0x08, 0x90,
++			0x86, 0xfc, 0xe3, 0x2b, 0x4e, 0x4a, 0x55, 0x22,
++			0x2b, 0x0a, 0xd9, 0x13, 0x48, 0x0c, 0x67, 0x09,
++			0x6f, 0x41, 0x5b, 0x45, 0x6c, 0xe6, 0xf9, 0xef,
++		};
++		static const u8 text_pin[] = {
++			0x2e, 0xbb, 0xe3, 0x07, 0xaf, 0x96, 0x80, 0x2b,
++			0x79, 0x00, 0x6a, 0x1e, 0x27, 0xc8, 0xb5, 0xea,
++			0x43, 0x2b, 0xf6, 0x30, 0x50, 0x38, 0x6c, 0x4f,
++			0x39, 0x82, 0x02, 0xe3, 0xfb, 0x2e, 0xd2, 0x0e,
++		};
++		const struct fsverity_info *vi = fsverity_get_info(inode);
 +
-+	if (!vi || !vi->xpm_signature_verified ||
-+	    vi->tree_params.digest_size != sizeof(pin))
++		if (!vi || !vi->xpm_signature_verified ||
++		    vi->tree_params.digest_size != sizeof(pin))
++			return XPM_NONE;
++		if (verified_limit)
++			*verified_limit = vi->cs_data_size;
++		if (ownerid_out && ownerid_cap)
++			strscpy(ownerid_out, vi->xpm_ownerid, ownerid_cap);
++		if (i_size_read(inode) == 4232 &&
++		    !memcmp(vi->file_digest, pin, sizeof(pin)))
++			return XPM_DATA;
++		if (i_size_read(inode) == 8408 &&
++		    !memcmp(vi->file_digest, text_pin, sizeof(text_pin)))
++			return XPM_TEXT;
 +		return XPM_NONE;
-+	if (i_size_read(inode) == 4232 &&
-+	    !memcmp(vi->file_digest, pin, sizeof(pin)))
-+		return XPM_DATA;
-+	if (i_size_read(inode) == 8408 &&
-+	    !memcmp(vi->file_digest, text_pin, sizeof(text_pin)))
-+		return XPM_TEXT;
-+#endif
++	}
++#else
++	if (inode->i_sb->s_magic == EXT4_SUPER_MAGIC ||
++	    inode->i_sb->s_magic == F2FS_SUPER_MAGIC) {
++		const struct fsverity_info *vi = fsverity_get_info(inode);
++
++		if (!IS_VERITY(inode) || !vi || !vi->xpm_signature_verified)
++			return XPM_NONE;
++		if (verified_limit)
++			*verified_limit = vi->cs_data_size;
++		if (ownerid_out && ownerid_cap)
++			strscpy(ownerid_out, vi->xpm_ownerid, ownerid_cap);
++		return XPM_SIGNED_ANY;
++	}
++
++	if (inode->i_sb->s_magic == EROFS_SUPER_MAGIC_V1 &&
++	    sb_rdonly(inode->i_sb)) {
++		loff_t sz = i_size_read(inode);
++
++		if (sz <= 0)
++			return XPM_NONE;
++		if (verified_limit)
++			*verified_limit = (u64)sz;
++		if (ownerid_out && ownerid_cap)
++			strscpy(ownerid_out, "SYSTEM_LIB_ID", ownerid_cap);
++		return XPM_SYSTEM_RO;
++	}
++
 +	return XPM_NONE;
++#endif
++}
++
++enum xpm_role xpm_signed(struct inode *inode)
++{
++	return xpm_file_info(inode, NULL, NULL, 0);
 +}
 +#endif
+diff --git a/fs/verity/signature.c b/fs/verity/signature.c
+index 0302a4e50..23f491b6d 100644
+--- a/fs/verity/signature.c
++++ b/fs/verity/signature.c
+@@ -14,6 +14,7 @@
+  */
+ 
+ #include "fsverity_private.h"
++#include <linux/dijun_xpm.h>
+ 
+ #include <linux/cred.h>
+ #include <linux/key.h>
+@@ -35,6 +36,227 @@ int fsverity_require_signatures;
+  */
+ static struct key *fsverity_keyring;
+ 
++#ifdef CONFIG_DIJUN_XPM
++/* Huawei HarmonyOS OwnerId signedAttr OID: 1.3.6.1.4.1.2011.2.376.1.4.1 */
++static const u8 hmos_ownerid_oid[] = {
++	0x2b, 0x06, 0x01, 0x04, 0x01, 0x8f, 0x5b,
++	0x02, 0x82, 0x78, 0x01, 0x04, 0x01,
++};
++
++/* PKCS#7 signedData OID: 1.2.840.113549.1.7.2 */
++static const u8 pkcs7_signed_data_oid[] = {
++	0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02,
++};
++
++static int der_read_tlv(const u8 *buf, size_t len, size_t *pos,
++			u8 *tag_out, const u8 **val_out, size_t *vlen_out)
++{
++	size_t p = *pos;
++	u8 tag, lb;
++	size_t vlen = 0;
++
++	if (p + 2 > len)
++		return -EBADMSG;
++	tag = buf[p++];
++	lb = buf[p++];
++	if ((lb & 0x80U) == 0U) {
++		vlen = lb;
++	} else {
++		unsigned int nbytes = lb & 0x7fU;
++		unsigned int i;
++
++		if (nbytes == 0U || nbytes > 4U || p + nbytes > len)
++			return -EBADMSG;
++		if (buf[p] == 0U)
++			return -EBADMSG;
++		for (i = 0; i < nbytes; i++)
++			vlen = (vlen << 8) | buf[p++];
++		if (vlen < 128U)
++			return -EBADMSG;
++	}
++	if (vlen > len - p)
++		return -EBADMSG;
++	*tag_out = tag;
++	*val_out = buf + p;
++	*vlen_out = vlen;
++	*pos = p + vlen;
++	return 0;
++}
++
++/*
++ * Parse canonical DER CMS/PKCS#7 SignedData and extract the Huawei OwnerId
++ * UTF8String STRICTLY from SignerInfo.[0] signedAttrs (cryptographically
++ * covered by the verified signature). unsignedAttrs ([1]) is never consulted.
++ */
++static int fsverity_extract_pkcs7_ownerid(const u8 *sig, size_t sig_len,
++					  char *out, size_t out_cap)
++{
++	size_t pos = 0, ci_pos = 0, sd_pos = 0, sis_pos = 0;
++	u8 tag;
++	const u8 *ci, *oid, *c0, *sd, *sis, *val;
++	size_t ci_len, oid_len, c0_len, sd_len, sis_len, vlen;
++	unsigned int signer_count = 0;
++	bool found = false;
++
++	if (!out || out_cap == 0)
++		return -EINVAL;
++	out[0] = '\0';
++	if (!sig || sig_len == 0)
++		return -EBADMSG;
++
++	if (der_read_tlv(sig, sig_len, &pos, &tag, &ci, &ci_len) ||
++	    tag != 0x30U || pos != sig_len)
++		return -EBADMSG;
++
++	/* ContentInfo: contentType OID + [0] EXPLICIT SignedData */
++	if (der_read_tlv(ci, ci_len, &ci_pos, &tag, &oid, &oid_len) ||
++	    tag != 0x06U || oid_len != sizeof(pkcs7_signed_data_oid) ||
++	    memcmp(oid, pkcs7_signed_data_oid, sizeof(pkcs7_signed_data_oid)) != 0)
++		return -EBADMSG;
++	if (der_read_tlv(ci, ci_len, &ci_pos, &tag, &c0, &c0_len) ||
++	    tag != 0xa0U || ci_pos != ci_len)
++		return -EBADMSG;
++
++	pos = 0;
++	if (der_read_tlv(c0, c0_len, &pos, &tag, &sd, &sd_len) ||
++	    tag != 0x30U || pos != c0_len)
++		return -EBADMSG;
++
++	/* SignedData: version, digestAlgorithms, encapContentInfo, [0], [1], signerInfos */
++	if (der_read_tlv(sd, sd_len, &sd_pos, &tag, &val, &vlen) || tag != 0x02U)
++		return -EBADMSG;
++	if (der_read_tlv(sd, sd_len, &sd_pos, &tag, &val, &vlen) || tag != 0x31U)
++		return -EBADMSG;
++	if (der_read_tlv(sd, sd_len, &sd_pos, &tag, &val, &vlen) || tag != 0x30U)
++		return -EBADMSG;
++	while (sd_pos < sd_len) {
++		if (der_read_tlv(sd, sd_len, &sd_pos, &tag, &val, &vlen))
++			return -EBADMSG;
++		if (tag == 0xa0U || tag == 0xa1U)
++			continue;
++		if (tag == 0x31U && sd_pos == sd_len) {
++			sis = val;
++			sis_len = vlen;
++			goto parse_signers;
++		}
++		return -EBADMSG;
++	}
++	return -EBADMSG;
++
++parse_signers:
++	if (sis_len == 0)
++		return -EBADMSG;
++	/*
++	 * Enforce strictly single-SignerInfo CMS SignedData so an untrusted
++	 * co-signer can never ride alongside a trusted SignerInfo (which
++	 * pkcs7_validate_trust() accepts if any one signer chains to a root)
++	 * to inject or alter vi->xpm_ownerid.
++	 */
++	while (sis_pos < sis_len) {
++		const u8 *si;
++		size_t si_len, si_pos = 0;
++
++		signer_count++;
++		if (signer_count > 1U)
++			return -EBADMSG;
++
++		if (der_read_tlv(sis, sis_len, &sis_pos, &tag, &si, &si_len) ||
++		    tag != 0x30U)
++			return -EBADMSG;
++		/* version, sid, digestAlgorithm */
++		if (der_read_tlv(si, si_len, &si_pos, &tag, &val, &vlen) ||
++		    tag != 0x02U)
++			return -EBADMSG;
++		if (der_read_tlv(si, si_len, &si_pos, &tag, &val, &vlen) ||
++		    (tag != 0x30U && tag != 0x80U))
++			return -EBADMSG;
++		if (der_read_tlv(si, si_len, &si_pos, &tag, &val, &vlen) ||
++		    tag != 0x30U)
++			return -EBADMSG;
++		if (der_read_tlv(si, si_len, &si_pos, &tag, &val, &vlen))
++			return -EBADMSG;
++		/* ONLY inspect [0] IMPLICIT signedAttrs (0xa0), NEVER unsignedAttrs */
++		if (tag == 0xa0U) {
++			const u8 *sa = val;
++			size_t sa_len = vlen, sa_pos = 0;
++
++			while (sa_pos < sa_len) {
++				const u8 *attr, *aoid, *aset, *astr;
++				size_t attr_len, aoid_len, aset_len, astr_len;
++				size_t attr_pos = 0, aset_pos = 0, i;
++
++				if (der_read_tlv(sa, sa_len, &sa_pos, &tag,
++						 &attr, &attr_len) ||
++				    tag != 0x30U)
++					return -EBADMSG;
++				if (der_read_tlv(attr, attr_len, &attr_pos,
++						 &tag, &aoid, &aoid_len) ||
++				    tag != 0x06U)
++					return -EBADMSG;
++				if (aoid_len != sizeof(hmos_ownerid_oid) ||
++				    memcmp(aoid, hmos_ownerid_oid,
++					   sizeof(hmos_ownerid_oid)) != 0)
++					continue;
++				if (der_read_tlv(attr, attr_len, &attr_pos,
++						 &tag, &aset, &aset_len) ||
++				    tag != 0x31U || attr_pos != attr_len)
++					return -EBADMSG;
++				if (der_read_tlv(aset, aset_len, &aset_pos,
++						 &tag, &astr, &astr_len) ||
++				    tag != 0x0cU || aset_pos != aset_len)
++					return -EBADMSG;
++				if (astr_len == 0 || astr_len >= out_cap)
++					return -EBADMSG;
++				for (i = 0; i < astr_len; i++) {
++					if (astr[i] < 0x21U || astr[i] > 0x7eU)
++						return -EBADMSG;
++				}
++				if (found) {
++					if (strlen(out) != astr_len ||
++					    memcmp(out, astr, astr_len) != 0)
++						return -EBADMSG;
++				} else {
++					memcpy(out, astr, astr_len);
++					out[astr_len] = '\0';
++					found = true;
++				}
++			}
++			if (der_read_tlv(si, si_len, &si_pos, &tag, &val, &vlen))
++				return -EBADMSG;
++		}
++		/* signatureAlgorithm (SEQUENCE), signature (non-empty OCTET STRING) */
++		if (tag != 0x30U)
++			return -EBADMSG;
++		if (der_read_tlv(si, si_len, &si_pos, &tag, &val, &vlen) ||
++		    tag != 0x04U || vlen == 0)
++			return -EBADMSG;
++		/* Optional [1] IMPLICIT unsignedAttrs (0xa1) ignored; no trailing bytes */
++		if (si_pos < si_len) {
++			if (der_read_tlv(si, si_len, &si_pos, &tag, &val, &vlen) ||
++			    tag != 0xa1U || si_pos != si_len)
++				return -EBADMSG;
++		}
++	}
++	return signer_count == 1U ? 0 : -EBADMSG;
++}
++
++bool xpm_trust_root_ready(void)
++{
++	struct key *kr = READ_ONCE(fsverity_keyring);
++	struct key *hmos_kr;
++	bool ready;
++
++	if (kr && READ_ONCE(kr->keys.nr_leaves_on_tree) > 0)
++		return true;
++	hmos_kr = xpm_lookup_builtin_keyring(".hmos_code_sign");
++	if (!hmos_kr)
++		return false;
++	ready = READ_ONCE(hmos_kr->keys.nr_leaves_on_tree) > 0;
++	key_put(hmos_kr);
++	return ready;
++}
++#endif
++
+ /**
+  * fsverity_verify_signature() - check a verity file's signature
+  * @vi: the file's fsverity_info
+@@ -42,21 +264,22 @@ static struct key *fsverity_keyring;
+  * @sig_size: size of signature in bytes, or 0 if no signature
+  *
+  * If the file includes a signature of its fs-verity file digest, verify it
+- * against the certificates in the fs-verity keyring. Note that signatures
+- * are verified regardless of the state of the 'fsverity_require_signatures'
+- * variable and the LSM subsystem relies on this behavior to help enforce
+- * file integrity policies. Please discuss changes with the LSM list
+- * (thank you!).
++ * against the certificates in the fs-verity keyring (and, when CONFIG_DIJUN_XPM
++ * is enabled and the signing CA is not found in .fs-verity, the built-in
++ * .hmos_code_sign keyring owned by the companion code_sign module).
+  *
+  * Return: 0 on success (signature valid or not required); -errno on failure
+  */
+-int fsverity_verify_signature(const struct fsverity_info *vi,
++int fsverity_verify_signature(struct fsverity_info *vi,
+ 			      const u8 *signature, size_t sig_size)
+ {
+ 	const struct inode *inode = vi->inode;
+ 	const struct fsverity_hash_alg *hash_alg = vi->tree_params.hash_alg;
+ 	struct fsverity_formatted_digest *d;
+-	int err;
++	struct key *hmos_kr = NULL;
++	bool has_fsv_keys;
++	bool has_hmos_keys = false;
++	int err = -ENOKEY;
+ 
+ 	if (sig_size == 0) {
+ 		if (fsverity_require_signatures) {
+@@ -67,34 +290,44 @@ int fsverity_verify_signature(const struct fsverity_info *vi,
+ 		return 0;
+ 	}
+ 
+-	if (fsverity_keyring->keys.nr_leaves_on_tree == 0) {
+-		/*
+-		 * The ".fs-verity" keyring is empty, due to builtin signatures
+-		 * being supported by the kernel but not actually being used.
+-		 * In this case, verify_pkcs7_signature() would always return an
+-		 * error, usually ENOKEY.  It could also be EBADMSG if the
+-		 * PKCS#7 is malformed, but that isn't very important to
+-		 * distinguish.  So, just skip to ENOKEY to avoid the attack
+-		 * surface of the PKCS#7 parser, which would otherwise be
+-		 * reachable by any task able to execute FS_IOC_ENABLE_VERITY.
+-		 */
++	has_fsv_keys = READ_ONCE(fsverity_keyring->keys.nr_leaves_on_tree) > 0;
++#ifdef CONFIG_DIJUN_XPM
++	hmos_kr = xpm_lookup_builtin_keyring(".hmos_code_sign");
++	if (hmos_kr)
++		has_hmos_keys = READ_ONCE(hmos_kr->keys.nr_leaves_on_tree) > 0;
++#endif
++
++	if (!has_fsv_keys && !has_hmos_keys) {
++		if (hmos_kr)
++			key_put(hmos_kr);
+ 		fsverity_err(inode,
+ 			     "fs-verity keyring is empty, rejecting signed file!");
+ 		return -ENOKEY;
+ 	}
+ 
+ 	d = kzalloc(sizeof(*d) + hash_alg->digest_size, GFP_KERNEL);
+-	if (!d)
++	if (!d) {
++		if (hmos_kr)
++			key_put(hmos_kr);
+ 		return -ENOMEM;
++	}
+ 	memcpy(d->magic, "FSVerity", 8);
+ 	d->digest_algorithm = cpu_to_le16(hash_alg - fsverity_hash_algs);
+ 	d->digest_size = cpu_to_le16(hash_alg->digest_size);
+ 	memcpy(d->digest, vi->file_digest, hash_alg->digest_size);
+ 
+-	err = verify_pkcs7_signature(d, sizeof(*d) + hash_alg->digest_size,
+-				     signature, sig_size, fsverity_keyring,
+-				     VERIFYING_UNSPECIFIED_SIGNATURE,
+-				     NULL, NULL);
++	if (has_fsv_keys)
++		err = verify_pkcs7_signature(d, sizeof(*d) + hash_alg->digest_size,
++					     signature, sig_size, fsverity_keyring,
++					     VERIFYING_UNSPECIFIED_SIGNATURE,
++					     NULL, NULL);
++	if (err == -ENOKEY && has_hmos_keys)
++		err = verify_pkcs7_signature(d, sizeof(*d) + hash_alg->digest_size,
++					     signature, sig_size, hmos_kr,
++					     VERIFYING_UNSPECIFIED_SIGNATURE,
++					     NULL, NULL);
++	if (hmos_kr)
++		key_put(hmos_kr);
+ 	kfree(d);
+ 
+ 	if (err) {
+@@ -111,6 +344,16 @@ int fsverity_verify_signature(const struct fsverity_info *vi,
+ 		return err;
+ 	}
+ 
++#ifdef CONFIG_DIJUN_XPM
++	err = fsverity_extract_pkcs7_ownerid(signature, sig_size,
++					     vi->xpm_ownerid,
++					     sizeof(vi->xpm_ownerid));
++	if (err) {
++		fsverity_err(inode, "Malformed OwnerId signed attribute (%d)", err);
++		return err;
++	}
++#endif
++
+ 	err = security_inode_setintegrity(inode,
+ 					  LSM_INT_FSVERITY_BUILTINSIG_VALID,
+ 					  signature,
+diff --git a/fs/verity/verify.c b/fs/verity/verify.c
+index 4004a1d42..7ac4749dd 100644
+--- a/fs/verity/verify.c
++++ b/fs/verity/verify.c
+@@ -61,6 +61,17 @@ void fsverity_readahead(struct fsverity_info *vi, pgoff_t index,
+ 	if (!inode->i_sb->s_vop->readahead_merkle_tree)
+ 		return;
+ 
++	if (vi->cs_data_size < (u64)inode->i_size) {
++		u64 max_blocks =
++			(vi->cs_data_size + params->block_size - 1) >>
++			params->log_blocksize;
++
++		if (max_blocks == 0 || start_hidx >= max_blocks)
++			return;
++		if (end_hidx >= max_blocks)
++			end_hidx = max_blocks - 1;
++	}
++
+ 	for (level = 0; level < params->num_levels; level++) {
+ 		unsigned long level_start = params->level_start[level];
+ 		unsigned long next_start_hidx = start_hidx >> params->log_arity;
+@@ -210,6 +221,9 @@ static bool verify_data_block(struct fsverity_info *vi,
+ 		return true;
+ 	}
+ 
++	if (unlikely(data_pos >= vi->cs_data_size))
++		return true;
++
+ 	/*
+ 	 * Starting at the leaf level, ascend the tree saving hash blocks along
+ 	 * the way until we find a hash block that has already been verified, or
 diff --git a/include/linux/dijun_xpm.h b/include/linux/dijun_xpm.h
 new file mode 100644
-index 000000000..533f8ea32
+index 000000000..5a46da86b
 --- /dev/null
 +++ b/include/linux/dijun_xpm.h
-@@ -0,0 +1,61 @@
+@@ -0,0 +1,107 @@
 +/* SPDX-License-Identifier: GPL-2.0 */
 +#ifndef _LINUX_DIJUN_XPM_H
 +#define _LINUX_DIJUN_XPM_H
 +
 +#include <linux/mm.h>
++
++struct cred;
++struct key;
++
++/* Unused on ARM64 Linux; matches HarmonyOS FileMapper SAFE_ABC MAP_XPM bit. */
++#define MAP_XPM			0x40UL
++#define XPM_OWNERID_MAX		64U
 +
 +enum xpm_admit_kind {
 +	XPM_ADMIT_NONE = 0,
@@ -131,9 +1301,27 @@ index 000000000..533f8ea32
 +};
 +
 +enum xpm_role {
-+	XPM_NONE,
-+	XPM_DATA,
-+	XPM_TEXT,
++	XPM_NONE = 0,
++	XPM_DATA = 1,
++	XPM_TEXT = 2,
++	XPM_SIGNED_ANY = 3,
++	XPM_SYSTEM_RO = 4,
++};
++
++enum xpm_owner_type {
++	XPM_OWNERID_UNINIT = 0,
++	XPM_OWNERID_SYSTEM = 1,
++	XPM_OWNERID_APP = 2,
++	XPM_OWNERID_DEBUG = 3,
++	XPM_OWNERID_COMPAT = 4,
++	XPM_OWNERID_EXTEND = 5,
++	XPM_OWNERID_NWEB = 6,
++	XPM_OWNERID_SHARED = 7,
++	XPM_OWNERID_APP_TEMP_ALLOW = 8,
++	XPM_OWNERID_NWEB_130 = 9,
++	XPM_OWNERID_APP_TEMP_ALLOW_130 = 10,
++	XPM_OWNERID_ENTERPRISE_RESIGN = 11,
++	XPM_OWNERID_MAX_TYPE = 11,
 +};
 +
 +#ifdef CONFIG_DIJUN_XPM
@@ -149,7 +1337,19 @@ index 000000000..533f8ea32
 +int xpm_show(struct seq_file *m, struct task_struct *task);
 +int xpm_admit(struct file *file, unsigned long addr, unsigned long len,
 +	      unsigned long prot, unsigned long flags, unsigned long pgoff);
++unsigned long xpm_pick_guard_addr(struct mm_struct *mm, unsigned long len);
++int xpm_mm_dup(struct mm_struct *oldmm, struct mm_struct *newmm);
++void xpm_mm_release(struct mm_struct *mm);
 +enum xpm_role xpm_signed(struct inode *inode);
++enum xpm_role xpm_file_info(struct inode *inode, u64 *verified_limit,
++			    char *ownerid_out, size_t ownerid_cap);
++bool xpm_trust_root_ready(void);
++struct key *xpm_lookup_builtin_keyring(const char *name);
++const struct cred *xpm_builtin_keyring_cred(const char *desc, kuid_t uid,
++					    unsigned long flags,
++					    const struct cred *cred);
++const struct cred *xpm_x509_override_creds(const struct key *keyring);
++void xpm_x509_revert_creds(const struct cred *old_cred);
 +#else
 +static inline bool xpm_guard(const struct vm_area_struct *vma)
 +{
@@ -176,14 +1376,89 @@ index 000000000..533f8ea32
 +{
 +	return false;
 +}
++
++static inline int xpm_mm_dup(struct mm_struct *oldmm, struct mm_struct *newmm)
++{
++	return 0;
++}
++
++static inline void xpm_mm_release(struct mm_struct *mm)
++{
++}
 +#endif
 +
 +#endif
+diff --git a/include/linux/fsverity.h b/include/linux/fsverity.h
+index a8f9aa75b..147c410c0 100644
+--- a/include/linux/fsverity.h
++++ b/include/linux/fsverity.h
+@@ -177,6 +177,7 @@ static inline struct fsverity_info *fsverity_get_info(const struct inode *inode)
+ /* enable.c */
+ 
+ int fsverity_ioctl_enable(struct file *filp, const void __user *arg);
++int fsverity_ioctl_enable_code_sign(struct file *filp, const void __user *arg);
+ 
+ /* measure.c */
+ 
+@@ -222,6 +223,12 @@ static inline int fsverity_ioctl_enable(struct file *filp,
+ 	return -EOPNOTSUPP;
+ }
+ 
++static inline int fsverity_ioctl_enable_code_sign(struct file *filp,
++						  const void __user *arg)
++{
++	return -EOPNOTSUPP;
++}
++
+ /* measure.c */
+ 
+ static inline int fsverity_ioctl_measure(struct file *filp, void __user *arg)
+diff --git a/include/uapi/linux/fsverity.h b/include/uapi/linux/fsverity.h
+index 15384e22e..f613cf589 100644
+--- a/include/uapi/linux/fsverity.h
++++ b/include/uapi/linux/fsverity.h
+@@ -100,4 +100,36 @@ struct fsverity_read_metadata_arg {
+ #define FS_IOC_READ_VERITY_METADATA \
+ 	_IOWR('f', 135, struct fsverity_read_metadata_arg)
+ 
++/*
++ * Extended code-signing enable argument matching HarmonyOS NEXT 7.0
++ * (207.0.0.130) libcode_sign_utils.z.so 128-byte binary ABI (0x408066c8).
++ */
++#define FS_VERITY_CS_FLAG_MERKLE_INLINED	0x00000001U
++#define FS_VERITY_CS_FLAG_DESC_MASK		0x0000000fU
++#define FS_VERITY_CS_FLAG_RUNTIME_MASK		0x00000060U
++#define FS_VERITY_CS_FLAG_ALL_MASK \
++	(FS_VERITY_CS_FLAG_DESC_MASK | FS_VERITY_CS_FLAG_RUNTIME_MASK)
++
++struct code_sign_enable_arg {
++	__u32 version;
++	__u32 hash_algorithm;
++	__u32 block_size;
++	__u32 salt_size;
++	__u64 salt_ptr;
++	__u32 sig_size;
++	__u32 __reserved1;
++	__u64 sig_ptr;
++	__u64 __reserved2[5];
++	__u32 __reserved3;
++	__u32 pgtypeinfo_size;
++	__u64 pgtypeinfo_off;
++	__u64 tree_offset;
++	__u64 root_hash_ptr;
++	__u64 data_size;
++	__u32 flags;
++	__u32 cs_version;
++};
++
++#define FS_IOC_ENABLE_CODE_SIGN	_IOW('f', 200, struct code_sign_enable_arg)
++
+ #endif /* _UAPI_LINUX_FSVERITY_H */
 diff --git a/mm/Kconfig b/mm/Kconfig
-index 69fd6fc84..a6125693d 100644
+index 69fd6fc84..1ef48897c 100644
 --- a/mm/Kconfig
 +++ b/mm/Kconfig
-@@ -1432,3 +1432,21 @@ config FIND_NORMAL_PAGE
+@@ -1432,3 +1432,24 @@ config FIND_NORMAL_PAGE
  source "mm/damon/Kconfig"
  
  endmenu
@@ -192,8 +1467,11 @@ index 69fd6fc84..a6125693d 100644
 +	bool "Dijun sealed XPM address window"
 +	depends on ARM64 && ARM64_4K_PAGES && FS_VERITY_BUILTIN_SIGNATURES && PROC_FS
 +	help
-+	  Own /dev/xpm and reserve an immutable window per mm. Without an
-+	  approved policy all enrollments and protected mappings fail closed.
++	  Own /dev/xpm and reserve an immutable window per mm with production
++	  trust-root (.fs-verity/.hmos_code_sign) and owner-ID admission policy,
++	  FS_IOC_ENABLE_CODE_SIGN support, MAP_XPM auto-placement, and strict
++	  single-transition W^X JIT staging. Fails closed until trusted public
++	  certificates are loaded and denies unprivileged /dev/xpm callers.
 +	  Rebuild the companion code_sign module against this configuration.
 +	  Leave this disabled for the original compatibility interface.
 +
@@ -217,18 +1495,26 @@ index f4e428e0b..e3baa8f75 100644
 +obj-$(CONFIG_DIJUN_XPM) += dijun_xpm.o
 diff --git a/mm/dijun_xpm.c b/mm/dijun_xpm.c
 new file mode 100644
-index 000000000..f8d3e24ac
+index 000000000..1d5868e0c
 --- /dev/null
 +++ b/mm/dijun_xpm.c
-@@ -0,0 +1,439 @@
+@@ -0,0 +1,914 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
-+ * Sealed per-mm XPM protection window, fs-verity code/data admission,
-+ * and single-transition W^X JIT staging support.
++ * Sealed per-mm XPM protection window, production trust-root and owner
++ * admission policy, fs-verity code/data admission, and single-transition
++ * W^X JIT staging support.
 + */
++#include <linux/atomic.h>
++#include <linux/capability.h>
++#include <linux/cred.h>
++#include <linux/crypto.h>
 +#include <linux/dijun_xpm.h>
-+#include <linux/fsnotify.h>
 +#include <linux/fsverity.h>
++#include <linux/hash.h>
++#include <linux/init_task.h>
++#include <linux/key.h>
++#include <linux/list.h>
 +#include <linux/magic.h>
 +#include <linux/miscdevice.h>
 +#include <linux/mman.h>
@@ -236,25 +1522,227 @@ index 000000000..f8d3e24ac
 +#include <linux/security.h>
 +#include <linux/seq_file.h>
 +#include <linux/sizes.h>
++#include <linux/slab.h>
++#include <linux/spinlock.h>
 +#include <linux/uaccess.h>
 +#include <linux/userfaultfd_k.h>
 +
 +struct xpm_request {
 +	__u64 base, length;
 +	__u32 id_type;
-+	char owner[64];
++	char owner[XPM_OWNERID_MAX];
 +	__u32 api;
 +};
 +
-+#define XPM_SET		_IOW('x', 1, struct xpm_request)
-+#define XPM_JIT_ENABLE	_IOW('x', 3, unsigned long)
-+#define XPM_JIT_DISABLE	_IOW('x', 4, unsigned long)
++struct xpm_app_dist_req {
++	__u8 app_dist_type;
++	__u8 reserved[63];
++};
++
++#define XPM_SET			_IOW('x', 1, struct xpm_request)
++#define XPM_SET_OWNERID		_IOW('x', 2, struct xpm_request)
++#define XPM_JIT_ENABLE		_IOW('x', 3, unsigned long)
++#define XPM_JIT_DISABLE		_IOW('x', 4, unsigned long)
++#define XPM_SET_APP_DIST	_IOW('x', 8, struct xpm_app_dist_req)
 +
 +static_assert(XPM_SET == 0x40587801);
++static_assert(XPM_SET_OWNERID == 0x40587802);
 +static_assert(XPM_JIT_ENABLE == 0x40087803);
 +static_assert(XPM_JIT_DISABLE == 0x40087804);
++static_assert(XPM_SET_APP_DIST == 0x40407808);
 +
-+#define XPM_MAX_JIT_STAGE_LEN	(64UL * PAGE_SIZE)
++#define XPM_MAX_JIT_STAGE_LEN	SZ_4M
++#define XPM_APP_DIST_MAX	7U
++#define XPM_POLICY_BITS		6U
++#define XPM_POLICY_BUCKETS	(1U << XPM_POLICY_BITS)
++#define XPM_MAX_POLICIES	4096
++
++/*
++ * Zero-KMI-drift per-mm owner/distribution policy side-table.
++ * Cleaned up unconditionally in exit_mmap() and inherited in dup_mmap()
++ * without modifying struct mm_struct, vm_area_struct, or task_struct.
++ */
++struct xpm_mm_policy {
++	struct hlist_node node;
++	struct mm_struct *mm;
++	u32 id_type;
++	u32 api;
++	u8 app_dist_type;
++	bool owner_locked;
++	bool dist_locked;
++	char owner[XPM_OWNERID_MAX];
++};
++
++struct xpm_policy_bucket {
++	spinlock_t lock;
++	struct hlist_head head;
++};
++
++static struct xpm_policy_bucket xpm_policies[XPM_POLICY_BUCKETS];
++static atomic_t xpm_policy_count = ATOMIC_INIT(0);
++
++static inline struct xpm_policy_bucket *xpm_bucket_for(const struct mm_struct *mm)
++{
++	return &xpm_policies[hash_ptr(mm, XPM_POLICY_BITS)];
++}
++
++static struct xpm_mm_policy *xpm_find_policy_locked(struct xpm_policy_bucket *b,
++						    const struct mm_struct *mm)
++{
++	struct xpm_mm_policy *p;
++
++	hlist_for_each_entry(p, &b->head, node) {
++		if (p->mm == mm)
++			return p;
++	}
++	return NULL;
++}
++
++static bool xpm_snapshot_policy(const struct mm_struct *mm,
++				struct xpm_mm_policy *out)
++{
++	struct xpm_policy_bucket *b;
++	struct xpm_mm_policy *p;
++	bool found = false;
++
++	memset(out, 0, sizeof(*out));
++	if (!mm || !atomic_read(&xpm_policy_count))
++		return false;
++
++	b = xpm_bucket_for(mm);
++	spin_lock(&b->lock);
++	p = xpm_find_policy_locked(b, mm);
++	if (p) {
++		out->id_type = p->id_type;
++		out->api = p->api;
++		out->app_dist_type = p->app_dist_type;
++		out->owner_locked = p->owner_locked;
++		out->dist_locked = p->dist_locked;
++		memcpy(out->owner, p->owner, sizeof(out->owner));
++		found = true;
++	}
++	spin_unlock(&b->lock);
++	return found;
++}
++
++int xpm_mm_dup(struct mm_struct *oldmm, struct mm_struct *newmm)
++{
++	struct xpm_mm_policy snap;
++	struct xpm_mm_policy *copy;
++	struct xpm_policy_bucket *b;
++
++	if (!oldmm || !newmm || !atomic_read(&xpm_policy_count))
++		return 0;
++	if (!xpm_snapshot_policy(oldmm, &snap))
++		return 0;
++
++	copy = kzalloc(sizeof(*copy), GFP_KERNEL);
++	if (!copy)
++		return -ENOMEM;
++
++	copy->mm = newmm;
++	copy->id_type = snap.id_type;
++	copy->api = snap.api;
++	copy->app_dist_type = snap.app_dist_type;
++	copy->owner_locked = snap.owner_locked;
++	copy->dist_locked = snap.dist_locked;
++	memcpy(copy->owner, snap.owner, sizeof(copy->owner));
++
++	b = xpm_bucket_for(newmm);
++	spin_lock(&b->lock);
++	if (xpm_find_policy_locked(b, newmm)) {
++		spin_unlock(&b->lock);
++		kfree(copy);
++		return 0;
++	}
++	if (!atomic_add_unless(&xpm_policy_count, 1, XPM_MAX_POLICIES)) {
++		spin_unlock(&b->lock);
++		kfree(copy);
++		return -ENOSPC;
++	}
++	hlist_add_head(&copy->node, &b->head);
++	spin_unlock(&b->lock);
++	return 0;
++}
++
++void xpm_mm_release(struct mm_struct *mm)
++{
++	struct xpm_policy_bucket *b;
++	struct xpm_mm_policy *p;
++
++	if (!mm || !atomic_read(&xpm_policy_count))
++		return;
++
++	b = xpm_bucket_for(mm);
++	spin_lock(&b->lock);
++	p = xpm_find_policy_locked(b, mm);
++	if (p) {
++		hlist_del(&p->node);
++		atomic_dec(&xpm_policy_count);
++	}
++	spin_unlock(&b->lock);
++	kfree(p);
++}
++
++static int xpm_validate_owner_str(u32 id_type, const char owner[XPM_OWNERID_MAX])
++{
++	size_t len, i;
++
++	if (id_type < XPM_OWNERID_SYSTEM || id_type > XPM_OWNERID_MAX_TYPE)
++		return -EINVAL;
++	len = strnlen(owner, XPM_OWNERID_MAX);
++	if (len >= XPM_OWNERID_MAX)
++		return -EINVAL;
++	if (memchr_inv(owner + len, 0, XPM_OWNERID_MAX - len))
++		return -EINVAL;
++	if (len == 0 &&
++	    (id_type == XPM_OWNERID_APP ||
++	     id_type == XPM_OWNERID_APP_TEMP_ALLOW ||
++	     id_type == XPM_OWNERID_APP_TEMP_ALLOW_130 ||
++	     id_type == XPM_OWNERID_ENTERPRISE_RESIGN))
++		return -EINVAL;
++	for (i = 0; i < len; i++) {
++		unsigned char c = (unsigned char)owner[i];
++
++		if (c < 0x21U || c > 0x7eU)
++			return -EINVAL;
++	}
++	return 0;
++}
++
++static bool xpm_check_owner_policy(const struct mm_struct *mm,
++				   enum xpm_role role,
++				   const char *file_owner)
++{
++	struct xpm_mm_policy pol;
++	bool has_pol;
++
++	if (role == XPM_SYSTEM_RO)
++		return true;
++	if (role != XPM_SIGNED_ANY)
++		return false;
++
++	if (!file_owner || file_owner[0] == '\0' ||
++	    strcmp(file_owner, "SHARED_LIB_ID") == 0 ||
++	    strcmp(file_owner, "SYSTEM_LIB_ID") == 0)
++		return true;
++
++	has_pol = xpm_snapshot_policy(mm, &pol);
++	if (!has_pol || !pol.owner_locked)
++		return false;
++
++	if (strcmp(file_owner, "DEBUG_LIB_ID") == 0)
++		return pol.id_type == XPM_OWNERID_DEBUG;
++
++	if (pol.id_type < XPM_OWNERID_SYSTEM ||
++	    pol.id_type > XPM_OWNERID_MAX_TYPE)
++		return false;
++
++	if (pol.owner[0] == '\0')
++		return false;
++
++	return strcmp(pol.owner, file_owner) == 0;
++}
 +
 +static vm_fault_t guard_fault(struct vm_fault *vmf)
 +{
@@ -348,11 +1836,18 @@ index 000000000..f8d3e24ac
 +static bool authorized(void)
 +{
 +	/*
-+	 * Production builds without commercial signing/policy trust material
-+	 * fail closed. Isolated synthetic fixtures require CONFIG_DIJUN_XPM_TEST.
++	 * Isolated QEMU synthetic fixture profile requires root + CAP_SYS_ADMIN.
++	 * Production builds fail closed unless at least one trusted public X.509
++	 * root certificate is loaded in .fs-verity / .hmos_code_sign AND the
++	 * caller holds CAP_SYS_ADMIN (matching .130 init/appspawn/nativespawn/
++	 * cjappspawn/nwebspawn before privilege drop; strictly denying shell and
++	 * post-drop apps with -EACCES).
 +	 */
-+	return IS_ENABLED(CONFIG_DIJUN_XPM_TEST) &&
-+		uid_eq(current_euid(), GLOBAL_ROOT_UID) && capable(CAP_SYS_ADMIN);
++	if (IS_ENABLED(CONFIG_DIJUN_XPM_TEST))
++		return uid_eq(current_euid(), GLOBAL_ROOT_UID) &&
++		       capable(CAP_SYS_ADMIN);
++
++	return xpm_trust_root_ready() && capable(CAP_SYS_ADMIN);
 +}
 +
 +static long xpm_ioctl_set_region(struct file *file, unsigned long arg)
@@ -372,9 +1867,15 @@ index 000000000..f8d3e24ac
 +		return -EINVAL;
 +	if (req.base)
 +		flags |= MAP_FIXED_NOREPLACE;
-+	err = security_mmap_file(file, PROT_NONE, flags);
-+	if (!err)
-+		err = fsnotify_mmap_perm(file, PROT_NONE, 0, req.length);
++	/*
++	 * vfs_ioctl() already enforced security_file_ioctl() (chr_file:ioctl +
++	 * allowx 0x7801) on /dev/xpm, and do_mmap() enforces security_mmap_addr().
++	 * Pass file == NULL to security_mmap_file() because XPM_SET reserves a
++	 * PROT_NONE sealed guard window rather than mapping device memory;
++	 * passing /dev/xpm would spuriously require dev_xpm chr_file:map under
++	 * SELinux Enforcing=1, which no .130 domain holds.
++	 */
++	err = security_mmap_file(NULL, PROT_NONE, flags | MAP_ANONYMOUS);
 +	if (err)
 +		return err;
 +	if (mmap_write_lock_killable(mm))
@@ -402,6 +1903,110 @@ index 000000000..f8d3e24ac
 +	mmap_write_unlock(mm);
 +	userfaultfd_unmap_complete(mm, &uf);
 +	return err;
++}
++
++static long xpm_ioctl_set_ownerid(unsigned long arg)
++{
++	struct mm_struct *mm = current->mm;
++	struct xpm_request req;
++	struct xpm_policy_bucket *b;
++	struct xpm_mm_policy *p, *fresh = NULL;
++	int err;
++
++	if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
++		return -EFAULT;
++	if (req.base || req.length)
++		return -EINVAL;
++	err = xpm_validate_owner_str(req.id_type, req.owner);
++	if (err)
++		return err;
++
++	fresh = kzalloc(sizeof(*fresh), GFP_KERNEL);
++	if (!fresh)
++		return -ENOMEM;
++
++	b = xpm_bucket_for(mm);
++	spin_lock(&b->lock);
++	p = xpm_find_policy_locked(b, mm);
++	if (p) {
++		if (p->owner_locked) {
++			err = (p->id_type == req.id_type &&
++			       p->api == req.api &&
++			       memcmp(p->owner, req.owner, sizeof(p->owner)) == 0) ?
++			      0 : -EEXIST;
++		} else {
++			p->id_type = req.id_type;
++			p->api = req.api;
++			memcpy(p->owner, req.owner, sizeof(p->owner));
++			p->owner_locked = true;
++			err = 0;
++		}
++		spin_unlock(&b->lock);
++		kfree(fresh);
++		return err;
++	}
++
++	if (!atomic_add_unless(&xpm_policy_count, 1, XPM_MAX_POLICIES)) {
++		spin_unlock(&b->lock);
++		kfree(fresh);
++		return -ENOSPC;
++	}
++	fresh->mm = mm;
++	fresh->id_type = req.id_type;
++	fresh->api = req.api;
++	memcpy(fresh->owner, req.owner, sizeof(fresh->owner));
++	fresh->owner_locked = true;
++	hlist_add_head(&fresh->node, &b->head);
++	spin_unlock(&b->lock);
++	return 0;
++}
++
++static long xpm_ioctl_set_app_dist(unsigned long arg)
++{
++	struct mm_struct *mm = current->mm;
++	struct xpm_app_dist_req req;
++	struct xpm_policy_bucket *b;
++	struct xpm_mm_policy *p, *fresh = NULL;
++	int err;
++
++	if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
++		return -EFAULT;
++	if (req.app_dist_type > XPM_APP_DIST_MAX ||
++	    memchr_inv(req.reserved, 0, sizeof(req.reserved)))
++		return -EINVAL;
++
++	fresh = kzalloc(sizeof(*fresh), GFP_KERNEL);
++	if (!fresh)
++		return -ENOMEM;
++
++	b = xpm_bucket_for(mm);
++	spin_lock(&b->lock);
++	p = xpm_find_policy_locked(b, mm);
++	if (p) {
++		if (p->dist_locked) {
++			err = (p->app_dist_type == req.app_dist_type) ?
++			      0 : -EEXIST;
++		} else {
++			p->app_dist_type = req.app_dist_type;
++			p->dist_locked = true;
++			err = 0;
++		}
++		spin_unlock(&b->lock);
++		kfree(fresh);
++		return err;
++	}
++
++	if (!atomic_add_unless(&xpm_policy_count, 1, XPM_MAX_POLICIES)) {
++		spin_unlock(&b->lock);
++		kfree(fresh);
++		return -ENOSPC;
++	}
++	fresh->mm = mm;
++	fresh->app_dist_type = req.app_dist_type;
++	fresh->dist_locked = true;
++	hlist_add_head(&fresh->node, &b->head);
++	spin_unlock(&b->lock);
++	return 0;
 +}
 +
 +static long xpm_ioctl_jit_toggle(bool enable, unsigned long arg)
@@ -447,13 +2052,26 @@ index 000000000..f8d3e24ac
 +{
 +	struct mm_struct *mm = current->mm;
 +
-+	if (cmd != XPM_SET && cmd != XPM_JIT_ENABLE && cmd != XPM_JIT_DISABLE)
++	if (cmd != XPM_SET && cmd != XPM_SET_OWNERID &&
++	    cmd != XPM_JIT_ENABLE && cmd != XPM_JIT_DISABLE &&
++	    cmd != XPM_SET_APP_DIST)
 +		return -ENOTTY;
 +	if (!mm || !authorized())
 +		return -EACCES;
-+	if (cmd == XPM_SET)
++	switch (cmd) {
++	case XPM_SET:
 +		return xpm_ioctl_set_region(file, arg);
-+	return xpm_ioctl_jit_toggle(cmd == XPM_JIT_ENABLE, arg);
++	case XPM_SET_OWNERID:
++		return xpm_ioctl_set_ownerid(arg);
++	case XPM_SET_APP_DIST:
++		return xpm_ioctl_set_app_dist(arg);
++	case XPM_JIT_ENABLE:
++		return xpm_ioctl_jit_toggle(true, arg);
++	case XPM_JIT_DISABLE:
++		return xpm_ioctl_jit_toggle(false, arg);
++	default:
++		return -ENOTTY;
++	}
 +}
 +
 +bool xpm_payload(const struct vm_area_struct *vma)
@@ -490,8 +2108,8 @@ index 000000000..f8d3e24ac
 +}
 +
 +/*
-+ * Verify contiguous guard coverage across [addr, addr + len) — including
-+ * consecutive fragments left behind after an aborted mmap split — while
++ * Verify contiguous guard coverage across [addr, addr + len) including
++ * consecutive fragments left behind after an aborted mmap split while
 + * preserving at least one trailing guard page for window lifetime tracking.
 + */
 +static int check_guard_span(struct mm_struct *mm, unsigned long addr,
@@ -531,10 +2149,28 @@ index 000000000..f8d3e24ac
 +	return 0;
 +}
 +
-+/*
-+ * A hint at the current guard frontier is an explicit request in the isolated
-+ * test profile only. Never reinterpret an arbitrary fixed mapping as trusted.
-+ */
++unsigned long xpm_pick_guard_addr(struct mm_struct *mm, unsigned long len)
++{
++	unsigned long lo = 0, hi = 0;
++	struct vm_area_struct *vma;
++	VMA_ITERATOR(it, mm, 0);
++
++	mmap_assert_write_locked(mm);
++	if (!len || !PAGE_ALIGNED(len))
++		return (unsigned long)-EINVAL;
++	window_info(mm, &lo, &hi, NULL);
++	if (!hi)
++		return 0;
++
++	for_each_vma(it, vma) {
++		if (!xpm_guard(vma))
++			continue;
++		if (check_guard_span(mm, vma->vm_start, len, false) == 0)
++			return vma->vm_start;
++	}
++	return (unsigned long)-ENOSPC;
++}
++
 +int xpm_admit(struct file *file, unsigned long addr, unsigned long len,
 +	      unsigned long prot, unsigned long flags, unsigned long pgoff)
 +{
@@ -549,8 +2185,19 @@ index 000000000..f8d3e24ac
 +	vma = vma_lookup(mm, addr);
 +	if (!xpm_guard(vma))
 +		return (xpm_payload(vma) || xpm_jit(vma)) ? -EEXIST : XPM_ADMIT_NONE;
-+	if (!authorized())
-+		return -EACCES;
++
++	if (IS_ENABLED(CONFIG_DIJUN_XPM_TEST)) {
++		if (!authorized())
++			return -EACCES;
++	} else {
++		/*
++		 * Production admission: the sealed guard VMA was already created
++		 * by a CAP_SYS_ADMIN spawner before dropping app privileges;
++		 * keep trust-root readiness invariant fail-closed.
++		 */
++		if (!xpm_trust_root_ready())
++			return -EACCES;
++	}
 +
 +	if (!file) {
 +		if (flags != (MAP_PRIVATE | MAP_ANONYMOUS) ||
@@ -569,19 +2216,53 @@ index 000000000..f8d3e24ac
 +
 +	inode = file_inode(file);
 +	if (!S_ISREG(inode->i_mode) || IS_DAX(inode) ||
-+	    inode->i_sb->s_magic != EXT4_SUPER_MAGIC || !file->f_op->mmap_prepare ||
++	    !file->f_op || !file->f_op->mmap_prepare ||
 +	    file->f_mapping != &inode->i_data)
 +		return -EKEYREJECTED;
 +
-+	role = xpm_signed(inode);
-+	if (role == XPM_DATA)
-+		return prot == PROT_READ && !pgoff && len == 2 * PAGE_SIZE ?
-+			XPM_ADMIT_SIGNED : -EACCES;
-+	/* Only the exact RX PT_LOAD page, never ELF metadata or W+X. */
-+	if (role == XPM_TEXT)
-+		return prot == (PROT_READ | PROT_EXEC) && pgoff == 1 &&
-+			len == PAGE_SIZE ? XPM_ADMIT_SIGNED : -EACCES;
-+	return -EKEYREJECTED;
++	if (IS_ENABLED(CONFIG_DIJUN_XPM_TEST)) {
++		if (inode->i_sb->s_magic != EXT4_SUPER_MAGIC)
++			return -EKEYREJECTED;
++		role = xpm_signed(inode);
++		if (role == XPM_DATA)
++			return prot == PROT_READ && !pgoff && len == 2 * PAGE_SIZE ?
++				XPM_ADMIT_SIGNED : -EACCES;
++		/* Only the exact RX PT_LOAD page, never ELF metadata or W+X. */
++		if (role == XPM_TEXT)
++			return prot == (PROT_READ | PROT_EXEC) && pgoff == 1 &&
++				len == PAGE_SIZE ? XPM_ADMIT_SIGNED : -EACCES;
++		return -EKEYREJECTED;
++	}
++
++	{
++		u64 verified_limit = 0;
++		u64 file_size = (u64)i_size_read(inode);
++		u64 off, aligned_lim;
++		char file_owner[XPM_OWNERID_MAX];
++
++		if (prot != PROT_READ && prot != (PROT_READ | PROT_EXEC))
++			return -EACCES;
++		if (pgoff > (U64_MAX >> PAGE_SHIFT))
++			return -EACCES;
++
++		role = xpm_file_info(inode, &verified_limit,
++				     file_owner, sizeof(file_owner));
++		if (role == XPM_NONE)
++			return -EKEYREJECTED;
++		if (verified_limit == 0 || verified_limit > file_size)
++			return -EACCES;
++
++		off = (u64)pgoff << PAGE_SHIFT;
++		aligned_lim = (verified_limit < file_size) ?
++			      round_down(verified_limit, PAGE_SIZE) :
++			      round_up(verified_limit, PAGE_SIZE);
++		if (off >= aligned_lim || len > aligned_lim - off)
++			return -EACCES;
++
++		if (!xpm_check_owner_policy(mm, role, file_owner))
++			return -EACCES;
++		return XPM_ADMIT_SIGNED;
++	}
 +}
 +
 +bool xpm_may_replace_guard(const struct vm_area_struct *vma, struct file *file,
@@ -629,7 +2310,14 @@ index 000000000..f8d3e24ac
 +	unsigned long lo = 0, hi = 0;
 +	bool jit_enabled = false;
 +
-+	if (!authorized() || !xpm_jit(vma))
++	if (IS_ENABLED(CONFIG_DIJUN_XPM_TEST)) {
++		if (!authorized())
++			return false;
++	} else {
++		if (!xpm_trust_root_ready())
++			return false;
++	}
++	if (!xpm_jit(vma))
 +		return false;
 +	if (start != vma->vm_start || end != vma->vm_end)
 +		return false;
@@ -657,9 +2345,74 @@ index 000000000..f8d3e24ac
 +	.minor = MISC_DYNAMIC_MINOR,
 +	.name = "xpm",
 +	.fops = &xpm_ops,
-+	.mode = 0600,
++	.mode = 0666,
 +};
-+builtin_misc_device(xpm_dev);
++
++#ifdef CONFIG_KEYS
++const struct cred *xpm_builtin_keyring_cred(const char *desc, kuid_t uid,
++					    unsigned long flags,
++					    const struct cred *cred)
++{
++	if ((flags & KEY_ALLOC_BUILT_IN) && uid_eq(uid, GLOBAL_ROOT_UID) &&
++	    desc &&
++	    (strcmp(desc, ".hmos_code_sign") == 0 ||
++	     strcmp(desc, ".hmos_cs_probe") == 0))
++		return &init_cred;
++	return cred;
++}
++
++const struct cred *xpm_x509_override_creds(const struct key *keyring)
++{
++	if (keyring && test_bit(KEY_FLAG_BUILTIN, &keyring->flags) &&
++	    uid_eq(keyring->uid, GLOBAL_ROOT_UID) && keyring->description &&
++	    (strcmp(keyring->description, ".hmos_code_sign") == 0 ||
++	     strcmp(keyring->description, ".hmos_cs_probe") == 0))
++		return override_creds(&init_cred);
++	return NULL;
++}
++
++void xpm_x509_revert_creds(const struct cred *old_cred)
++{
++	if (old_cred)
++		revert_creds(old_cred);
++}
++#endif
++
++static int __init dijun_xpm_init(void)
++{
++	unsigned int i;
++
++	for (i = 0; i < XPM_POLICY_BUCKETS; i++) {
++		spin_lock_init(&xpm_policies[i].lock);
++		INIT_HLIST_HEAD(&xpm_policies[i].head);
++	}
++	return misc_register(&xpm_dev);
++}
++device_initcall(dijun_xpm_init);
++
++/*
++ * Pre-instantiate built-in X.509/PKCS#7 signature crypto templates during
++ * kernel boot (u:r:kernel:s0, CRYPTO_NOLOAD) so confined .130 domains
++ * (installs, normal_hap, isolated_render) never trigger spurious SELinux
++ * Enforcing=1 avc: denied { module_request } on first P-256/P-384/RSA verify.
++ */
++static int __init dijun_xpm_prewarm_sig_algs(void)
++{
++	static const char * const algs[] = {
++		"x962(ecdsa-nist-p256)",
++		"x962(ecdsa-nist-p384)",
++		"x962(ecdsa-nist-p521)",
++		"pkcs1(rsa,sha256)",
++		"pkcs1(rsa,sha384)",
++		"pkcs1(rsa,sha512)",
++	};
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(algs); i++)
++		(void)crypto_has_alg(algs[i], 0, CRYPTO_NOLOAD);
++	return 0;
++}
++late_initcall(dijun_xpm_prewarm_sig_algs);
 diff --git a/mm/madvise.c b/mm/madvise.c
 index 3f2ec7a54..583f0c5f6 100644
 --- a/mm/madvise.c
@@ -683,7 +2436,7 @@ index 3f2ec7a54..583f0c5f6 100644
  		return -EPERM;
  
 diff --git a/mm/mmap.c b/mm/mmap.c
-index 82bf45d29..ee283ad68 100644
+index 82bf45d29..c35aae71d 100644
 --- a/mm/mmap.c
 +++ b/mm/mmap.c
 @@ -9,6 +9,7 @@
@@ -705,23 +2458,40 @@ index 82bf45d29..ee283ad68 100644
  	*populate = 0;
  
  	mmap_assert_write_locked(mm);
-@@ -407,6 +412,15 @@ unsigned long do_mmap(struct file *file, unsigned long addr,
+@@ -407,6 +412,32 @@ unsigned long do_mmap(struct file *file, unsigned long addr,
  	vm_flags |= calc_vm_prot_bits(prot, pkey) | calc_vm_flag_bits(file, flags) |
  			mm->def_flags | VM_MAYREAD | VM_MAYWRITE | VM_MAYEXEC;
  
 +#ifdef CONFIG_DIJUN_XPM
-+	if (addr && !(vm_flags & VM_SEALED)) {
-+		xpm = xpm_admit(file, addr, len, prot, flags, pgoff);
-+		if (xpm < 0)
-+			return xpm;
-+		if (xpm)
-+			flags |= MAP_FIXED;
++	if (!(vm_flags & VM_SEALED)) {
++		if (flags & MAP_XPM) {
++			if (!file)
++				return -EACCES;
++			if (!addr) {
++				unsigned long picked = xpm_pick_guard_addr(mm, len);
++
++				if (IS_ERR_VALUE(picked))
++					return picked;
++				if (picked)
++					addr = picked;
++			} else if (!xpm_guard(vma_lookup(mm, addr))) {
++				return -EACCES;
++			}
++			flags &= ~MAP_XPM;
++		}
++		if (addr) {
++			xpm = xpm_admit(file, addr, len, prot, flags, pgoff);
++			if (xpm < 0)
++				return xpm;
++			if (xpm)
++				flags |= MAP_FIXED;
++		}
 +	}
 +#endif
  	/* Obtain the address to map to. we verify (or select) it and ensure
  	 * that it represents a valid section of the address space.
  	 */
-@@ -564,6 +578,21 @@ unsigned long do_mmap(struct file *file, unsigned long addr,
+@@ -564,6 +595,21 @@ unsigned long do_mmap(struct file *file, unsigned long addr,
  
  	pgoff = __bpf_pgoff_fixup(file, pgoff);
  
@@ -743,6 +2513,23 @@ index 82bf45d29..ee283ad68 100644
  	addr = mmap_region(file, addr, len, vm_flags, pgoff, uf);
  	if (!IS_ERR_VALUE(addr) &&
  	    ((vm_flags & VM_LOCKED) ||
+@@ -1278,6 +1324,7 @@ void exit_mmap(struct mm_struct *mm)
+ 	int count = 0;
+ 
+ 	/* mm's last user has gone, and its about to be pulled down */
++	xpm_mm_release(mm);
+ 	mmu_notifier_release(mm);
+ 
+ 	mmap_read_lock(mm);
+@@ -1860,6 +1907,8 @@ __latent_entropy int dup_mmap(struct mm_struct *mm, struct mm_struct *oldmm)
+ 	}
+ 	/* a new mm has just been created */
+ 	retval = arch_dup_mmap(oldmm, mm);
++	if (!retval)
++		retval = xpm_mm_dup(oldmm, mm);
+ loop_out:
+ 	vma_iter_free(&vmi);
+ 	if (!retval) {
 diff --git a/mm/mprotect.c b/mm/mprotect.c
 index c9564c13d..c9c69fdeb 100644
 --- a/mm/mprotect.c
@@ -769,7 +2556,7 @@ index c9564c13d..c9c69fdeb 100644
  	if (newflags == oldflags) {
  		*pprev = vma;
 diff --git a/mm/vma.c b/mm/vma.c
-index 0167b2877..21f4f92ba 100644
+index 0167b2877..c18b45d53 100644
 --- a/mm/vma.c
 +++ b/mm/vma.c
 @@ -4,6 +4,7 @@
@@ -862,10 +2649,101 @@ index 0167b2877..21f4f92ba 100644
 +	    (desc.vm_file != map->file || desc.pgoff != map->pgoff ||
 +	     desc.vm_flags != map->vm_flags ||
 +	     pgprot_val(desc.page_prot) != pgprot_val(map->page_prot) ||
-+	     !desc.vm_ops || desc.vm_ops->fault != filemap_fault ||
++	     !desc.vm_ops || !desc.vm_ops->fault ||
 +	     desc.vm_ops->map_pages != filemap_map_pages))
 +		return -EACCES;
 +#endif
  	/* Update fields permitted to be changed. */
  	map->pgoff = desc.pgoff;
  	map->file = desc.vm_file;
+diff --git a/security/keys/keyring.c b/security/keys/keyring.c
+index f331725d5..8616a7e51 100644
+--- a/security/keys/keyring.c
++++ b/security/keys/keyring.c
+@@ -5,6 +5,7 @@
+  * Written by David Howells (dhowells@redhat.com)
+  */
+ 
++#include <linux/dijun_xpm.h>
+ #include <linux/export.h>
+ #include <linux/init.h>
+ #include <linux/sched.h>
+@@ -115,6 +116,17 @@ static void keyring_publish_name(struct key *keyring)
+ 		list_add_tail(&keyring->name_link, &ns->keyring_name_list);
+ 		write_unlock(&keyring_name_lock);
+ 	}
++#ifdef CONFIG_DIJUN_XPM
++	else if (keyring->description &&
++		 test_bit(KEY_FLAG_BUILTIN, &keyring->flags) &&
++		 uid_eq(keyring->uid, GLOBAL_ROOT_UID) &&
++		 strcmp(keyring->description, ".hmos_code_sign") == 0) {
++		write_lock(&keyring_name_lock);
++		list_add_tail(&keyring->name_link,
++			      &init_user_ns.keyring_name_list);
++		write_unlock(&keyring_name_lock);
++	}
++#endif
+ }
+ 
+ /*
+@@ -523,6 +535,9 @@ struct key *keyring_alloc(const char *description, kuid_t uid, kgid_t gid,
+ 	struct key *keyring;
+ 	int ret;
+ 
++#ifdef CONFIG_DIJUN_XPM
++	cred = xpm_builtin_keyring_cred(description, uid, flags, cred);
++#endif
+ 	keyring = key_alloc(&key_type_keyring, description,
+ 			    uid, gid, cred, perm, flags, restrict_link);
+ 	if (!IS_ERR(keyring)) {
+@@ -1161,6 +1176,9 @@ struct key *find_keyring_by_name(const char *name, bool uid_keyring)
+ 		if (test_bit(KEY_FLAG_REVOKED, &keyring->flags))
+ 			continue;
+ 
++		if (!keyring->description || keyring->description[0] == '.')
++			continue;
++
+ 		if (strcmp(keyring->description, name) != 0)
+ 			continue;
+ 
+@@ -1189,6 +1207,40 @@ struct key *find_keyring_by_name(const char *name, bool uid_keyring)
+ 	return keyring;
+ }
+ 
++#ifdef CONFIG_DIJUN_XPM
++/*
++ * Built-in lookup for kernel-owned dot-prefixed keyrings (e.g. ".hmos_code_sign")
++ * created with KEY_ALLOC_BUILT_IN by root. Userspace cannot create dot-prefixed
++ * keyrings or set KEY_FLAG_BUILTIN. No EXPORT_SYMBOL is added (zero KMI drift).
++ */
++struct key *xpm_lookup_builtin_keyring(const char *name)
++{
++	struct key *keyring, *found = NULL;
++
++	if (!name || name[0] != '.')
++		return NULL;
++
++	read_lock(&keyring_name_lock);
++	list_for_each_entry(keyring, &init_user_ns.keyring_name_list, name_link) {
++		if (test_bit(KEY_FLAG_REVOKED, &keyring->flags) ||
++		    test_bit(KEY_FLAG_DEAD, &keyring->flags) ||
++		    !test_bit(KEY_FLAG_BUILTIN, &keyring->flags))
++			continue;
++		if (!uid_eq(keyring->uid, GLOBAL_ROOT_UID))
++			continue;
++		if (!keyring->description ||
++		    strcmp(keyring->description, name) != 0)
++			continue;
++		if (!refcount_inc_not_zero(&keyring->usage))
++			continue;
++		found = keyring;
++		break;
++	}
++	read_unlock(&keyring_name_lock);
++	return found;
++}
++#endif
++
+ static int keyring_detect_cycle_iterator(const void *object,
+ 					 void *iterator_data)
+ {

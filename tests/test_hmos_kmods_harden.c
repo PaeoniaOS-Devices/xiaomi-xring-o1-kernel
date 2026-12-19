@@ -220,12 +220,586 @@ static void test_xpm_codesign(void)
 	}
 }
 
+/* Build a minimal canonical DER CMS SignedData with optional signed/unsigned attrs */
+static size_t build_der_tlv(uint8_t *out, size_t cap, uint8_t tag,
+			    const uint8_t *val, size_t vlen)
+{
+	size_t hdr;
+
+	if (vlen < 128U) {
+		hdr = 2U;
+		if (hdr + vlen > cap)
+			return 0U;
+		out[0] = tag;
+		out[1] = (uint8_t)vlen;
+	} else if (vlen < 256U) {
+		hdr = 3U;
+		if (hdr + vlen > cap)
+			return 0U;
+		out[0] = tag;
+		out[1] = 0x81U;
+		out[2] = (uint8_t)vlen;
+	} else {
+		hdr = 4U;
+		if (hdr + vlen > cap)
+			return 0U;
+		out[0] = tag;
+		out[1] = 0x82U;
+		out[2] = (uint8_t)(vlen >> 8U);
+		out[3] = (uint8_t)(vlen & 0xffU);
+	}
+	if (vlen > 0U)
+		memcpy(out + hdr, val, vlen);
+	return hdr + vlen;
+}
+
+static size_t build_synth_pkcs7_owner(uint8_t *out, size_t cap,
+				      const char *owner1, const char *owner2,
+				      bool put_in_unsigned_attrs)
+{
+	static const uint8_t oid_sd[] = {
+		0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02
+	};
+	static const uint8_t oid_owner[] = {
+		0x06, 0x0d, 0x2b, 0x06, 0x01, 0x04, 0x01, 0x8f, 0x5b,
+		0x02, 0x82, 0x78, 0x01, 0x04, 0x01
+	};
+	static const uint8_t int1[] = { 0x02, 0x01, 0x01 };
+	static const uint8_t empty_set[] = { 0x31, 0x00 };
+	static const uint8_t empty_seq[] = { 0x30, 0x00 };
+	static const uint8_t sig_oct[] = { 0x04, 0x04, 0xde, 0xad, 0xbe, 0xef };
+	uint8_t attrs[256], a1[128], a2[128], aset[96], astr[80];
+	uint8_t sa_tlv[300], si_body[384], si_tlv[400], sis_tlv[420];
+	uint8_t sd_body[512], sd_tlv[540], c0_tlv[560], ci_body[600];
+	size_t attrs_len = 0U, p, n, si_len = 0U, sd_len = 0U, ci_len = 0U;
+
+	if (owner1) {
+		size_t olen = strlen(owner1);
+		size_t sl = build_der_tlv(astr, sizeof(astr), 0x0cU,
+					  (const uint8_t *)owner1, olen);
+		size_t stl = build_der_tlv(aset, sizeof(aset), 0x31U, astr, sl);
+		uint8_t abody[120];
+
+		memcpy(abody, oid_owner, sizeof(oid_owner));
+		memcpy(abody + sizeof(oid_owner), aset, stl);
+		n = build_der_tlv(a1, sizeof(a1), 0x30U, abody, sizeof(oid_owner) + stl);
+		memcpy(attrs + attrs_len, a1, n);
+		attrs_len += n;
+	}
+	if (owner2) {
+		size_t olen = strlen(owner2);
+		size_t sl = build_der_tlv(astr, sizeof(astr), 0x0cU,
+					  (const uint8_t *)owner2, olen);
+		size_t stl = build_der_tlv(aset, sizeof(aset), 0x31U, astr, sl);
+		uint8_t abody[120];
+
+		memcpy(abody, oid_owner, sizeof(oid_owner));
+		memcpy(abody + sizeof(oid_owner), aset, stl);
+		n = build_der_tlv(a2, sizeof(a2), 0x30U, abody, sizeof(oid_owner) + stl);
+		memcpy(attrs + attrs_len, a2, n);
+		attrs_len += n;
+	}
+
+	/* SignerInfo: version, sid, digestAlg, [optional 0xa0 signedAttrs], sigAlg, sig, [optional 0xa1 unsignedAttrs] */
+	memcpy(si_body + si_len, int1, sizeof(int1)); si_len += sizeof(int1);
+	memcpy(si_body + si_len, empty_seq, sizeof(empty_seq)); si_len += sizeof(empty_seq);
+	memcpy(si_body + si_len, empty_seq, sizeof(empty_seq)); si_len += sizeof(empty_seq);
+	if (attrs_len > 0U && !put_in_unsigned_attrs) {
+		n = build_der_tlv(sa_tlv, sizeof(sa_tlv), 0xa0U, attrs, attrs_len);
+		memcpy(si_body + si_len, sa_tlv, n); si_len += n;
+	}
+	memcpy(si_body + si_len, empty_seq, sizeof(empty_seq)); si_len += sizeof(empty_seq);
+	memcpy(si_body + si_len, sig_oct, sizeof(sig_oct)); si_len += sizeof(sig_oct);
+	if (attrs_len > 0U && put_in_unsigned_attrs) {
+		n = build_der_tlv(sa_tlv, sizeof(sa_tlv), 0xa1U, attrs, attrs_len);
+		memcpy(si_body + si_len, sa_tlv, n); si_len += n;
+	}
+	p = build_der_tlv(si_tlv, sizeof(si_tlv), 0x30U, si_body, si_len);
+	n = build_der_tlv(sis_tlv, sizeof(sis_tlv), 0x31U, si_tlv, p);
+
+	/* SignedData: version, digestAlgs, encapContentInfo, signerInfos */
+	memcpy(sd_body + sd_len, int1, sizeof(int1)); sd_len += sizeof(int1);
+	memcpy(sd_body + sd_len, empty_set, sizeof(empty_set)); sd_len += sizeof(empty_set);
+	memcpy(sd_body + sd_len, empty_seq, sizeof(empty_seq)); sd_len += sizeof(empty_seq);
+	memcpy(sd_body + sd_len, sis_tlv, n); sd_len += n;
+	p = build_der_tlv(sd_tlv, sizeof(sd_tlv), 0x30U, sd_body, sd_len);
+	n = build_der_tlv(c0_tlv, sizeof(c0_tlv), 0xa0U, sd_tlv, p);
+
+	memcpy(ci_body + ci_len, oid_sd, sizeof(oid_sd)); ci_len += sizeof(oid_sd);
+	memcpy(ci_body + ci_len, c0_tlv, n); ci_len += n;
+	return build_der_tlv(out, cap, 0x30U, ci_body, ci_len);
+}
+
+static void test_xpm_step2_prod_policy(void)
+{
+	struct dijun_code_sign_enable_arg_abi arg;
+	uint8_t p7[700];
+	char owner[MAX_OWNERID_LEN];
+	size_t p7_len, trunc_len;
+
+	/* 1. FS_IOC_ENABLE_CODE_SIGN ABI & validator (including Yuanshen .130 exact values) */
+	CHECK(DIJUN_FS_IOC_ENABLE_CODE_SIGN == 0x408066c8UL, "FS_IOC_ENABLE_CODE_SIGN == 0x408066c8");
+	memset(&arg, 0, sizeof(arg));
+	arg.version = 1U;
+	arg.hash_algorithm = 1U;
+	arg.block_size = 4096U;
+	arg.sig_size = 1898U;
+	arg.sig_ptr = 0x10000ULL;
+	arg.data_size = 513527808ULL;
+	arg.tree_offset = 1021591552ULL;
+	arg.pgtypeinfo_off = 513462272ULL;
+	arg.pgtypeinfo_size = 501428U;
+	arg.flags = 0x09U;
+	arg.cs_version = 2U;
+	CHECK(dijun_codesign_validate_enable_arg(&arg, 1025880842ULL) == 0,
+	      "Yuanshen .130 cs_version=2 flags=0x09 valid");
+	arg.flags = 0x69U; /* with runtime flags 0x20|0x40 */
+	CHECK(dijun_codesign_validate_enable_arg(&arg, 1025880842ULL) == 0,
+	      "Yuanshen .130 cs_version=2 flags=0x69 valid");
+	arg.flags = 0x89U; /* invalid unknown flag bit */
+	CHECK(dijun_codesign_validate_enable_arg(&arg, 1025880842ULL) == -EINVAL,
+	      "reject unknown code_sign flag bit 0x80");
+	arg.flags = 0x09U;
+	arg.tree_offset = 1025880842ULL + 4096ULL; /* > file_size underflow guard */
+	CHECK(dijun_codesign_validate_enable_arg(&arg, 1025880842ULL) == -EINVAL,
+	      "reject tree_offset > file_size");
+	arg.tree_offset = 1021591552ULL;
+	arg.data_size = 513527809ULL; /* unaligned partial data_size */
+	CHECK(dijun_codesign_validate_enable_arg(&arg, 1025880842ULL) == -EINVAL,
+	      "reject unaligned partial data_size");
+	arg.data_size = 513527808ULL;
+	arg.sig_size = 0U;
+	CHECK(dijun_codesign_validate_enable_arg(&arg, 1025880842ULL) == -EINVAL,
+	      "reject unsigned FS_IOC_ENABLE_CODE_SIGN (sig_size==0)");
+	arg.sig_size = 1898U;
+	arg.cs_version = 3U;
+	CHECK(dijun_codesign_validate_enable_arg(&arg, 1025880842ULL) == -EINVAL,
+	      "reject unsupported cs_version=3");
+	arg.cs_version = 1U;
+	CHECK(dijun_codesign_validate_enable_arg(&arg, 1025880842ULL) == -EINVAL,
+	      "reject non-zero pgtypeinfo on cs_version=1");
+	arg.pgtypeinfo_off = 0ULL;
+	arg.pgtypeinfo_size = 0U;
+	arg.flags = 0x01U;
+	CHECK(dijun_codesign_validate_enable_arg(&arg, 1025880842ULL) == 0,
+	      "Yuanshen .130 cs_version=1 flags=0x01 valid");
+
+	/* Partial-page data_size with sub-page block_size=1024 MUST be rejected */
+	{
+		struct dijun_code_sign_enable_arg_abi subpg;
+
+		memset(&subpg, 0, sizeof(subpg));
+		subpg.version = 1U;
+		subpg.hash_algorithm = 1U;
+		subpg.block_size = 1024U;
+		subpg.sig_size = 512U;
+		subpg.sig_ptr = 0x10000ULL;
+		subpg.data_size = 5120ULL; /* aligned to 1024, NOT to 4096 */
+		subpg.tree_offset = 6144ULL;
+		subpg.flags = 0x01U;
+		subpg.cs_version = 1U;
+		CHECK(dijun_codesign_validate_enable_arg(&subpg, 16384ULL) == -EINVAL,
+		      "reject partial-page data_size=5120 with block_size=1024");
+	}
+
+	/* Full-file data_size==file_size MUST reject non-zero tree_offset */
+	{
+		struct dijun_code_sign_enable_arg_abi full;
+
+		memset(&full, 0, sizeof(full));
+		full.version = 1U;
+		full.hash_algorithm = 1U;
+		full.block_size = 4096U;
+		full.sig_size = 512U;
+		full.sig_ptr = 0x10000ULL;
+		full.data_size = 4096ULL;
+		full.tree_offset = 4096ULL;
+		full.flags = 0x01U;
+		full.cs_version = 1U;
+		CHECK(dijun_codesign_validate_enable_arg(&full, 4096ULL) == -EINVAL,
+		      "reject non-zero tree_offset when data_size == file_size");
+		full.tree_offset = 0ULL;
+		full.flags = 0U;
+		CHECK(dijun_codesign_validate_enable_arg(&full, 4096ULL) == 0,
+		      "accept full-file code_sign with tree_offset == 0");
+	}
+
+	/* 2. Canonical DER PKCS#7 signedAttrs OwnerId extraction & spoof defense */
+	p7_len = build_synth_pkcs7_owner(p7, sizeof(p7), "5765880207854347801", NULL, false);
+	CHECK(p7_len > 0U, "build synthetic PKCS#7 with signedAttr OwnerId");
+	CHECK(dijun_pkcs7_extract_ownerid(p7, p7_len, owner, sizeof(owner)) == 0 &&
+	      strcmp(owner, "5765880207854347801") == 0,
+	      "extract exact signedAttr OwnerId 5765880207854347801");
+
+	/* Truncation fuzz at every byte boundary (ASan/UBSan safety) */
+	for (trunc_len = 0U; trunc_len < p7_len; trunc_len++) {
+		CHECK(dijun_pkcs7_extract_ownerid(p7, trunc_len, owner, sizeof(owner)) == -EBADMSG,
+		      "reject truncated PKCS#7 without OOB");
+	}
+
+	/* Spoof attack: OwnerId placed in [1] unsignedAttrs MUST be ignored */
+	p7_len = build_synth_pkcs7_owner(p7, sizeof(p7), "5765880207854347801", NULL, true);
+	CHECK(p7_len > 0U, "build PKCS#7 with unsignedAttr OwnerId");
+	CHECK(dijun_pkcs7_extract_ownerid(p7, p7_len, owner, sizeof(owner)) == 0 &&
+	      owner[0] == '\0',
+	      "ignore unsignedAttr OwnerId spoof");
+
+	/* Conflicting duplicate OwnerIds in signedAttrs MUST fail closed */
+	p7_len = build_synth_pkcs7_owner(p7, sizeof(p7), "5765880207854347801",
+					 "9999999999999999999", false);
+	CHECK(p7_len > 0U, "build PKCS#7 with conflicting OwnerIds");
+	CHECK(dijun_pkcs7_extract_ownerid(p7, p7_len, owner, sizeof(owner)) == -EBADMSG,
+	      "reject conflicting OwnerIds in signedAttrs");
+
+	/* Control/space chars in OwnerId MUST fail closed */
+	p7_len = build_synth_pkcs7_owner(p7, sizeof(p7), "bad owner\n", NULL, false);
+	CHECK(p7_len > 0U, "build PKCS#7 with bad OwnerId chars");
+	CHECK(dijun_pkcs7_extract_ownerid(p7, p7_len, owner, sizeof(owner)) == -EBADMSG,
+	      "reject whitespace/control chars in OwnerId");
+
+	/* Empty signerInfos SET or trailing garbage inside ContentInfo MUST fail closed */
+	{
+		static const uint8_t empty_sis_cms[] = {
+			0x30, 0x1c,
+			0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02,
+			0xa0, 0x0f,
+			0x30, 0x0d,
+			0x02, 0x01, 0x01,
+			0x31, 0x00,
+			0x30, 0x00,
+			0x31, 0x00,
+		};
+		static const uint8_t trailing_ci_cms[] = {
+			0x30, 0x1e,
+			0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02,
+			0xa0, 0x0f,
+			0x30, 0x0d,
+			0x02, 0x01, 0x01,
+			0x31, 0x00,
+			0x30, 0x00,
+			0x31, 0x00,
+			0x05, 0x00,
+		};
+		CHECK(dijun_pkcs7_extract_ownerid(empty_sis_cms, sizeof(empty_sis_cms),
+						  owner, sizeof(owner)) == -EBADMSG,
+		      "reject CMS SignedData with empty signerInfos");
+		CHECK(dijun_pkcs7_extract_ownerid(trailing_ci_cms, sizeof(trailing_ci_cms),
+						  owner, sizeof(owner)) == -EBADMSG,
+		      "reject CMS ContentInfo with trailing TLV");
+	}
+
+	/* Multi-SignerInfo OwnerId forgery defense: MUST reject signer_count != 1 */
+	{
+		static const uint8_t oid_sd[] = {
+			0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02
+		};
+		static const uint8_t oid_owner[] = {
+			0x06, 0x0d, 0x2b, 0x06, 0x01, 0x04, 0x01, 0x8f, 0x5b,
+			0x02, 0x82, 0x78, 0x01, 0x04, 0x01
+		};
+		static const uint8_t int1[] = { 0x02, 0x01, 0x01 };
+		static const uint8_t empty_set[] = { 0x31, 0x00 };
+		static const uint8_t empty_seq[] = { 0x30, 0x00 };
+		static const uint8_t sig_oct[] = { 0x04, 0x04, 0xde, 0xad, 0xbe, 0xef };
+		static const uint8_t empty_sig[] = { 0x04, 0x00 };
+		uint8_t si1[64], si2[160], both[240], sis[260], sd_b[300], sd[320], c0[340], ci[380], cms[400];
+		uint8_t astr[48], aset[64], abody[96], attr[112], sa[128];
+		size_t si1_len = 0U, si2_len = 0U, n1, n2, n, p, sd_len = 0U, ci_len = 0U;
+
+		/* SignerInfo #1: ownerless trusted signer */
+		memcpy(si1 + si1_len, int1, sizeof(int1)); si1_len += sizeof(int1);
+		memcpy(si1 + si1_len, empty_seq, sizeof(empty_seq)); si1_len += sizeof(empty_seq);
+		memcpy(si1 + si1_len, empty_seq, sizeof(empty_seq)); si1_len += sizeof(empty_seq);
+		memcpy(si1 + si1_len, empty_seq, sizeof(empty_seq)); si1_len += sizeof(empty_seq);
+		memcpy(si1 + si1_len, sig_oct, sizeof(sig_oct)); si1_len += sizeof(sig_oct);
+		n1 = build_der_tlv(both, sizeof(both), 0x30U, si1, si1_len);
+
+		/* SignerInfo #2: attacker co-signer injecting FORGED_OWNER */
+		n = build_der_tlv(astr, sizeof(astr), 0x0cU, (const uint8_t *)"FORGED_OWNER", 12U);
+		p = build_der_tlv(aset, sizeof(aset), 0x31U, astr, n);
+		memcpy(abody, oid_owner, sizeof(oid_owner));
+		memcpy(abody + sizeof(oid_owner), aset, p);
+		n = build_der_tlv(attr, sizeof(attr), 0x30U, abody, sizeof(oid_owner) + p);
+		p = build_der_tlv(sa, sizeof(sa), 0xa0U, attr, n);
+		memcpy(si2 + si2_len, int1, sizeof(int1)); si2_len += sizeof(int1);
+		memcpy(si2 + si2_len, empty_seq, sizeof(empty_seq)); si2_len += sizeof(empty_seq);
+		memcpy(si2 + si2_len, empty_seq, sizeof(empty_seq)); si2_len += sizeof(empty_seq);
+		memcpy(si2 + si2_len, sa, p); si2_len += p;
+		memcpy(si2 + si2_len, empty_seq, sizeof(empty_seq)); si2_len += sizeof(empty_seq);
+		memcpy(si2 + si2_len, sig_oct, sizeof(sig_oct)); si2_len += sizeof(sig_oct);
+		n2 = build_der_tlv(both + n1, sizeof(both) - n1, 0x30U, si2, si2_len);
+
+		n = build_der_tlv(sis, sizeof(sis), 0x31U, both, n1 + n2);
+		memcpy(sd_b + sd_len, int1, sizeof(int1)); sd_len += sizeof(int1);
+		memcpy(sd_b + sd_len, empty_set, sizeof(empty_set)); sd_len += sizeof(empty_set);
+		memcpy(sd_b + sd_len, empty_seq, sizeof(empty_seq)); sd_len += sizeof(empty_seq);
+		memcpy(sd_b + sd_len, sis, n); sd_len += n;
+		p = build_der_tlv(sd, sizeof(sd), 0x30U, sd_b, sd_len);
+		n = build_der_tlv(c0, sizeof(c0), 0xa0U, sd, p);
+		memcpy(ci + ci_len, oid_sd, sizeof(oid_sd)); ci_len += sizeof(oid_sd);
+		memcpy(ci + ci_len, c0, n); ci_len += n;
+		p7_len = build_der_tlv(cms, sizeof(cms), 0x30U, ci, ci_len);
+		CHECK(dijun_pkcs7_extract_ownerid(cms, p7_len, owner, sizeof(owner)) == -EBADMSG,
+		      "reject multi-SignerInfo PKCS#7 OwnerId injection");
+
+		/* Also reject SignerInfo with empty signature OCTET STRING */
+		si1_len = 0U;
+		memcpy(si1 + si1_len, int1, sizeof(int1)); si1_len += sizeof(int1);
+		memcpy(si1 + si1_len, empty_seq, sizeof(empty_seq)); si1_len += sizeof(empty_seq);
+		memcpy(si1 + si1_len, empty_seq, sizeof(empty_seq)); si1_len += sizeof(empty_seq);
+		memcpy(si1 + si1_len, empty_seq, sizeof(empty_seq)); si1_len += sizeof(empty_seq);
+		memcpy(si1 + si1_len, empty_sig, sizeof(empty_sig)); si1_len += sizeof(empty_sig);
+		n1 = build_der_tlv(both, sizeof(both), 0x30U, si1, si1_len);
+		n = build_der_tlv(sis, sizeof(sis), 0x31U, both, n1);
+		sd_len = 0U;
+		memcpy(sd_b + sd_len, int1, sizeof(int1)); sd_len += sizeof(int1);
+		memcpy(sd_b + sd_len, empty_set, sizeof(empty_set)); sd_len += sizeof(empty_set);
+		memcpy(sd_b + sd_len, empty_seq, sizeof(empty_seq)); sd_len += sizeof(empty_seq);
+		memcpy(sd_b + sd_len, sis, n); sd_len += n;
+		p = build_der_tlv(sd, sizeof(sd), 0x30U, sd_b, sd_len);
+		n = build_der_tlv(c0, sizeof(c0), 0xa0U, sd, p);
+		ci_len = 0U;
+		memcpy(ci + ci_len, oid_sd, sizeof(oid_sd)); ci_len += sizeof(oid_sd);
+		memcpy(ci + ci_len, c0, n); ci_len += n;
+		p7_len = build_der_tlv(cms, sizeof(cms), 0x30U, ci, ci_len);
+		CHECK(dijun_pkcs7_extract_ownerid(cms, p7_len, owner, sizeof(owner)) == -EBADMSG,
+		      "reject SignerInfo with empty signature OCTET STRING");
+
+		/* Also reject SignerInfo with trailing garbage after signature */
+		si1_len = 0U;
+		memcpy(si1 + si1_len, int1, sizeof(int1)); si1_len += sizeof(int1);
+		memcpy(si1 + si1_len, empty_seq, sizeof(empty_seq)); si1_len += sizeof(empty_seq);
+		memcpy(si1 + si1_len, empty_seq, sizeof(empty_seq)); si1_len += sizeof(empty_seq);
+		memcpy(si1 + si1_len, empty_seq, sizeof(empty_seq)); si1_len += sizeof(empty_seq);
+		memcpy(si1 + si1_len, sig_oct, sizeof(sig_oct)); si1_len += sizeof(sig_oct);
+		memcpy(si1 + si1_len, int1, sizeof(int1)); si1_len += sizeof(int1);
+		n1 = build_der_tlv(both, sizeof(both), 0x30U, si1, si1_len);
+		n = build_der_tlv(sis, sizeof(sis), 0x31U, both, n1);
+		sd_len = 0U;
+		memcpy(sd_b + sd_len, int1, sizeof(int1)); sd_len += sizeof(int1);
+		memcpy(sd_b + sd_len, empty_set, sizeof(empty_set)); sd_len += sizeof(empty_set);
+		memcpy(sd_b + sd_len, empty_seq, sizeof(empty_seq)); sd_len += sizeof(empty_seq);
+		memcpy(sd_b + sd_len, sis, n); sd_len += n;
+		p = build_der_tlv(sd, sizeof(sd), 0x30U, sd_b, sd_len);
+		n = build_der_tlv(c0, sizeof(c0), 0xa0U, sd, p);
+		ci_len = 0U;
+		memcpy(ci + ci_len, oid_sd, sizeof(oid_sd)); ci_len += sizeof(oid_sd);
+		memcpy(ci + ci_len, c0, n); ci_len += n;
+		p7_len = build_der_tlv(cms, sizeof(cms), 0x30U, ci, ci_len);
+		CHECK(dijun_pkcs7_extract_ownerid(cms, p7_len, owner, sizeof(owner)) == -EBADMSG,
+		      "reject SignerInfo with unexpected trailing TLV");
+	}
+
+	/* 3. Production XPM owner-policy decision matrix */
+	/* Empty trust root ALWAYS fails closed -EACCES */
+	CHECK(dijun_xpm_eval_owner_policy(false, true, false, PROCESS_OWNERID_APP, true,
+					  "5765880207854347801", "5765880207854347801") == -EACCES,
+	      "empty trust root fails closed -EACCES");
+	/* Unsigned mutable FS file ALWAYS fails -EKEYREJECTED */
+	CHECK(dijun_xpm_eval_owner_policy(true, false, false, PROCESS_OWNERID_SYSTEM, true,
+					  "", "") == -EKEYREJECTED,
+	      "unsigned ext4/f2fs file denied -EKEYREJECTED");
+	/* Read-only system EROFS admitted when trust root ready */
+	CHECK(dijun_xpm_eval_owner_policy(true, false, true, PROCESS_OWNERID_SYSTEM, true,
+					  "", "SYSTEM_LIB_ID") == 0,
+	      "read-only EROFS system image admitted");
+	/* Exact commercial app OwnerId match admitted; mismatch denied */
+	CHECK(dijun_xpm_eval_owner_policy(true, true, false, PROCESS_OWNERID_APP, true,
+					  "5765880207854347801", "5765880207854347801") == 0,
+	      "matching commercial app OwnerId admitted");
+	CHECK(dijun_xpm_eval_owner_policy(true, true, false, PROCESS_OWNERID_APP, true,
+					  "1111111111111111111", "5765880207854347801") == -EACCES,
+	      "cross-app OwnerId mismatch denied -EACCES");
+	/* Unset owner policy rejects app-owned file (Fail-Closed) */
+	CHECK(dijun_xpm_eval_owner_policy(true, true, false, PROCESS_OWNERID_UNINIT, false,
+					  "", "5765880207854347801") == -EACCES,
+	      "unlocked owner rejects app-specific OwnerId");
+	/* SYSTEM process cannot execute third-party commercial app code */
+	CHECK(dijun_xpm_eval_owner_policy(true, true, false, PROCESS_OWNERID_SYSTEM, true,
+					  "", "5765880207854347801") == -EACCES,
+	      "SYSTEM process denies commercial app OwnerId");
+	/* DEBUG_LIB_ID strict release/debug isolation */
+	CHECK(dijun_xpm_eval_owner_policy(true, true, false, PROCESS_OWNERID_APP, true,
+					  "5765880207854347801", "DEBUG_LIB_ID") == -EACCES,
+	      "APP process denies DEBUG_LIB_ID");
+	CHECK(dijun_xpm_eval_owner_policy(true, true, false, PROCESS_OWNERID_DEBUG, true,
+					  "DEBUG_LIB_ID", "DEBUG_LIB_ID") == 0,
+	      "DEBUG process admits DEBUG_LIB_ID");
+	/* SHARED_LIB_ID / SYSTEM_LIB_ID / ownerless verified files admitted */
+	CHECK(dijun_xpm_eval_owner_policy(true, true, false, PROCESS_OWNERID_APP, true,
+					  "5765880207854347801", "SHARED_LIB_ID") == 0,
+	      "verified SHARED_LIB_ID admitted for APP");
+	CHECK(dijun_xpm_eval_owner_policy(true, true, false, PROCESS_OWNERID_APP, true,
+					  "5765880207854347801", "") == 0,
+	      "verified ownerless signed file admitted");
+
+	/* .130 SP10 id_type 9 (NWEB_130), 10 (APP_TEMP_ALLOW_130), 11 (ENTERPRISE_RESIGN),
+	 * and updated SYSTEM(1) with explicit non-empty owner */
+	{
+		char obuf[MAX_OWNERID_LEN];
+
+		memset(obuf, 0, sizeof(obuf));
+		CHECK(dijun_xpm_validate_prod_owner(PROCESS_OWNERID_NWEB_130, obuf) == 0,
+		      "accept .130 NWEB id_type=9 with empty owner");
+		CHECK(dijun_xpm_validate_prod_owner(PROCESS_OWNERID_APP_TEMP_ALLOW_130, obuf) == -EINVAL,
+		      "reject .130 APP_TEMP_ALLOW id_type=10 with empty owner");
+		CHECK(dijun_xpm_validate_prod_owner(PROCESS_OWNERID_ENTERPRISE_RESIGN, obuf) == -EINVAL,
+		      "reject .130 ENTERPRISE_RESIGN id_type=11 with empty owner");
+		CHECK(dijun_xpm_validate_prod_owner(12U, obuf) == -EINVAL,
+		      "reject out-of-range id_type=12");
+		strcpy(obuf, "8888888888888888888");
+		CHECK(dijun_xpm_validate_prod_owner(PROCESS_OWNERID_APP_TEMP_ALLOW_130, obuf) == 0,
+		      "accept .130 APP_TEMP_ALLOW id_type=10 with non-empty owner");
+		CHECK(dijun_xpm_validate_prod_owner(PROCESS_OWNERID_ENTERPRISE_RESIGN, obuf) == 0,
+		      "accept .130 ENTERPRISE_RESIGN id_type=11 with non-empty owner");
+	}
+	CHECK(dijun_xpm_eval_owner_policy(true, true, false, PROCESS_OWNERID_NWEB_130, true,
+					  "", "SHARED_LIB_ID") == 0,
+	      ".130 NWEB id_type=9 admits SHARED_LIB_ID");
+	CHECK(dijun_xpm_eval_owner_policy(true, true, false, PROCESS_OWNERID_NWEB_130, true,
+					  "", "5765880207854347801") == -EACCES,
+	      ".130 NWEB id_type=9 rejects commercial app OwnerId");
+	CHECK(dijun_xpm_eval_owner_policy(true, true, false, PROCESS_OWNERID_APP_TEMP_ALLOW_130, true,
+					  "5765880207854347801", "5765880207854347801") == 0,
+	      ".130 APP_TEMP_ALLOW id_type=10 admits matching OwnerId");
+	CHECK(dijun_xpm_eval_owner_policy(true, true, false, PROCESS_OWNERID_APP_TEMP_ALLOW_130, true,
+					  "5765880207854347801", "DEBUG_LIB_ID") == -EACCES,
+	      ".130 APP_TEMP_ALLOW id_type=10 denies DEBUG_LIB_ID");
+	CHECK(dijun_xpm_eval_owner_policy(true, true, false, PROCESS_OWNERID_ENTERPRISE_RESIGN, true,
+					  "8888888888888888888", "8888888888888888888") == 0,
+	      ".130 ENTERPRISE_RESIGN id_type=11 admits matching OwnerId");
+	CHECK(dijun_xpm_eval_owner_policy(true, true, false, PROCESS_OWNERID_ENTERPRISE_RESIGN, true,
+					  "8888888888888888888", "5765880207854347801") == -EACCES,
+	      ".130 ENTERPRISE_RESIGN id_type=11 denies mismatched OwnerId");
+	CHECK(dijun_xpm_eval_owner_policy(true, true, false, PROCESS_OWNERID_SYSTEM, true,
+					  "SYSTEM_UPD_OWNER", "SYSTEM_UPD_OWNER") == 0,
+	      "updated SYSTEM id_type=1 with matching owner admitted");
+	CHECK(dijun_xpm_eval_owner_policy(true, true, false, PROCESS_OWNERID_SYSTEM, true,
+					  "SYSTEM_UPD_OWNER", "5765880207854347801") == -EACCES,
+	      "updated SYSTEM id_type=1 denies mismatched commercial OwnerId");
+
+	/* 4. Caller authorization gates (/dev/xpm vs /dev/code_sign) */
+	CHECK(!dijun_xpm_ioctl_caller_allowed(false, true), "xpm denies empty trust root even with CAP_SYS_ADMIN");
+	CHECK(!dijun_xpm_ioctl_caller_allowed(true, false), "xpm denies unprivileged shell/app");
+	CHECK(dijun_xpm_ioctl_caller_allowed(true, true), "xpm allows trusted CAP_SYS_ADMIN spawner (appspawn/nwebspawn/init)");
+	CHECK(dijun_codesign_caller_allowed(0U, false), "code_sign allows key_enable (uid=0, no CAP_SYS_ADMIN)");
+	CHECK(dijun_codesign_caller_allowed(3060U, true), "code_sign allows installs (non-zero uid + CAP_SYS_ADMIN)");
+	CHECK(!dijun_codesign_caller_allowed(2000U, false), "code_sign denies shell uid=2000");
+}
+
 struct vip_mock_ctx {
 	int reset_calls;
 	int last_reset_tid;
 	int release_calls;
 	int forced_apply_rc;
+	int fail_tid;
+	int fail_tid_rc;
+	int fail_tid2;
+	int fail_tid2_rc;
+	int fail_tid2_on_boost_only;
+	int fail_tid2_on_reset_only;
+	int fail_once_tid;
+	int fail_once_rc;
+	int tracked_tids[64];
+	int tracked_boosted[64];
+	int tracked_vip_prio[64];
+	int tracked_nice[64];
+	int tracked_uclamp_min[64];
+	unsigned int tracked_n;
+	const struct dijun_rtg_group_entry *observe_grp;
+	int observe_orig_tids[DIJUN_RTG_GRP_THREAD_CAP];
+	unsigned int observe_orig_count;
+	int observe_expect_grp_type;
+	int observe_expect_vip_prio;
+	int observe_trigger_fail_tid;
+	int observe_expect_unbind_tid;
+	bool observe_fail_seen;
+	bool observe_unbind_seen;
+	int observe_unbind_grp_type;
+	int observe_total_calls;
+	int observe_restore_calls;
+	int observe_first_restore_tid;
+	int observe_first_restore_grp_type;
+	int observe_first_restore_vip_prio;
+	bool observe_first_restore_order_exact;
+	bool observe_first_restore_after_unbind;
+	bool observe_all_restore_order_exact;
+	bool observe_all_restore_grp_type_ok;
+	bool observe_all_restore_vip_prio_ok;
+	int observe_restore_tids[DIJUN_RTG_GRP_THREAD_CAP];
 };
+
+static void vip_mock_record_sched(struct vip_mock_ctx *mc, int tid,
+				  const struct dijun_vip_sched_req *req,
+				  bool boosted)
+{
+	unsigned int i;
+	int vp = (boosted && req) ? req->vip_prio : 0;
+	int nc = (boosted && req) ? req->nice : 0;
+	int uc = (boosted && req) ? req->uclamp_min : 0;
+
+	for (i = 0U; i < mc->tracked_n; i++) {
+		if (mc->tracked_tids[i] == tid) {
+			mc->tracked_boosted[i] = boosted ? 1 : 0;
+			mc->tracked_vip_prio[i] = vp;
+			mc->tracked_nice[i] = nc;
+			mc->tracked_uclamp_min[i] = uc;
+			return;
+		}
+	}
+	if (mc->tracked_n < 64U) {
+		mc->tracked_tids[mc->tracked_n] = tid;
+		mc->tracked_boosted[mc->tracked_n] = boosted ? 1 : 0;
+		mc->tracked_vip_prio[mc->tracked_n] = vp;
+		mc->tracked_nice[mc->tracked_n] = nc;
+		mc->tracked_uclamp_min[mc->tracked_n] = uc;
+		mc->tracked_n++;
+	}
+}
+
+static int vip_mock_is_boosted(const struct vip_mock_ctx *mc, int tid)
+{
+	unsigned int i;
+
+	for (i = 0U; i < mc->tracked_n; i++) {
+		if (mc->tracked_tids[i] == tid)
+			return mc->tracked_boosted[i];
+	}
+	return 0;
+}
+
+static int vip_mock_vip_prio(const struct vip_mock_ctx *mc, int tid)
+{
+	unsigned int i;
+
+	for (i = 0U; i < mc->tracked_n; i++) {
+		if (mc->tracked_tids[i] == tid)
+			return mc->tracked_vip_prio[i];
+	}
+	return 0;
+}
+
+static int vip_mock_nice(const struct vip_mock_ctx *mc, int tid)
+{
+	unsigned int i;
+
+	for (i = 0U; i < mc->tracked_n; i++) {
+		if (mc->tracked_tids[i] == tid)
+			return mc->tracked_nice[i];
+	}
+	return 0;
+}
+
+static int vip_mock_uclamp_min(const struct vip_mock_ctx *mc, int tid)
+{
+	unsigned int i;
+
+	for (i = 0U; i < mc->tracked_n; i++) {
+		if (mc->tracked_tids[i] == tid)
+			return mc->tracked_uclamp_min[i];
+	}
+	return 0;
+}
 
 static bool vip_mock_query(int tid, int *out_tgid, u32 *out_uid, u64 *out_start, void *ctx)
 {
@@ -244,12 +818,71 @@ static bool vip_mock_query(int tid, int *out_tgid, u32 *out_uid, u64 *out_start,
 static int vip_mock_apply(int tid, const struct dijun_vip_sched_req *req, void *ctx)
 {
 	struct vip_mock_ctx *mc = (struct vip_mock_ctx *)ctx;
+	bool is_reset = (req && req->reset_default);
+	int rc = mc->forced_apply_rc;
 
-	if (req && req->reset_default) {
-		mc->reset_calls++;
-		mc->last_reset_tid = tid;
+	if (mc->fail_once_tid != 0 && tid == mc->fail_once_tid) {
+		rc = mc->fail_once_rc;
+		mc->fail_once_tid = 0;
+		mc->fail_once_rc = 0;
+	} else if (mc->fail_tid != 0 && tid == mc->fail_tid) {
+		rc = mc->fail_tid_rc;
+	} else if (mc->fail_tid2 != 0 && tid == mc->fail_tid2 &&
+		   (!mc->fail_tid2_on_boost_only || !is_reset) &&
+		   (!mc->fail_tid2_on_reset_only || is_reset)) {
+		rc = mc->fail_tid2_rc;
 	}
-	return mc->forced_apply_rc;
+
+	if (mc->observe_grp) {
+		mc->observe_total_calls++;
+		if (!mc->observe_fail_seen) {
+			if (rc < 0 &&
+			    (mc->observe_trigger_fail_tid == 0 ||
+			     tid == mc->observe_trigger_fail_tid))
+				mc->observe_fail_seen = true;
+		} else if (is_reset) {
+			if (mc->observe_expect_unbind_tid != 0 &&
+			    tid == mc->observe_expect_unbind_tid) {
+				mc->observe_unbind_seen = true;
+				mc->observe_unbind_grp_type = mc->observe_grp->grp_type;
+			}
+		} else {
+			unsigned int oi;
+			bool cur_order_ok = (mc->observe_grp->tid_count == mc->observe_orig_count);
+			bool cur_type_ok = (mc->observe_grp->grp_type == mc->observe_expect_grp_type);
+			bool cur_prio_ok = (req && req->vip_prio == mc->observe_expect_vip_prio);
+
+			for (oi = 0U; cur_order_ok && oi < mc->observe_orig_count; oi++) {
+				if (mc->observe_grp->tids[oi] != mc->observe_orig_tids[oi])
+					cur_order_ok = false;
+			}
+			if (mc->observe_restore_calls == 0) {
+				mc->observe_first_restore_tid = tid;
+				mc->observe_first_restore_grp_type = mc->observe_grp->grp_type;
+				mc->observe_first_restore_vip_prio = req ? req->vip_prio : -1;
+				mc->observe_first_restore_order_exact = cur_order_ok;
+				mc->observe_first_restore_after_unbind = mc->observe_unbind_seen;
+			}
+			if (!cur_order_ok)
+				mc->observe_all_restore_order_exact = false;
+			if (!cur_type_ok)
+				mc->observe_all_restore_grp_type_ok = false;
+			if (!cur_prio_ok)
+				mc->observe_all_restore_vip_prio_ok = false;
+			if (mc->observe_restore_calls < (int)DIJUN_RTG_GRP_THREAD_CAP)
+				mc->observe_restore_tids[mc->observe_restore_calls] = tid;
+			mc->observe_restore_calls++;
+		}
+	}
+
+	if (rc >= 0) {
+		if (is_reset) {
+			mc->reset_calls++;
+			mc->last_reset_tid = tid;
+		}
+		vip_mock_record_sched(mc, tid, req, !is_reset);
+	}
+	return rc;
 }
 
 static void vip_mock_release(unsigned int slot_idx, void *ctx)
@@ -507,6 +1140,10 @@ static void test_sec_dlp_and_syscompat(void)
 	      "preserve UINT_MAX -> -EINVAL legacy contract");
 	CHECK(dijun_encaps_parse_u32_token("4294967294", 10U, &tok) == 0 && tok == 4294967294U,
 	      "parse UINT_MAX - 1");
+	CHECK(strstr(DIJUN_HM_VERSION_DEFAULT_STR, "HongMeng Kernel") != NULL,
+	      "hongmeng_version banner keeps HongMeng Kernel prefix");
+	CHECK(strstr(DIJUN_HM_VERSION_DEFAULT_STR, "6.18.32") == NULL,
+	      "hongmeng_version banner must not hardcode legacy 6.18.32");
 }
 
 static void test_rekernel_wdt_exagear(void)
@@ -594,8 +1231,16 @@ static void test_wdt_state_machine(void)
 {
 	struct dijun_wdt_pm_state wst;
 	dijun_wdt_pause_fn_t typed_fn = mock_wdt_pause_fn;
+	int out_rc = -99;
 
 	dijun_wdt_sm_init(&wst, true);
+	/* Not paused -> explicit NOT_NEEDED without invoking callback */
+	g_wdt_last_pause = UINT32_MAX;
+	CHECK(dijun_wdt_sm_failsafe_restore_state(&wst, typed_fn, &out_rc) ==
+	      DIJUN_WDT_RESTORE_NOT_NEEDED && out_rc == 0 && g_wdt_last_pause == UINT32_MAX &&
+	      wst.resume_fail_count == 0UL && wst.last_resume_err == 0,
+	      "wdt failsafe_restore_state returns NOT_NEEDED when active");
+
 	g_wdt_fail_unpause = 1;
 	g_wdt_last_pause = UINT32_MAX;
 	CHECK(dijun_wdt_sm_suspend_noirq(&wst, typed_fn) == 0 && wst.currently_paused == 1 &&
@@ -603,19 +1248,47 @@ static void test_wdt_state_machine(void)
 	      "wdt suspend_noirq pauses with u32 arg 1U");
 	CHECK(dijun_wdt_sm_resume_noirq(&wst, typed_fn) == -EIO && g_wdt_last_pause == 0U,
 	      "wdt resume_noirq propagates -EIO with u32 arg 0U");
-	CHECK(wst.currently_paused == 1 && wst.resume_count == 0UL,
-	      "wdt resume_noirq failure retains currently_paused=1 for failsafe retry");
-	CHECK(dijun_wdt_sm_failsafe_restore(&wst, typed_fn) &&
-	      wst.currently_paused == 0 && wst.resume_count == 1UL && g_wdt_last_pause == 0U,
-	      "wdt failsafe_restore retries and succeeds");
+	CHECK(wst.currently_paused == 1 && wst.resume_count == 0UL &&
+	      wst.resume_fail_count == 1UL && wst.last_resume_err == -EIO,
+	      "wdt resume_noirq failure retains currently_paused=1 and records error");
+	CHECK(dijun_wdt_sm_failsafe_restore_state(&wst, typed_fn, &out_rc) ==
+	      DIJUN_WDT_RESTORE_OK && out_rc == 0 &&
+	      wst.currently_paused == 0 && wst.resume_count == 1UL &&
+	      wst.resume_fail_count == 1UL && wst.last_resume_err == 0 &&
+	      g_wdt_last_pause == 0U,
+	      "wdt failsafe_restore_state retries and clears paused only on success");
 
-	/* Failsafe when hardware pause(0U) fails does not inflate resume_count */
-	g_wdt_fail_unpause = 1;
-	CHECK(dijun_wdt_sm_suspend_noirq(&wst, typed_fn) == 0 && g_wdt_last_pause == 1U,
+	/* P1-02: failsafe restore failure MUST retain currently_paused=1 and report FAILED */
+	g_wdt_fail_unpause = 2;
+	CHECK(dijun_wdt_sm_suspend_noirq(&wst, typed_fn) == 0 && g_wdt_last_pause == 1U &&
+	      wst.currently_paused == 1,
 	      "wdt second pause");
+	CHECK(dijun_wdt_sm_failsafe_restore_state(&wst, typed_fn, &out_rc) ==
+	      DIJUN_WDT_RESTORE_FAILED && out_rc == -EIO &&
+	      wst.currently_paused == 1 && wst.resume_count == 1UL &&
+	      wst.resume_fail_count == 2UL && wst.last_resume_err == -EIO &&
+	      g_wdt_last_pause == 0U,
+	      "wdt failsafe failure returns FAILED, retains paused=1, increments fail_count");
+	/* Null callback while paused must also fail-closed and retain paused=1 */
+	CHECK(dijun_wdt_sm_failsafe_restore_state(&wst, NULL, &out_rc) ==
+	      DIJUN_WDT_RESTORE_FAILED && out_rc == -EINVAL &&
+	      wst.currently_paused == 1 && wst.resume_fail_count == 3UL &&
+	      wst.last_resume_err == -EINVAL,
+	      "wdt failsafe null callback fails closed while paused");
+	/* Bool wrapper returns false on failure and retains paused=1 */
+	CHECK(!dijun_wdt_sm_failsafe_restore(&wst, typed_fn) &&
+	      wst.currently_paused == 1 && wst.resume_count == 1UL &&
+	      wst.resume_fail_count == 4UL && wst.last_resume_err == -EIO,
+	      "wdt failsafe bool wrapper returns false on failure and keeps paused=1");
+	/* Subsequent retry succeeds and clears currently_paused */
 	CHECK(dijun_wdt_sm_failsafe_restore(&wst, typed_fn) &&
-	      wst.currently_paused == 0 && wst.resume_count == 1UL && g_wdt_last_pause == 0U,
-	      "wdt failsafe failure does not inflate resume_count");
+	      wst.currently_paused == 0 && wst.resume_count == 2UL &&
+	      wst.resume_fail_count == 4UL && wst.last_resume_err == 0,
+	      "wdt failsafe retry succeeds after hardware recovers");
+	/* Subsequent call is NOT_NEEDED */
+	CHECK(dijun_wdt_sm_failsafe_restore_state(&wst, typed_fn, &out_rc) ==
+	      DIJUN_WDT_RESTORE_NOT_NEEDED && out_rc == 0,
+	      "wdt failsafe returns NOT_NEEDED after restoration");
 }
 
 struct stress_ctx {
@@ -1070,6 +1743,484 @@ static void test_p1_09_vip_apply_accounting(void)
 	CHECK(st->sched_nice_fallback_calls == 2ULL && st->sched_attr_calls == 3ULL,
 	      "P1-09: untracked LEAVE accounts nice degradation accurately");
 
+	/* Case 6 (P2-03): RTG CREATE / ADD / MOVE / REMOVE transactional commit & error propagation */
+	{
+		struct dijun_rtg_grp_data gd;
+		int en = 1;
+		int gid1, gid2;
+		unsigned int active_before, grps_before;
+
+		CHECK(dijun_vip_bridge_handle_rtg_enable(st, &en, NULL, false, &root_c, &ops) == 0,
+		      "P2-03: enable RTG for transactional bind/unbind tests");
+
+		/* 6a. CREATE_RTG_GRP with initial tid failing scheduler apply rolls back group & allocates no slot */
+		active_before = st->active_count;
+		grps_before = st->active_rtg_groups;
+		mc.forced_apply_rc = -EINVAL;
+		memset(&gd, 0, sizeof(gd));
+		gd.rtg_cmd = DIJUN_CMD_CREATE_RTG_GRP;
+		gd.tid_num = 1;
+		gd.tids[0] = 8101;
+		CHECK(dijun_vip_bridge_handle_rtg_grp(st, &gd, &root_c, &ops) == -EINVAL,
+		      "P2-03: CREATE_RTG_GRP propagates -EINVAL when initial tid apply fails");
+		CHECK(st->active_rtg_groups == grps_before && st->active_count == active_before &&
+		      dijun_vip_find_slot_idx(st, 8101, false, &ops) < 0,
+		      "P2-03: failed CREATE_RTG_GRP leaves zero phantom group or slot");
+
+		/* 6b. Create empty grp1 & grp2, then test ADD failure propagates real error (-EIO, not -ESRCH) */
+		mc.forced_apply_rc = 0;
+		memset(&gd, 0, sizeof(gd));
+		gd.rtg_cmd = DIJUN_CMD_CREATE_RTG_GRP;
+		gid1 = dijun_vip_bridge_handle_rtg_grp(st, &gd, &root_c, &ops);
+		gid2 = dijun_vip_bridge_handle_rtg_grp(st, &gd, &root_c, &ops);
+		CHECK(gid1 > 0 && gid2 > 0 && gid1 != gid2, "P2-03: create two empty RTG groups");
+
+		mc.forced_apply_rc = -EIO;
+		memset(&gd, 0, sizeof(gd));
+		gd.rtg_cmd = DIJUN_CMD_ADD_RTG_THREAD;
+		gd.grp_id = gid1;
+		gd.tid_num = 1;
+		gd.tids[0] = 8102;
+		CHECK(dijun_vip_bridge_handle_rtg_grp(st, &gd, &root_c, &ops) == -EIO,
+		      "P2-03: ADD_RTG_THREAD propagates real -EIO instead of masking as -ESRCH");
+		CHECK(dijun_vip_find_slot_idx(st, 8102, false, &ops) < 0 &&
+		      dijun_vip_find_rtg_group(st, gid1)->tid_count == 0U,
+		      "P2-03: failed ADD_RTG_THREAD commits no slot and no group member");
+
+		/* 6c. Bind 8102 into grp1 with degraded nice -> succeeds and records degraded sched fields */
+		mc.forced_apply_rc = DIJUN_VIP_APPLY_DEGRADED_SCHED_NICE;
+		CHECK(dijun_vip_bridge_handle_rtg_grp(st, &gd, &root_c, &ops) == 0,
+		      "P2-03: ADD_RTG_THREAD succeeds with nice degradation");
+		idx = dijun_vip_find_slot_idx(st, 8102, false, &ops);
+		CHECK(idx >= 0 && st->slots[idx].rtg_group == gid1 &&
+		      st->slots[idx].uclamp_min == 0 && st->slots[idx].nice == -6,
+		      "P2-03: degraded RTG bind commits group and nice-only slot state");
+
+		/* 6d. Cross-group move grp1 -> grp2 failing scheduler apply preserves grp1 membership! */
+		mc.forced_apply_rc = -EINVAL;
+		gd.grp_id = gid2;
+		CHECK(dijun_vip_bridge_handle_rtg_grp(st, &gd, &root_c, &ops) == -EINVAL,
+		      "P2-03: failed cross-group move returns -EINVAL");
+		CHECK(st->slots[idx].rtg_group == gid1 &&
+		      dijun_vip_find_rtg_group(st, gid1)->tid_count == 1U &&
+		      dijun_vip_find_rtg_group(st, gid2)->tid_count == 0U,
+		      "P2-03: failed cross-group move leaves old_grp and slot completely intact");
+
+		/* 6e. REMOVE_RTG_THREAD failing scheduler apply retains slot & group and returns error */
+		mc.forced_apply_rc = -EIO;
+		memset(&gd, 0, sizeof(gd));
+		gd.rtg_cmd = DIJUN_CMD_REMOVE_RTG_THREAD;
+		gd.grp_id = gid1;
+		gd.tid_num = 1;
+		gd.tids[0] = 8102;
+		CHECK(dijun_vip_bridge_handle_rtg_grp(st, &gd, &root_c, &ops) == -EIO,
+		      "P2-03: REMOVE_RTG_THREAD propagates -EIO on scheduler reset failure");
+		CHECK(dijun_vip_find_slot_idx(st, 8102, false, &ops) == idx &&
+		      st->slots[idx].rtg_group == gid1 &&
+		      dijun_vip_find_rtg_group(st, gid1)->tid_count == 1U,
+		      "P2-03: failed REMOVE_RTG_THREAD retains tracking slot and group membership");
+
+		/* 6f. Retry REMOVE_RTG_THREAD succeeds cleanly and frees slot */
+		mc.forced_apply_rc = 0;
+		CHECK(dijun_vip_bridge_handle_rtg_grp(st, &gd, &root_c, &ops) == 0,
+		      "P2-03: retry REMOVE_RTG_THREAD succeeds");
+		CHECK(dijun_vip_find_slot_idx(st, 8102, false, &ops) < 0 &&
+		      dijun_vip_find_rtg_group(st, gid1)->tid_count == 0U,
+		      "P2-03: successful REMOVE_RTG_THREAD removes member and frees slot");
+
+		/* 6g. Full-group eviction failure (victim reset -EIO) leaves grp/slot/kernel 100% intact */
+		{
+			int k;
+			struct dijun_rtg_group_entry *g1 = dijun_vip_find_rtg_group(st, gid1);
+
+			for (k = 0; k < (int)DIJUN_RTG_GRP_THREAD_CAP; k++) {
+				memset(&gd, 0, sizeof(gd));
+				gd.rtg_cmd = DIJUN_CMD_ADD_RTG_THREAD;
+				gd.grp_id = gid1;
+				gd.tid_num = 1;
+				gd.tids[0] = 8300 + k;
+				CHECK(dijun_vip_bridge_handle_rtg_grp(st, &gd, &root_c, &ops) == 0,
+				      "P2-03: fill full RTG group slot");
+			}
+			CHECK(g1->tid_count == DIJUN_RTG_GRP_THREAD_CAP && g1->tids[0] == 8300,
+			      "P2-03: RTG group at full capacity 16 with victim 8300");
+
+			/* Inject reset failure on victim 8300 -> bind 8399 MUST fail closed with zero drift */
+			mc.fail_tid = 8300;
+			mc.fail_tid_rc = -EIO;
+			memset(&gd, 0, sizeof(gd));
+			gd.rtg_cmd = DIJUN_CMD_ADD_RTG_THREAD;
+			gd.grp_id = gid1;
+			gd.tid_num = 1;
+			gd.tids[0] = 8399;
+			CHECK(dijun_vip_bridge_handle_rtg_grp(st, &gd, &root_c, &ops) == -EIO,
+			      "P2-03: full-group eviction propagates victim reset -EIO");
+			CHECK(g1->tid_count == DIJUN_RTG_GRP_THREAD_CAP &&
+			      dijun_vip_group_contains_tid(g1, 8300) &&
+			      !dijun_vip_group_contains_tid(g1, 8399) &&
+			      dijun_vip_find_slot_idx(st, 8300, false, &ops) >= 0 &&
+			      dijun_vip_find_slot_idx(st, 8399, false, &ops) < 0 &&
+			      vip_mock_is_boosted(&mc, 8300) == 1 &&
+			      vip_mock_is_boosted(&mc, 8399) == 0,
+			      "P2-03: failed victim eviction preserves 8300 in SW+kernel and does not bind 8399");
+			mc.fail_tid = 0;
+
+			/* 6h. Victim reset ok, new tid 8399 boost fails (-EIO), victim 8300 compensation ok */
+			mc.fail_tid = 8399;
+			mc.fail_tid_rc = -EIO;
+			CHECK(dijun_vip_bridge_handle_rtg_grp(st, &gd, &root_c, &ops) == -EIO,
+			      "P2-03: full-group eviction propagates new tid -EIO");
+			CHECK(g1->tid_count == DIJUN_RTG_GRP_THREAD_CAP &&
+			      dijun_vip_group_contains_tid(g1, 8300) &&
+			      !dijun_vip_group_contains_tid(g1, 8399) &&
+			      dijun_vip_find_slot_idx(st, 8300, false, &ops) >= 0 &&
+			      dijun_vip_find_slot_idx(st, 8399, false, &ops) < 0 &&
+			      vip_mock_is_boosted(&mc, 8300) == 1 &&
+			      vip_mock_is_boosted(&mc, 8399) == 0,
+			      "P2-03: victim 8300 compensated back to boosted in SW+kernel on new tid fail");
+
+			/* 6h-direct. Single non-batch bind_single_rtg_tid() preserves immediate victim compensation */
+			CHECK(dijun_vip_bridge_bind_single_rtg_tid(st, g1, 8399, &root_c, &ops) == -EIO,
+			      "P2-03 R5: direct non-batch bind_single_rtg_tid() propagates -EIO");
+			CHECK(g1->tid_count == DIJUN_RTG_GRP_THREAD_CAP &&
+			      g1->tids[0] == 8300 &&
+			      dijun_vip_find_slot_idx(st, 8300, false, &ops) >= 0 &&
+			      dijun_vip_find_slot_idx(st, 8399, false, &ops) < 0 &&
+			      vip_mock_is_boosted(&mc, 8300) == 1 &&
+			      vip_mock_vip_prio(&mc, 8300) == 3 &&
+			      vip_mock_is_boosted(&mc, 8399) == 0,
+			      "P2-03 R5: direct non-batch bind_single_rtg_tid() compensates victim 8300 immediately");
+
+			/* 6i. Double-fault eviction: victim reset ok, new tid -EIO, victim restore ALSO -EIO */
+			mc.fail_tid2 = 8300;
+			mc.fail_tid2_rc = -EIO;
+			mc.fail_tid2_on_boost_only = 1;
+			CHECK(dijun_vip_bridge_handle_rtg_grp(st, &gd, &root_c, &ops) == -EIO,
+			      "P2-03: double-fault eviction propagates -EIO");
+			CHECK(g1->tid_count == DIJUN_RTG_GRP_THREAD_CAP - 1U &&
+			      !dijun_vip_group_contains_tid(g1, 8300) &&
+			      !dijun_vip_group_contains_tid(g1, 8399) &&
+			      dijun_vip_find_slot_idx(st, 8300, false, &ops) < 0 &&
+			      dijun_vip_find_slot_idx(st, 8399, false, &ops) < 0 &&
+			      vip_mock_is_boosted(&mc, 8300) == 0 &&
+			      vip_mock_is_boosted(&mc, 8399) == 0,
+			      "P2-03: double-fault eviction commits victim removal to match unboosted kernel truth");
+			mc.fail_tid = 0;
+			mc.fail_tid2 = 0;
+			mc.fail_tid2_on_boost_only = 0;
+
+			/* Re-fill slot 16 with 8300 so grp1 is full again for batch eviction test */
+			gd.tids[0] = 8300;
+			CHECK(dijun_vip_bridge_handle_rtg_grp(st, &gd, &root_c, &ops) == 0 &&
+			      g1->tid_count == DIJUN_RTG_GRP_THREAD_CAP,
+			      "P2-03: refill grp1 to full capacity 16");
+		}
+
+		/* 6j. Batch ADD_RTG_THREAD partial failure on full group with grp_type=0->3 change:
+		 *     MUST restore prev_grp_type=0, exact original member slot order, and exact
+		 *     effective == committed priority (vip=3, not temp grp_type=3 vip=5) for EVERY member */
+		{
+			struct dijun_rtg_group_entry *g1 = dijun_vip_find_rtg_group(st, gid1);
+			int orig_tids[DIJUN_RTG_GRP_THREAD_CAP];
+			int victim0 = g1->tids[0];
+			unsigned int m;
+			bool order_ok = true;
+			bool prios_ok = true;
+
+			memcpy(orig_tids, g1->tids, sizeof(orig_tids));
+			CHECK(g1->grp_type == 0,
+			      "P2-03 R3: pre-check grp1 starts at grp_type=0 (vip=3)");
+
+			mc.fail_tid = 8402;
+			mc.fail_tid_rc = -EIO;
+			mc.observe_grp = g1;
+			memcpy(mc.observe_orig_tids, orig_tids, sizeof(orig_tids));
+			mc.observe_orig_count = DIJUN_RTG_GRP_THREAD_CAP;
+			mc.observe_expect_grp_type = 0;
+			mc.observe_expect_vip_prio = 3;
+			mc.observe_trigger_fail_tid = 8402;
+			mc.observe_expect_unbind_tid = 8401;
+			mc.observe_fail_seen = false;
+			mc.observe_unbind_seen = false;
+			mc.observe_unbind_grp_type = -1;
+			mc.observe_total_calls = 0;
+			mc.observe_restore_calls = 0;
+			mc.observe_first_restore_tid = 0;
+			mc.observe_first_restore_grp_type = -1;
+			mc.observe_first_restore_vip_prio = -1;
+			mc.observe_first_restore_order_exact = false;
+			mc.observe_first_restore_after_unbind = false;
+			mc.observe_all_restore_order_exact = true;
+			mc.observe_all_restore_grp_type_ok = true;
+			mc.observe_all_restore_vip_prio_ok = true;
+			memset(mc.observe_restore_tids, 0, sizeof(mc.observe_restore_tids));
+			memset(&gd, 0, sizeof(gd));
+			gd.rtg_cmd = DIJUN_CMD_ADD_RTG_THREAD;
+			gd.grp_id = gid1;
+			gd.grp_type = 3; /* temporary 0 -> 3 elevation (vip 3 -> 5) */
+			gd.tid_num = 2;
+			gd.tids[0] = 8401;
+			gd.tids[1] = 8402;
+			CHECK(dijun_vip_bridge_handle_rtg_grp(st, &gd, &root_c, &ops) == -EIO,
+			      "P2-03: batch ADD partial failure propagates -EIO instead of returning 0");
+			CHECK(mc.observe_fail_seen &&
+			      mc.observe_unbind_seen &&
+			      mc.observe_unbind_grp_type == 0 &&
+			      mc.observe_total_calls == 7 &&
+			      mc.observe_restore_calls == 2 &&
+			      mc.observe_first_restore_tid == victim0 &&
+			      mc.observe_first_restore_grp_type == 0 &&
+			      mc.observe_first_restore_vip_prio == 3 &&
+			      mc.observe_first_restore_order_exact &&
+			      mc.observe_first_restore_after_unbind &&
+			      mc.observe_all_restore_order_exact &&
+			      mc.observe_all_restore_grp_type_ok &&
+			      mc.observe_all_restore_vip_prio_ok &&
+			      mc.observe_restore_tids[0] == victim0 &&
+			      mc.observe_restore_tids[1] == orig_tids[1],
+			      "P2-03 R5: from the very first dijun_vip_push_slot_sched() restore after 8402 failure (zero blind spots), grp_type=0, vip_prio=3 (not 5), and all 16 slots match exact pre-failure order");
+			mc.observe_grp = NULL;
+			mc.observe_trigger_fail_tid = 0;
+			mc.observe_expect_unbind_tid = 0;
+			for (m = 0U; m < DIJUN_RTG_GRP_THREAD_CAP; m++) {
+				int mtid = g1->tids[m];
+				int sidx = dijun_vip_find_slot_idx(st, mtid, false, &ops);
+				struct dijun_vip_sched_req eff;
+
+				if (mtid != orig_tids[m])
+					order_ok = false;
+				if (sidx < 0) {
+					prios_ok = false;
+					continue;
+				}
+				dijun_vip_compute_effective_req(st, &st->slots[sidx], &eff);
+				if (eff.vip_prio != 3 ||
+				    st->slots[sidx].vip_prio != eff.vip_prio ||
+				    vip_mock_vip_prio(&mc, mtid) != eff.vip_prio ||
+				    st->slots[sidx].nice != eff.nice ||
+				    vip_mock_nice(&mc, mtid) != eff.nice ||
+				    st->slots[sidx].uclamp_min != eff.uclamp_min ||
+				    vip_mock_uclamp_min(&mc, mtid) != eff.uclamp_min ||
+				    vip_mock_is_boosted(&mc, mtid) != 1)
+					prios_ok = false;
+			}
+			CHECK(g1->grp_type == 0 &&
+			      g1->tid_count == DIJUN_RTG_GRP_THREAD_CAP &&
+			      order_ok && prios_ok &&
+			      dijun_vip_group_contains_tid(g1, victim0) &&
+			      !dijun_vip_group_contains_tid(g1, 8401) &&
+			      !dijun_vip_group_contains_tid(g1, 8402) &&
+			      dijun_vip_find_slot_idx(st, 8401, false, &ops) < 0 &&
+			      dijun_vip_find_slot_idx(st, victim0, false, &ops) >= 0 &&
+			      vip_mock_is_boosted(&mc, victim0) == 1 &&
+			      vip_mock_vip_prio(&mc, victim0) == 3 &&
+			      vip_mock_is_boosted(&mc, 8401) == 0 &&
+			      vip_mock_vip_prio(&mc, 8401) == 0,
+			      "P2-03 R3: batch ADD rollback restores grp_type=0, exact member slot order, and committed==effective vip=3 for all 16 members");
+			mc.fail_tid = 0;
+
+			/* 6j-bis. Double-fault batch ADD rollback (8401 unbind fails) with grp_type=0->3:
+			 *         must restore grp_type=0, keep 8401 & innocent_b at vip=3 without evicting innocent member */
+			{
+				int victim_a = g1->tids[0];
+				int innocent_b = g1->tids[1];
+
+				mc.fail_tid = 8402;
+				mc.fail_tid_rc = -EIO;
+				mc.fail_tid2 = 8401;
+				mc.fail_tid2_rc = -EIO;
+				mc.fail_tid2_on_reset_only = 1;
+				CHECK(dijun_vip_bridge_handle_rtg_grp(st, &gd, &root_c, &ops) == -EIO,
+				      "P2-03: double-fault batch ADD rollback propagates -EIO");
+				CHECK(g1->grp_type == 0 &&
+				      g1->tid_count == DIJUN_RTG_GRP_THREAD_CAP &&
+				      dijun_vip_group_contains_tid(g1, innocent_b) &&
+				      dijun_vip_group_contains_tid(g1, 8401) &&
+				      !dijun_vip_group_contains_tid(g1, victim_a) &&
+				      vip_mock_is_boosted(&mc, innocent_b) == 1 &&
+				      vip_mock_vip_prio(&mc, innocent_b) == 3 &&
+				      vip_mock_is_boosted(&mc, 8401) == 1 &&
+				      vip_mock_vip_prio(&mc, 8401) == 3 &&
+				      vip_mock_is_boosted(&mc, victim_a) == 0 &&
+				      vip_mock_vip_prio(&mc, victim_a) == 0,
+				      "P2-03 R3: double-fault batch rollback restores grp_type=0 and aligns surviving members to vip=3 without evicting innocent member");
+				mc.fail_tid = 0;
+				mc.fail_tid2 = 0;
+				mc.fail_tid2_on_reset_only = 0;
+
+				/* Clean up 8401 and restore victim_a */
+				memset(&gd, 0, sizeof(gd));
+				gd.rtg_cmd = DIJUN_CMD_REMOVE_RTG_THREAD;
+				gd.grp_id = gid1;
+				gd.tid_num = 1;
+				gd.tids[0] = 8401;
+				CHECK(dijun_vip_bridge_handle_rtg_grp(st, &gd, &root_c, &ops) == 0,
+				      "P2-03: remove 8401 after double-fault test");
+				gd.rtg_cmd = DIJUN_CMD_ADD_RTG_THREAD;
+				gd.tids[0] = victim_a;
+				CHECK(dijun_vip_bridge_handle_rtg_grp(st, &gd, &root_c, &ops) == 0 &&
+				      g1->tid_count == DIJUN_RTG_GRP_THREAD_CAP,
+				      "P2-03: restore victim_a after double-fault test");
+			}
+
+			/* 6j-ter. Double-fault batch ADD rollback (victim restore fails after pre-order):
+			 *         must remove failed victim from grp->tids so SW strictly matches kernel */
+			{
+				int victim_c = g1->tids[0];
+				int victim_d = g1->tids[1];
+
+				mc.fail_tid = 8402;
+				mc.fail_tid_rc = -EIO;
+				mc.fail_tid2 = victim_c;
+				mc.fail_tid2_rc = -EIO;
+				mc.fail_tid2_on_boost_only = 1;
+				memset(&gd, 0, sizeof(gd));
+				gd.rtg_cmd = DIJUN_CMD_ADD_RTG_THREAD;
+				gd.grp_id = gid1;
+				gd.grp_type = 3;
+				gd.tid_num = 2;
+				gd.tids[0] = 8401;
+				gd.tids[1] = 8402;
+				CHECK(dijun_vip_bridge_handle_rtg_grp(st, &gd, &root_c, &ops) == -EIO,
+				      "P2-03 R4: double-fault victim restore propagates -EIO");
+				CHECK(g1->grp_type == 0 &&
+				      g1->tid_count == DIJUN_RTG_GRP_THREAD_CAP - 1U &&
+				      !dijun_vip_group_contains_tid(g1, victim_c) &&
+				      !dijun_vip_group_contains_tid(g1, 8401) &&
+				      dijun_vip_group_contains_tid(g1, victim_d) &&
+				      dijun_vip_find_slot_idx(st, victim_c, false, &ops) < 0 &&
+				      vip_mock_is_boosted(&mc, victim_c) == 0 &&
+				      vip_mock_vip_prio(&mc, victim_d) == 3,
+				      "P2-03 R4: failed victim restore drops ghost tid from grp->tids and reconciles survivors to vip=3");
+				mc.fail_tid = 0;
+				mc.fail_tid2 = 0;
+				mc.fail_tid2_on_boost_only = 0;
+
+				memset(&gd, 0, sizeof(gd));
+				gd.rtg_cmd = DIJUN_CMD_ADD_RTG_THREAD;
+				gd.grp_id = gid1;
+				gd.tid_num = 1;
+				gd.tids[0] = victim_c;
+				CHECK(dijun_vip_bridge_handle_rtg_grp(st, &gd, &root_c, &ops) == 0 &&
+				      g1->tid_count == DIJUN_RTG_GRP_THREAD_CAP,
+				      "P2-03 R4: restore victim_c after double-fault victim test");
+			}
+
+			/* 6j-quater. Double-fault on deferred failing-step victim (victim_d restore fails):
+			 *            must drop ghost victim_d from grp->tids while restoring victim_c at vip=3 */
+			{
+				int victim_c = g1->tids[0];
+				int victim_d = g1->tids[1];
+
+				mc.fail_tid = 8402;
+				mc.fail_tid_rc = -EIO;
+				mc.fail_tid2 = victim_d;
+				mc.fail_tid2_rc = -EIO;
+				mc.fail_tid2_on_boost_only = 1;
+				memset(&gd, 0, sizeof(gd));
+				gd.rtg_cmd = DIJUN_CMD_ADD_RTG_THREAD;
+				gd.grp_id = gid1;
+				gd.grp_type = 3;
+				gd.tid_num = 2;
+				gd.tids[0] = 8401;
+				gd.tids[1] = 8402;
+				CHECK(dijun_vip_bridge_handle_rtg_grp(st, &gd, &root_c, &ops) == -EIO,
+				      "P2-03 R5: double-fault deferred victim restore propagates -EIO");
+				CHECK(g1->grp_type == 0 &&
+				      g1->tid_count == DIJUN_RTG_GRP_THREAD_CAP - 1U &&
+				      dijun_vip_group_contains_tid(g1, victim_c) &&
+				      !dijun_vip_group_contains_tid(g1, victim_d) &&
+				      !dijun_vip_group_contains_tid(g1, 8401) &&
+				      dijun_vip_find_slot_idx(st, victim_d, false, &ops) < 0 &&
+				      vip_mock_is_boosted(&mc, victim_d) == 0 &&
+				      vip_mock_vip_prio(&mc, victim_c) == 3,
+				      "P2-03 R5: failed deferred victim restore drops ghost victim_d and keeps victim_c at vip=3");
+				mc.fail_tid = 0;
+				mc.fail_tid2 = 0;
+				mc.fail_tid2_on_boost_only = 0;
+
+				memset(&gd, 0, sizeof(gd));
+				gd.rtg_cmd = DIJUN_CMD_ADD_RTG_THREAD;
+				gd.grp_id = gid1;
+				gd.tid_num = 1;
+				gd.tids[0] = victim_d;
+				CHECK(dijun_vip_bridge_handle_rtg_grp(st, &gd, &root_c, &ops) == 0 &&
+				      g1->tid_count == DIJUN_RTG_GRP_THREAD_CAP,
+				      "P2-03 R5: restore victim_d after deferred double-fault test");
+			}
+		}
+
+		/* 6k. Batch CREATE_RTG_GRP partial failure (tid0 ok, tid1 -EIO) rolls back tid0 AND group */
+		{
+			grps_before = st->active_rtg_groups;
+			active_before = st->active_count;
+			mc.fail_tid = 8502;
+			mc.fail_tid_rc = -EIO;
+			memset(&gd, 0, sizeof(gd));
+			gd.rtg_cmd = DIJUN_CMD_CREATE_RTG_GRP;
+			gd.tid_num = 2;
+			gd.tids[0] = 8501;
+			gd.tids[1] = 8502;
+			CHECK(dijun_vip_bridge_handle_rtg_grp(st, &gd, &root_c, &ops) == -EIO,
+			      "P2-03: batch CREATE partial failure propagates -EIO");
+			CHECK(st->active_rtg_groups == grps_before &&
+			      st->active_count == active_before &&
+			      dijun_vip_find_slot_idx(st, 8501, false, &ops) < 0 &&
+			      vip_mock_is_boosted(&mc, 8501) == 0,
+			      "P2-03: batch CREATE rollback unbinds 8501 and destroys empty group");
+			mc.fail_tid = 0;
+		}
+
+		/* 6l. Batch REMOVE_RTG_THREAD & DESTROY_RTG_GRP partial failure maintain SW == kernel */
+		{
+			struct dijun_rtg_group_entry *g2 = dijun_vip_find_rtg_group(st, gid2);
+
+			memset(&gd, 0, sizeof(gd));
+			gd.rtg_cmd = DIJUN_CMD_ADD_RTG_THREAD;
+			gd.grp_id = gid2;
+			gd.tid_num = 2;
+			gd.tids[0] = 8601;
+			gd.tids[1] = 8602;
+			CHECK(dijun_vip_bridge_handle_rtg_grp(st, &gd, &root_c, &ops) == 0 &&
+			      g2->tid_count == 2U,
+			      "P2-03: add two members to grp2");
+
+			mc.fail_tid = 8602;
+			mc.fail_tid_rc = -EIO;
+			gd.rtg_cmd = DIJUN_CMD_REMOVE_RTG_THREAD;
+			CHECK(dijun_vip_bridge_handle_rtg_grp(st, &gd, &root_c, &ops) == -EIO,
+			      "P2-03: batch REMOVE partial failure returns -EIO");
+			CHECK(g2->tid_count == 2U &&
+			      dijun_vip_group_contains_tid(g2, 8601) &&
+			      dijun_vip_group_contains_tid(g2, 8602) &&
+			      vip_mock_is_boosted(&mc, 8601) == 1 &&
+			      vip_mock_is_boosted(&mc, 8602) == 1,
+			      "P2-03: batch REMOVE rollback restores 8601 into grp2 and kernel");
+
+			/* DESTROY_RTG_GRP failing on 8602 removes 8601 cleanly, retains 8602 + grp2 */
+			memset(&gd, 0, sizeof(gd));
+			gd.rtg_cmd = DIJUN_CMD_DESTROY_RTG_GRP;
+			gd.grp_id = gid2;
+			CHECK(dijun_vip_bridge_handle_rtg_grp(st, &gd, &root_c, &ops) == -EIO,
+			      "P2-03: DESTROY_RTG_GRP partial failure propagates -EIO");
+			CHECK(dijun_vip_find_rtg_group(st, gid2) != NULL &&
+			      g2->tid_count == 1U &&
+			      !dijun_vip_group_contains_tid(g2, 8601) &&
+			      dijun_vip_group_contains_tid(g2, 8602) &&
+			      vip_mock_is_boosted(&mc, 8601) == 0 &&
+			      vip_mock_is_boosted(&mc, 8602) == 1,
+			      "P2-03: failed DESTROY retains grp2 and 8602 matching kernel truth");
+
+			/* Clear error and finish destroy cleanly */
+			mc.fail_tid = 0;
+			CHECK(dijun_vip_bridge_handle_rtg_grp(st, &gd, &root_c, &ops) == 0 &&
+			      dijun_vip_find_rtg_group(st, gid2) == NULL &&
+			      dijun_vip_find_slot_idx(st, 8602, false, &ops) < 0 &&
+			      vip_mock_is_boosted(&mc, 8602) == 0,
+			      "P2-03: retry DESTROY succeeds cleanly");
+		}
+	}
+
 	free(st);
 }
 
@@ -1251,6 +2402,7 @@ int main(void)
 	int fd_after;
 
 	test_xpm_codesign();
+	test_xpm_step2_prod_policy();
 	test_vip_bridge();
 	test_net_mem_qos();
 	test_sec_dlp_and_syscompat();

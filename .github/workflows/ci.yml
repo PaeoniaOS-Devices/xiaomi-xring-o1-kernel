@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   hygiene:
-    uses: UniOHOS/.github/.github/workflows/reusable-hygiene-gate.yml@main
+    uses: PaeoniaOS/.github/.github/workflows/reusable-hygiene-gate.yml@main
 
   audit:
     runs-on: ubuntu-latest
@@ -25,10 +25,10 @@ jobs:
           repository: Hi-Jiajun/xiaomi-dijun-devicetree
           ref: main
           path: .devicetree
-      - name: Checkout UniOHOS/gki-sdk (single-source GKI verification tools)
+      - name: Checkout PaeoniaOS/gki-sdk (single-source GKI verification tools)
         uses: actions/checkout@v7
         with:
-          repository: UniOHOS/gki-sdk
+          repository: PaeoniaOS/gki-sdk
           ref: main
           path: .gki-sdk
       - name: Install Device Tree Compiler (dtc)
