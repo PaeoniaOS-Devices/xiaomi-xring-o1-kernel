@@ -652,6 +652,17 @@ dijun_apply_required_kconfigs() {
                 req_sym=${req_sym%=n}
                 "$src_dir/scripts/config" --file "$cfg" --disable "$req_sym"
                 ;;
+            CONFIG_*=[0-9]*)
+                req_sym=${req_kv#CONFIG_}
+                req_val=${req_kv#*=}
+                req_sym=${req_sym%=*}
+                if [[ "$req_val" =~ ^[0-9]+$ ]]; then
+                    "$src_dir/scripts/config" --file "$cfg" --set-val "$req_sym" "$req_val"
+                else
+                    echo "错误: REQUIRED_KCONFIGS 包含非法数值配置: ${req_kv}" >&2
+                    return 2
+                fi
+                ;;
         esac
     done
 }
@@ -668,13 +679,32 @@ dijun_verify_required_kconfigs() {
         case "$req_kv" in
             CONFIG_*=n)
                 req_sym=${req_kv%=n}
-                if ! grep -q "^# ${req_sym} is not set\$" "$cfg"; then
+                if grep -Eq "^${req_sym}=" "$cfg"; then
+                    echo "错误: 基线 '${bl_label}' 必禁内核配置被意外启用: ${req_kv}" >&2
+                    return 1
+                fi
+                if ! grep -Fqx "# ${req_sym} is not set" "$cfg"; then
                     echo "错误: 基线 '${bl_label}' 必禁内核配置未生效: ${req_kv}" >&2
                     return 1
                 fi
                 ;;
+            CONFIG_*=*)
+                req_sym=${req_kv%%=*}
+                if ! grep -Fqx "${req_kv}" "$cfg"; then
+                    echo "错误: 基线 '${bl_label}' 必选内核配置未生效: ${req_kv}" >&2
+                    return 1
+                fi
+                if grep -Fqx "# ${req_sym} is not set" "$cfg"; then
+                    echo "错误: 基线 '${bl_label}' 必选内核配置存在冲突禁用行: ${req_kv}" >&2
+                    return 1
+                fi
+                if grep -E "^${req_sym}=" "$cfg" | grep -Fqxv "${req_kv}"; then
+                    echo "错误: 基线 '${bl_label}' 必选内核配置存在冲突重复定义: ${req_kv}" >&2
+                    return 1
+                fi
+                ;;
             *)
-                if ! grep -q "^${req_kv}\$" "$cfg"; then
+                if ! grep -Fqx "${req_kv}" "$cfg"; then
                     echo "错误: 基线 '${bl_label}' 必选内核配置未生效: ${req_kv}" >&2
                     return 1
                 fi

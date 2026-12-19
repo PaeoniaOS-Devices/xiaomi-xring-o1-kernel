@@ -14,6 +14,7 @@
 #     [--profile stock-abi|os4-ultra|hmos-opt4] \
 #     [--baseline os4.0.5.0|os4.0.4.0|os4.0.0.19|6.18-lts-hmos|<env路径>] \
 #     [--baseline-env <file>] [--expected-release <uts>] [--pahole <path>] \
+#     [--whitelist <file>] [--extra-whitelist <file>]... \
 #     [--apply-patches] [--lto] [--frozen-symvers <Module.symvers>] \
 #     [--localversion -4k] [--strict-toolchain] [--allow-version-mismatch] \
 #     [--sign <module.ko>]... [--gate-modules <dir>]... [--jobs 16]
@@ -23,7 +24,7 @@ export PYTHONDONTWRITEBYTECODE=1
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 if [ -z "${GKI_SDK_TOOLS:-}" ]; then
-    for _cand in "$ROOT/.gki-sdk/gki_porting_sdk/tools" "$ROOT/../../UniOHOS/gki-sdk/gki_porting_sdk/tools" "$ROOT/../gki-sdk/gki_porting_sdk/tools"; do
+    for _cand in "$ROOT/.gki-sdk/gki_porting_sdk/tools" "$ROOT/../../PaeoniaOS/gki-sdk/gki_porting_sdk/tools" "$ROOT/../gki-sdk/gki_porting_sdk/tools"; do
         if [ -f "$_cand/mkdtboimg.py" ]; then GKI_SDK_TOOLS="$_cand"; break; fi
     done
 fi
@@ -38,6 +39,7 @@ BASELINE="${BASELINE:-os4.0.5.0}"
 BASELINE_ENV=""
 CONFIG=""
 WHITELIST=""
+EXTRA_WHITELISTS=()
 LOCALVER="-4k"
 LOCALVER_SET=0
 EXPECTED_UTS=""
@@ -64,6 +66,7 @@ while [ $# -gt 0 ]; do
         --baseline-env) BASELINE_ENV=${2:?}; shift 2;;
         --config) CONFIG=${2:?}; shift 2;;
         --whitelist) WHITELIST=${2:?}; shift 2;;
+        --extra-whitelist) EXTRA_WHITELISTS+=("${2:?}"); shift 2;;
         --localversion) LOCALVER=${2:?}; LOCALVER_SET=1; shift 2;;
         --expected-release) EXPECTED_UTS=${2:?}; shift 2;;
         --pahole) PAHOLE_BIN=${2:?}; PAHOLE_EXPLICIT=1; shift 2;;
@@ -208,6 +211,17 @@ esac
 [ -r "$CONFIG" ] || { echo "配置不存在: $CONFIG" >&2; exit 2; }
 [ -r "$WHITELIST" ] || { echo "白名单不存在: $WHITELIST" >&2; exit 2; }
 WHITELIST=$(readlink -f "$WHITELIST")
+RESOLVED_EXTRA_WHITELISTS=()
+if [ "${#EXTRA_WHITELISTS[@]}" -gt 0 ]; then
+    for xwl in "${EXTRA_WHITELISTS[@]}"; do
+        xwl_p=$(dijun_resolve_repo_path "$ROOT" "$xwl")
+        [ -f "$xwl_p" ] && [ -r "$xwl_p" ] && [ -s "$xwl_p" ] || {
+            echo "可选增量白名单不存在或为空: $xwl ($xwl_p)" >&2
+            exit 2
+        }
+        RESOLVED_EXTRA_WHITELISTS+=("$(readlink -f "$xwl_p")")
+    done
+fi
 
 CLANG_VER_LINE=$("$CLANG_BIN/clang" --version 2>/dev/null | head -n 1 || true)
 RUSTC_VER_LINE=$("$RUSTC" --version 2>/dev/null | head -n 1 || true)
@@ -270,10 +284,42 @@ for frag in "${FRAGMENTS[@]}"; do
     cat "$frag" >> "$OUT/.config"
 done
 
+EFFECTIVE_WHITELIST="$WHITELIST"
+if [ "${#RESOLVED_EXTRA_WHITELISTS[@]}" -gt 0 ]; then
+    MERGED_WL="$OUT/.ksym-whitelist.merged"
+    python3 -B - "$WHITELIST" "$MERGED_WL" "${RESOLVED_EXTRA_WHITELISTS[@]}" <<'PY'
+import re
+import sys
+
+base_path, out_path = sys.argv[1], sys.argv[2]
+extras = sys.argv[3:]
+rx_sym = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+syms = set()
+base_cnt = 0
+for idx, p in enumerate([base_path] + extras):
+    with open(p, encoding="utf-8") as f:
+        for lineno, raw in enumerate(f, 1):
+            ln = raw.strip()
+            if not ln or ln.startswith("#"):
+                continue
+            if not rx_sym.match(ln):
+                raise SystemExit(f"非法符号名 {p}:{lineno}: {ln!r}")
+            syms.add(ln)
+    if idx == 0:
+        base_cnt = len(syms)
+ordered = sorted(syms)
+with open(out_path, "w", encoding="utf-8") as f:
+    for s in ordered:
+        f.write(s + "\n")
+print(f"== 合并可选增量白名单: base={base_cnt} -> merged={len(ordered)} (+{len(ordered) - base_cnt}) -> {out_path}")
+PY
+    EFFECTIVE_WHITELIST=$(readlink -f "$MERGED_WL")
+fi
+
 "$SOURCE/scripts/config" --file "$OUT/.config" \
     --set-str LOCALVERSION "$LOCALVER" \
     --disable LOCALVERSION_AUTO \
-    --set-str UNUSED_KSYMS_WHITELIST "$WHITELIST"
+    --set-str UNUSED_KSYMS_WHITELIST "$EFFECTIVE_WHITELIST"
 
 if [ -n "$CUSTOM_CMDLINE" ]; then
     "$SOURCE/scripts/config" --file "$OUT/.config" --set-str CMDLINE "$CUSTOM_CMDLINE"

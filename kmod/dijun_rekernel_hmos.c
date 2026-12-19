@@ -40,6 +40,7 @@
 #include <trace/hooks/signal.h>
 
 #include "dijun_rekernel_hmos.h"
+#include "dijun_kstate_nl30.h"
 
 static bool enable_radar = true;
 module_param(enable_radar, bool, 0644);
@@ -70,6 +71,12 @@ static u64 g_dev_reads;
 static bool g_hook_registered;
 static bool g_sig_hook_registered;
 static struct proc_dir_entry *g_rk_proc;
+
+/* HarmonyOS SUSPEND_MANAGER (SA 1910) Netlink protocol 30 (kstate) */
+static DEFINE_SPINLOCK(g_kstate_lock);
+static struct dijun_kstate_state g_kstate;
+static struct sock *g_kstate_nl_sock;
+static struct proc_dir_entry *g_kstate_proc;
 
 static inline bool dijun_task_is_frozen_safe(struct task_struct *p)
 {
@@ -303,6 +310,164 @@ static void dijun_rekernel_nl_recv(struct sk_buff *skb)
 	if (portid != 0U)
 		WRITE_ONCE(g_nl_client_portid, portid);
 }
+
+static void dijun_kstate_send_validate_ack(struct sock *ksk, u32 portid)
+{
+	struct sk_buff *reply;
+	struct nlmsghdr *nlh;
+	struct dijun_ksmsg_hdr ack;
+	unsigned long flags;
+	int rc;
+
+	if (!ksk || portid == 0U)
+		return;
+
+	reply = nlmsg_new(sizeof(ack), GFP_KERNEL);
+	if (!reply) {
+		spin_lock_irqsave(&g_kstate_lock, flags);
+		g_kstate.validate_ack_err++;
+		spin_unlock_irqrestore(&g_kstate_lock, flags);
+		return;
+	}
+	nlh = nlmsg_put(reply, 0, 0, NLMSG_DONE, sizeof(ack), 0);
+	if (!nlh) {
+		kfree_skb(reply);
+		spin_lock_irqsave(&g_kstate_lock, flags);
+		g_kstate.validate_ack_err++;
+		spin_unlock_irqrestore(&g_kstate_lock, flags);
+		return;
+	}
+	ack.tag = DIJUN_KSMSG_TAG_VALIDATE;
+	ack.src = 0;
+	ack.dst = 0;
+	ack.length = 0;
+	memcpy(nlmsg_data(nlh), &ack, sizeof(ack));
+
+	rc = netlink_unicast(ksk, reply, portid, MSG_DONTWAIT);
+	spin_lock_irqsave(&g_kstate_lock, flags);
+	if (rc >= 0) {
+		g_kstate.validate_ack_tx++;
+	} else {
+		g_kstate.validate_ack_err++;
+		if (rc == -ECONNREFUSED && g_kstate.client_portid == portid) {
+			g_kstate.client_portid = 0U;
+			g_kstate.connected = false;
+		}
+	}
+	spin_unlock_irqrestore(&g_kstate_lock, flags);
+}
+
+static void dijun_kstate_nl_recv(struct sk_buff *skb)
+{
+	struct nlmsghdr *nlh;
+	struct dijun_ksmsg_hdr hdr;
+	const u8 *payload = NULL;
+	u32 data_len = 0U;
+	u32 portid;
+	u32 sender_uid;
+	bool send_ack = false;
+	unsigned long flags;
+	int rc;
+
+	if (!skb)
+		return;
+
+	sender_uid = from_kuid_munged(&init_user_ns, current_euid());
+	if (!dijun_kstate_sender_allowed(sender_uid, false) &&
+	    !dijun_kstate_sender_allowed(sender_uid, netlink_capable(skb, CAP_SYS_ADMIN))) {
+		spin_lock_irqsave(&g_kstate_lock, flags);
+		g_kstate.auth_rejected++;
+		spin_unlock_irqrestore(&g_kstate_lock, flags);
+		return;
+	}
+
+	if (skb->len < NLMSG_HDRLEN + sizeof(hdr) ||
+	    skb_headlen(skb) < NLMSG_HDRLEN + sizeof(hdr)) {
+		spin_lock_irqsave(&g_kstate_lock, flags);
+		g_kstate.malformed_rx++;
+		spin_unlock_irqrestore(&g_kstate_lock, flags);
+		return;
+	}
+
+	nlh = nlmsg_hdr(skb);
+	memcpy(&hdr, nlmsg_data(nlh), sizeof(hdr));
+	rc = dijun_kstate_validate_frame(skb_headlen(skb), nlh->nlmsg_len, &hdr, &data_len);
+	if (rc != 0) {
+		spin_lock_irqsave(&g_kstate_lock, flags);
+		g_kstate.malformed_rx++;
+		spin_unlock_irqrestore(&g_kstate_lock, flags);
+		return;
+	}
+
+	if (data_len > 0U)
+		payload = (const u8 *)nlmsg_data(nlh) + sizeof(hdr);
+	portid = NETLINK_CB(skb).portid;
+
+	spin_lock_irqsave(&g_kstate_lock, flags);
+	(void)dijun_kstate_handle_msg(&g_kstate, portid, &hdr, payload, data_len, &send_ack);
+	spin_unlock_irqrestore(&g_kstate_lock, flags);
+
+	if (send_ack)
+		dijun_kstate_send_validate_ack(skb->sk ? skb->sk : READ_ONCE(g_kstate_nl_sock), portid);
+}
+
+static int dijun_kstate_proc_show(struct seq_file *m, void *v)
+{
+	struct dijun_kstate_state snap;
+	unsigned long flags;
+
+	(void)v;
+	spin_lock_irqsave(&g_kstate_lock, flags);
+	snap = g_kstate;
+	spin_unlock_irqrestore(&g_kstate_lock, flags);
+
+	seq_printf(m,
+		   "proto=%d\n"
+		   "sock_active=%d\n"
+		   "connected=%d\n"
+		   "client_portid=%u\n"
+		   "event_mask=0x%08x\n"
+		   "validate_rx=%llu\n"
+		   "validate_ack_tx=%llu\n"
+		   "validate_ack_err=%llu\n"
+		   "mask_rx=%llu\n"
+		   "cmd_rx=%llu\n"
+		   "unknown_tag_rx=%llu\n"
+		   "auth_rejected=%llu\n"
+		   "malformed_rx=%llu\n"
+		   "last_cmd_type=%u\n"
+		   "last_cmd_val=%u\n"
+		   "last_cmd_text=%s\n",
+		   DIJUN_KSTATE_NETLINK_PROTO,
+		   READ_ONCE(g_kstate_nl_sock) ? 1 : 0,
+		   snap.connected ? 1 : 0,
+		   snap.client_portid,
+		   snap.event_mask,
+		   (unsigned long long)snap.validate_rx,
+		   (unsigned long long)snap.validate_ack_tx,
+		   (unsigned long long)snap.validate_ack_err,
+		   (unsigned long long)snap.mask_rx,
+		   (unsigned long long)snap.cmd_rx,
+		   (unsigned long long)snap.unknown_tag_rx,
+		   (unsigned long long)snap.auth_rejected,
+		   (unsigned long long)snap.malformed_rx,
+		   (unsigned int)snap.last_cmd_type,
+		   (unsigned int)snap.last_cmd_val,
+		   snap.last_cmd_text);
+	return 0;
+}
+
+static int dijun_kstate_proc_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, dijun_kstate_proc_show, pde_data(inode));
+}
+
+static const struct proc_ops g_kstate_proc_ops = {
+	.proc_open    = dijun_kstate_proc_open,
+	.proc_read    = seq_read,
+	.proc_lseek   = seq_lseek,
+	.proc_release = single_release,
+};
 
 static bool dijun_rk_dev_pending(void)
 {
@@ -606,14 +771,26 @@ static int __init dijun_rekernel_hmos_init(void)
 	struct netlink_kernel_cfg cfg = {
 		.input = dijun_rekernel_nl_recv,
 	};
+	struct netlink_kernel_cfg kstate_cfg = {
+		.input = dijun_kstate_nl_recv,
+	};
 	int unit;
 	int rc;
 
 	dijun_rekernel_core_init(&g_rk_core);
 	dijun_rekernel_core_init(&g_dev_core);
+	dijun_kstate_state_init(&g_kstate);
 	INIT_WORK(&g_nl_work, dijun_rekernel_work_fn);
 
+	/* Reserve Netlink unit 30 exclusively for HarmonyOS SUSPEND_MANAGER (kstate) */
+	g_kstate_nl_sock = netlink_kernel_create(&init_net, DIJUN_KSTATE_NETLINK_PROTO, &kstate_cfg);
+	if (!g_kstate_nl_sock)
+		pr_warn("dijun_rekernel_hmos: Netlink proto %d (kstate) unavailable\n",
+			DIJUN_KSTATE_NETLINK_PROTO);
+
 	for (unit = DIJUN_REKERNEL_MIN_UNIT; unit <= DIJUN_REKERNEL_MAX_UNIT; unit++) {
+		if (unit == DIJUN_KSTATE_NETLINK_PROTO)
+			continue;
 		g_nl_sock = netlink_kernel_create(&init_net, unit, &cfg);
 		if (g_nl_sock) {
 			g_nl_unit = unit;
@@ -630,6 +807,10 @@ static int __init dijun_rekernel_hmos_init(void)
 			g_nl_sock = NULL;
 			g_nl_unit = -1;
 		}
+		if (g_kstate_nl_sock) {
+			netlink_kernel_release(g_kstate_nl_sock);
+			g_kstate_nl_sock = NULL;
+		}
 		return rc;
 	}
 
@@ -643,8 +824,10 @@ static int __init dijun_rekernel_hmos_init(void)
 	if (register_trace_android_vh_do_send_sig_info(dijun_rekernel_sig_vh, NULL) == 0)
 		g_sig_hook_registered = true;
 	g_rk_proc = proc_create("dijun_rekernel_hmos", 0444, NULL, &g_rk_proc_ops);
-	pr_info("dijun_rekernel_hmos: loaded (nl_unit=%d hook=%d sig_hook=%d cooldown_ms=%u)\n",
-		g_nl_unit, g_hook_registered ? 1 : 0, g_sig_hook_registered ? 1 : 0, cooldown_ms);
+	g_kstate_proc = proc_create("dijun_kstate_nl30", 0444, NULL, &g_kstate_proc_ops);
+	pr_info("dijun_rekernel_hmos: loaded (nl_unit=%d kstate_nl30=%d hook=%d sig_hook=%d cooldown_ms=%u)\n",
+		g_nl_unit, g_kstate_nl_sock ? 1 : 0, g_hook_registered ? 1 : 0,
+		g_sig_hook_registered ? 1 : 0, cooldown_ms);
 	return 0;
 }
 
@@ -664,6 +847,10 @@ static void __exit dijun_rekernel_hmos_exit(void)
 	}
 	if (need_sync)
 		tracepoint_synchronize_unregister();
+	if (g_kstate_proc) {
+		proc_remove(g_kstate_proc);
+		g_kstate_proc = NULL;
+	}
 	if (g_rk_proc) {
 		proc_remove(g_rk_proc);
 		g_rk_proc = NULL;
@@ -675,6 +862,12 @@ static void __exit dijun_rekernel_hmos_exit(void)
 		g_nl_sock = NULL;
 		g_nl_unit = -1;
 	}
+	if (g_kstate_nl_sock) {
+		struct sock *ksk = g_kstate_nl_sock;
+
+		WRITE_ONCE(g_kstate_nl_sock, NULL);
+		netlink_kernel_release(ksk);
+	}
 	pr_info("dijun_rekernel_hmos: unloaded (emitted=%llu sync=%llu dedup=%llu)\n",
 		g_rk_core.events_emitted, g_rk_core.sync_wakeups, g_rk_core.dedup_suppressed);
 }
@@ -683,6 +876,6 @@ module_init(dijun_rekernel_hmos_init);
 module_exit(dijun_rekernel_hmos_exit);
 
 MODULE_LICENSE("GPL");
-MODULE_AUTHOR("uniohos-bsp");
+MODULE_AUTHOR("paeoniaos-bsp");
 MODULE_DESCRIPTION("HarmonyOS cgroup freezer and binder 1ms wakeup radar");
 MODULE_VERSION("1.1-opt4");

@@ -5,11 +5,11 @@ unset PAHOLE_VERSION
 
 B=${1:?private output}
 V=${2:?v338 archive}
-export RUSTC=${RUSTC:-$HOME/uniohos-toolchains/rust191p3/1.91.1.p3/bin/rustc}
+export RUSTC=${RUSTC:-$HOME/paeonia-toolchains/rust191p3/1.91.1.p3/bin/rustc}
 export HOSTRUSTC=${HOSTRUSTC:-$RUSTC}
 export RUST_LIB_SRC=${RUST_LIB_SRC:-${RUSTC%/bin/rustc}/lib/rustlib/src/rust/library}
 export BINDGEN=${BINDGEN:-/usr/bin/bindgen}
-CLANG_BIN=${CLANG_BIN:-$HOME/uniohos-toolchains/llvm/bin}
+CLANG_BIN=${CLANG_BIN:-$HOME/paeonia-toolchains/llvm/bin}
 export LIBCLANG_PATH=${LIBCLANG_PATH:-${CLANG_BIN%/bin}/lib}
 export PATH=${RUSTC%/*}:$CLANG_BIN:$PATH
 export TMPDIR=$B/tmp
@@ -40,6 +40,7 @@ cat "$V/out/ikconfig.txt" "$XPM_FRAGMENT" > "$out/.config"
 make -C "$B/src" O="$out" LOCALVERSION="$LOCALVER" "${make_extra[@]}" olddefconfig
 
 grep -qx CONFIG_DIJUN_XPM=y "$out/.config"
+grep -qx CONFIG_CRYPTO_ECDSA=y "$out/.config"
 ! grep -qx CONFIG_DIJUN_XPM_TEST=y "$out/.config" || exit 1
 grep -qx CONFIG_LTO_CLANG_THIN=y "$out/.config"
 grep -qx CONFIG_AUTOFDO_CLANG=y "$out/.config"
@@ -47,7 +48,8 @@ grep -qx CONFIG_CFI=y "$out/.config"
 grep -qx CONFIG_SECURITY_SELINUX=y "$out/.config"
 grep -qx CONFIG_HZ=250 "$out/.config"
 
-diff -u "$V/out/ikconfig.txt" <(grep -vE '^(CONFIG_DIJUN_XPM=y|# CONFIG_DIJUN_XPM_TEST is not set)$' "$out/.config")
+diff -u <(grep -vE '^# CONFIG_CRYPTO_ECDSA is not set$' "$V/out/ikconfig.txt") \
+    <(grep -vE '^(CONFIG_CRYPTO_ECDSA=y|CONFIG_DIJUN_XPM=y|# CONFIG_DIJUN_XPM_TEST is not set)$' "$out/.config")
 diff -u "$V/out/ikconfig.txt" "$out/.config" > "$B/config-thin.diff" || test $? = 1
 
 make -C "$B/src" O="$out" LOCALVERSION="$LOCALVER" "${make_extra[@]}" -j"$jobs"     KCFLAGS=-fdebug-compilation-dir=. KAFLAGS=-fdebug-compilation-dir=.     KCPPFLAGS_COMPAT=-fdebug-compilation-dir=.     KRUSTFLAGS="--remap-path-prefix=$out=. --remap-path-prefix=$B/src=. --remap-path-prefix=$RUST_LIB_SRC=rustlib -Zremap-cwd-prefix=."     CLANG_AUTOFDO_PROFILE="$B/src/gki/aarch64/afdo/kernel.afdo" Image modules

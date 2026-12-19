@@ -1945,6 +1945,7 @@ generic_device_group
 generic_file_llseek
 generic_file_read_iter
 generic_fillattr
+generic_handle_demux_domain_irq
 generic_handle_domain_irq
 generic_handle_irq
 generic_hwtstamp_get_lower

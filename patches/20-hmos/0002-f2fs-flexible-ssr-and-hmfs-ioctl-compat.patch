@@ -29,7 +29,7 @@ diff --git a/fs/f2fs/file.c b/fs/f2fs/file.c
 index 6035bcf..b38bd31 100644
 --- a/fs/f2fs/file.c
 +++ b/fs/f2fs/file.c
-@@ -4663,6 +4663,10 @@ static int f2fs_ioc_compress_file(struct file *filp)
+@@ -4663,6 +4663,10 @@ out:
  	return ret;
  }
  
@@ -65,10 +65,10 @@ index 6035bcf..b38bd31 100644
  	return __f2fs_ioctl(file, cmd, (unsigned long) compat_ptr(arg));
 diff --git a/fs/f2fs/hmfs_ioctl_compat.h b/fs/f2fs/hmfs_ioctl_compat.h
 new file mode 100644
-index 0000000..0cf0015
+index 0000000..d8b2588
 --- /dev/null
 +++ b/fs/f2fs/hmfs_ioctl_compat.h
-@@ -0,0 +1,437 @@
+@@ -0,0 +1,555 @@
 +/* SPDX-License-Identifier: GPL-2.0 */
 +/*
 + * HarmonyOS HMFS ioctl semantic compatibility layer for mainline Linux 6.18 F2FS.
@@ -163,6 +163,7 @@ index 0000000..0cf0015
 +#define HMFS_NODE_FL_COMPRESSED		0x00000004U
 +#define HMFS_NODE_FL_PINNED		0x00000008U
 +#define HMFS_NODE_FL_INLINE_PROTECT	0x00000010U
++#define HMFS_NODE_FL_NOCOMP		0x00000020U
 +#define HMFS_NODE_FL_VALID_MASK		0x0000ffffU
 +
 +#define HMFS_XATTR_NAME_SDP		"hmfs.sdp"
@@ -197,10 +198,18 @@ index 0000000..0cf0015
 +{
 +	__u32 out = 0;
 +
-+	if (is_hot || is_nocomp)
++	/*
++	 * Keep hot/cold temperature semantics strictly decoupled from
++	 * F2FS_NOCOMP_FL so a file with persistent NOCOMP blocks that transitions
++	 * HOT_NOCOMP -> COLD_STREAM reports COLD_STREAM (plus NOCOMP) and never
++	 * falsely reports HOT_NOCOMP or hides COLD_STREAM.
++	 */
++	if (is_hot && !is_cold)
 +		out |= HMFS_NODE_FL_HOT_NOCOMP;
-+	if (is_cold && !(out & HMFS_NODE_FL_HOT_NOCOMP))
++	else if (is_cold && !is_hot)
 +		out |= HMFS_NODE_FL_COLD_STREAM;
++	if (is_nocomp)
++		out |= HMFS_NODE_FL_NOCOMP;
 +	if (is_compressed)
 +		out |= HMFS_NODE_FL_COMPRESSED;
 +	if (is_pinned)
@@ -208,19 +217,103 @@ index 0000000..0cf0015
 +	return out;
 +}
 +
++static inline int hmfs_compat_validate_node_flags_ex(__u32 req_flags,
++						     bool *want_hot,
++						     bool *want_cold,
++						     bool *want_nocomp)
++{
++	bool hot, cold, nocomp;
++
++	if (req_flags & ~HMFS_NODE_FL_VALID_MASK)
++		return -22; /* -EINVAL */
++	hot = !!(req_flags & HMFS_NODE_FL_HOT_NOCOMP);
++	cold = !!(req_flags & HMFS_NODE_FL_COLD_STREAM);
++	nocomp = !!(req_flags & (HMFS_NODE_FL_HOT_NOCOMP | HMFS_NODE_FL_NOCOMP));
++
++	if (hot && cold)
++		return -22; /* -EINVAL: mutually exclusive hot vs cold stream */
++	if (nocomp && (req_flags & HMFS_NODE_FL_COMPRESSED))
++		return -22; /* -EINVAL: mutually exclusive nocomp vs compressed */
++
++	if (want_hot)
++		*want_hot = hot;
++	if (want_cold)
++		*want_cold = cold;
++	if (want_nocomp)
++		*want_nocomp = nocomp;
++	return 0;
++}
++
 +static inline int hmfs_compat_validate_node_flags(__u32 req_flags,
 +						  bool *want_hot_nocomp,
 +						  bool *want_cold)
 +{
-+	if (req_flags & ~HMFS_NODE_FL_VALID_MASK)
-+		return -22; /* -EINVAL */
-+	if ((req_flags & HMFS_NODE_FL_HOT_NOCOMP) &&
-+	    (req_flags & HMFS_NODE_FL_COMPRESSED))
-+		return -22; /* -EINVAL: mutually exclusive hot-db vs compressed */
++	return hmfs_compat_validate_node_flags_ex(req_flags, want_hot_nocomp,
++						  want_cold, NULL);
++}
 +
-+	*want_hot_nocomp = !!(req_flags & HMFS_NODE_FL_HOT_NOCOMP);
-+	*want_cold = !!(req_flags & HMFS_NODE_FL_COLD_STREAM) && !(*want_hot_nocomp);
-+	return 0;
++struct hmfs_compat_inode_state {
++	bool is_reg;
++	bool sb_has_compression;
++	bool is_compressed;
++	bool has_blocks;
++	bool is_hot;
++	bool is_cold;
++	bool is_nocomp;
++};
++
++static inline bool hmfs_compat_apply_node_flags_state(
++	struct hmfs_compat_inode_state *st,
++	bool want_hot, bool want_cold, bool want_nocomp)
++{
++	bool dirty = false;
++
++	if (!st)
++		return false;
++
++	if (want_hot) {
++		if (st->is_cold) {
++			st->is_cold = false;
++			dirty = true;
++		}
++		if (!st->is_hot) {
++			st->is_hot = true;
++			dirty = true;
++		}
++	} else if (want_cold && st->is_reg) {
++		if (st->is_hot) {
++			st->is_hot = false;
++			dirty = true;
++		}
++		if (!st->is_cold) {
++			st->is_cold = true;
++			dirty = true;
++		}
++	} else if (!want_hot && !want_cold) {
++		if (st->is_hot) {
++			st->is_hot = false;
++			dirty = true;
++		}
++		if (st->is_cold) {
++			st->is_cold = false;
++			dirty = true;
++		}
++	}
++
++	if (want_nocomp) {
++		if (st->is_reg && st->sb_has_compression &&
++		    !st->is_compressed && !st->has_blocks && !st->is_nocomp) {
++			st->is_nocomp = true;
++			dirty = true;
++		}
++	} else {
++		if (st->is_reg && !st->has_blocks && st->is_nocomp) {
++			st->is_nocomp = false;
++			dirty = true;
++		}
++	}
++
++	return dirty;
 +}
 +
 +static inline bool hmfs_compat_flexible_ssr_should_engage(unsigned int free_secs,
@@ -273,9 +366,11 @@ index 0000000..0cf0015
 +	struct inode *inode = file_inode(filp);
 +	struct f2fs_sb_info *sbi = F2FS_I_SB(inode);
 +	struct f2fs_inode_info *fi = F2FS_I(inode);
++	struct hmfs_compat_inode_state st;
 +	__u32 req_flags;
-+	bool want_hot_nocomp = false;
++	bool want_hot = false;
 +	bool want_cold = false;
++	bool want_nocomp = false;
 +	bool dirty = false;
 +	int ret;
 +
@@ -283,7 +378,8 @@ index 0000000..0cf0015
 +		return -EINVAL;
 +	if (!arg || get_user(req_flags, (__u32 __user *)arg))
 +		return -EFAULT;
-+	if (hmfs_compat_validate_node_flags(req_flags, &want_hot_nocomp, &want_cold))
++	if (hmfs_compat_validate_node_flags_ex(req_flags, &want_hot, &want_cold,
++					       &want_nocomp))
 +		return -EINVAL;
 +	if (!inode_owner_or_capable(idmap, inode))
 +		return -EACCES;
@@ -297,31 +393,53 @@ index 0000000..0cf0015
 +		return ret;
 +
 +	inode_lock(inode);
-+	if (want_hot_nocomp) {
++	st.is_reg = S_ISREG(inode->i_mode);
++	st.sb_has_compression = f2fs_sb_has_compression(sbi);
++	st.is_compressed = f2fs_compressed_file(inode);
++	st.has_blocks = F2FS_HAS_BLOCKS(inode);
++	st.is_hot = is_inode_flag_set(inode, FI_HOT_DATA) || file_is_hot(inode);
++	st.is_cold = file_is_cold(inode);
++	st.is_nocomp = (fi->i_flags & F2FS_NOCOMP_FL) != 0;
++
++	dirty = hmfs_compat_apply_node_flags_state(&st, want_hot, want_cold,
++						   want_nocomp);
++
++	if (st.is_hot) {
 +		set_inode_flag(inode, FI_HOT_DATA);
-+		if (file_is_cold(inode)) {
-+			file_clear_cold(inode);
-+			dirty = true;
-+		}
 +		if (!file_is_hot(inode)) {
 +			file_set_hot(inode);
 +			dirty = true;
 +		}
-+		if (S_ISREG(inode->i_mode) && f2fs_sb_has_compression(sbi) &&
-+		    !f2fs_compressed_file(inode) && !F2FS_HAS_BLOCKS(inode) &&
-+		    !(fi->i_flags & F2FS_NOCOMP_FL)) {
-+			fi->i_flags |= F2FS_NOCOMP_FL;
-+			f2fs_set_inode_flags(inode);
-+			dirty = true;
-+		}
-+	} else if (want_cold && S_ISREG(inode->i_mode)) {
++	} else {
 +		clear_inode_flag(inode, FI_HOT_DATA);
 +		if (file_is_hot(inode)) {
 +			file_clear_hot(inode);
 +			dirty = true;
 +		}
++	}
++
++	if (st.is_cold) {
 +		if (!file_is_cold(inode)) {
 +			file_set_cold(inode);
++			dirty = true;
++		}
++	} else {
++		if (file_is_cold(inode)) {
++			file_clear_cold(inode);
++			dirty = true;
++		}
++	}
++
++	if (st.is_nocomp) {
++		if (!(fi->i_flags & F2FS_NOCOMP_FL)) {
++			fi->i_flags |= F2FS_NOCOMP_FL;
++			f2fs_set_inode_flags(inode);
++			dirty = true;
++		}
++	} else {
++		if (fi->i_flags & F2FS_NOCOMP_FL) {
++			fi->i_flags &= ~F2FS_NOCOMP_FL;
++			f2fs_set_inode_flags(inode);
 +			dirty = true;
 +		}
 +	}

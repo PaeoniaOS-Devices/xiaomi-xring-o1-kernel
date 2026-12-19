@@ -57,10 +57,20 @@ module_param(resume_count, ulong, 0444);
 MODULE_PARM_DESC(resume_count,
 		 "Total noirq/failsafe hardware watchdog pause(0) invocations");
 
+static unsigned long resume_fail_count;
+module_param(resume_fail_count, ulong, 0444);
+MODULE_PARM_DESC(resume_fail_count,
+		 "Total failed hardware watchdog pause(0) restore attempts");
+
 static int currently_paused;
 module_param(currently_paused, int, 0444);
 MODULE_PARM_DESC(currently_paused,
 		 "Current hardware watchdog pause state (1=paused, 0=active)");
+
+static int last_resume_err;
+module_param(last_resume_err, int, 0444);
+MODULE_PARM_DESC(last_resume_err,
+		 "Most recent errno from hardware watchdog pause(0) (0=ok)");
 
 static DEFINE_MUTEX(g_wdt_bind_mutex);
 static DEFINE_SPINLOCK(g_wdt_guard_lock);
@@ -75,7 +85,9 @@ static void dijun_wdt_sync_params_locked(void)
 {
 	WRITE_ONCE(pause_count, g_wdt_sm.pause_count);
 	WRITE_ONCE(resume_count, g_wdt_sm.resume_count);
+	WRITE_ONCE(resume_fail_count, g_wdt_sm.resume_fail_count);
 	WRITE_ONCE(currently_paused, g_wdt_sm.currently_paused);
+	WRITE_ONCE(last_resume_err, g_wdt_sm.last_resume_err);
 }
 
 /*
@@ -179,17 +191,20 @@ static int dijun_wdt_guard_suspend_noirq(struct device *dev)
 static int dijun_wdt_guard_resume_noirq(struct device *dev)
 {
 	unsigned long flags;
+	unsigned long fail_cnt;
 	int rc;
 
 	(void)dev;
 	spin_lock_irqsave(&g_wdt_guard_lock, flags);
 	rc = dijun_wdt_sm_resume_noirq(&g_wdt_sm, dw_wdt_pause);
+	fail_cnt = g_wdt_sm.resume_fail_count;
 	dijun_wdt_sync_params_locked();
 	spin_unlock_irqrestore(&g_wdt_guard_lock, flags);
 
 	if (rc != 0)
-		pr_err("dijun_wdt_pm_guard: dw_wdt_pause(0) failed: %d\n", rc);
-	return 0;
+		pr_err("dijun_wdt_pm_guard: dw_wdt_pause(0) failed: %d (currently_paused=1 fail_count=%lu)\n",
+		       rc, fail_cnt);
+	return rc;
 }
 
 static const struct dev_pm_ops g_dijun_wdt_guard_pm_ops = {
@@ -219,7 +234,9 @@ static int dijun_wdt_pm_notify(struct notifier_block *nb,
 			       unsigned long mode, void *unused)
 {
 	unsigned long flags;
-	bool restored = false;
+	unsigned long fail_cnt = 0UL;
+	enum dijun_wdt_restore_result res = DIJUN_WDT_RESTORE_NOT_NEEDED;
+	int rc = 0;
 
 	(void)nb;
 	(void)unused;
@@ -234,12 +251,16 @@ static int dijun_wdt_pm_notify(struct notifier_block *nb,
 	case PM_POST_HIBERNATION:
 	case PM_POST_RESTORE:
 		spin_lock_irqsave(&g_wdt_guard_lock, flags);
-		restored = dijun_wdt_sm_failsafe_restore(&g_wdt_sm, dw_wdt_pause);
-		if (restored)
+		res = dijun_wdt_sm_failsafe_restore_state(&g_wdt_sm, dw_wdt_pause, &rc);
+		fail_cnt = g_wdt_sm.resume_fail_count;
+		if (res != DIJUN_WDT_RESTORE_NOT_NEEDED)
 			dijun_wdt_sync_params_locked();
 		spin_unlock_irqrestore(&g_wdt_guard_lock, flags);
-		if (restored)
+		if (res == DIJUN_WDT_RESTORE_OK)
 			pr_warn("dijun_wdt_pm_guard: failsafe restored watchdog on PM_POST\n");
+		else if (res == DIJUN_WDT_RESTORE_FAILED)
+			pr_err("dijun_wdt_pm_guard: failsafe restore failed on PM_POST: rc=%d (currently_paused=1 fail_count=%lu)\n",
+			       rc, fail_cnt);
 		break;
 	default:
 		break;
@@ -254,8 +275,10 @@ static struct notifier_block g_dijun_wdt_pm_nb = {
 static void dijun_wdt_pm_guard_cleanup(void)
 {
 	unsigned long flags;
+	unsigned long fail_cnt = 0UL;
 	struct device *wdt_to_put = NULL;
-	bool restored;
+	enum dijun_wdt_restore_result res;
+	int rc = 0;
 
 	if (g_pm_nb_registered) {
 		unregister_pm_notifier(&g_dijun_wdt_pm_nb);
@@ -279,7 +302,8 @@ static void dijun_wdt_pm_guard_cleanup(void)
 	}
 
 	spin_lock_irqsave(&g_wdt_guard_lock, flags);
-	restored = dijun_wdt_sm_failsafe_restore(&g_wdt_sm, dw_wdt_pause);
+	res = dijun_wdt_sm_failsafe_restore_state(&g_wdt_sm, dw_wdt_pause, &rc);
+	fail_cnt = g_wdt_sm.resume_fail_count;
 	WRITE_ONCE(g_wdt_sm.wdt_bound, false);
 	dijun_wdt_sync_params_locked();
 	wdt_to_put = g_wdt_dev;
@@ -287,8 +311,11 @@ static void dijun_wdt_pm_guard_cleanup(void)
 	spin_unlock_irqrestore(&g_wdt_guard_lock, flags);
 	mutex_unlock(&g_wdt_bind_mutex);
 
-	if (restored)
+	if (res == DIJUN_WDT_RESTORE_OK)
 		pr_warn("dijun_wdt_pm_guard: failsafe unpaused watchdog on cleanup\n");
+	else if (res == DIJUN_WDT_RESTORE_FAILED)
+		pr_err("dijun_wdt_pm_guard: failsafe unpause failed on cleanup: rc=%d (currently_paused=1 fail_count=%lu)\n",
+		       rc, fail_cnt);
 	if (wdt_to_put)
 		put_device(wdt_to_put);
 }
@@ -341,8 +368,10 @@ err_clean:
 static void __exit dijun_wdt_pm_guard_exit(void)
 {
 	dijun_wdt_pm_guard_cleanup();
-	pr_info("dijun_wdt_pm_guard: unloaded (pause=%lu resume=%lu)\n",
-		READ_ONCE(pause_count), READ_ONCE(resume_count));
+	pr_info("dijun_wdt_pm_guard: unloaded (pause=%lu resume=%lu resume_fail=%lu paused=%d last_err=%d)\n",
+		READ_ONCE(pause_count), READ_ONCE(resume_count),
+		READ_ONCE(resume_fail_count), READ_ONCE(currently_paused),
+		READ_ONCE(last_resume_err));
 }
 
 module_init(dijun_wdt_pm_guard_init);

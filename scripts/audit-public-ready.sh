@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
-# UniOHOS-Devices/xiaomi-xring-o1-kernel Pure-Source Hygiene & GPL-2.0 Audit Gate
+# PaeoniaOS-Devices/xiaomi-xring-o1-kernel Pure-Source Hygiene & GPL-2.0 Audit Gate
 set -euo pipefail
 unset PYTHONHOME PYTHONPATH
 export PYTHONDONTWRITEBYTECODE=1
@@ -34,7 +34,7 @@ if os.path.exists("dts-reconstructed"):
 
 FORBIDDEN_EXTS = (".so", ".ko", ".img", ".erofs", ".hap", ".apk", ".ta", ".bin", ".fw", ".dtb", ".dtbo", ".aml", ".pyc", ".key", ".pem", ".der", ".p12", ".ttf", ".otf", ".sdf")
 PATS = [
-    ("host_home", re.compile(r"(?<![A-Za-z0-9_./-])/" + "home" + r"/(?!runner\b|ubuntu\b|user\b|debian\b|uniohos\b|builder\b|dev\b|yourname\b)[a-zA-Z0-9._-]+/")),
+    ("host_home", re.compile(r"(?<![A-Za-z0-9_./-])/" + "home" + r"/(?!runner\b|ubuntu\b|user\b|debian\b|paeonia\b|paeoniaos\b|uniohos\b|builder\b|dev\b|yourname\b)[a-zA-Z0-9._-]+/")),
     ("macos_home", re.compile(r"(?<![A-Za-z0-9_./-])/Users/(?!runner\b|user\b|yourname\b|currentUser\b)[a-zA-Z0-9._-]+/")),
     ("priv_key", re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----")),
 ]

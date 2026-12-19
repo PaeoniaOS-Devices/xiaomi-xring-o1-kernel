@@ -238,7 +238,7 @@ static int k_apply_sched(int tid, const struct dijun_vip_sched_req *req, void *c
 	(void)ctx;
 	if (!req)
 		return -EINVAL;
-	if (!READ_ONCE(enable_vip_bridge))
+	if (!READ_ONCE(enable_vip_bridge) && !req->reset_default)
 		return -ENOSYS;
 
 	rcu_read_lock();

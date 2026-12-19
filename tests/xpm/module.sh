@@ -7,7 +7,7 @@ B=${1:?output}
 out=${2:?kernel object directory}
 jobs=${JOBS:-$(nproc 2>/dev/null || echo 8)}
 module="$out/companion"
-CLANG_BIN=${CLANG_BIN:-$HOME/uniohos-toolchains/llvm/bin}
+CLANG_BIN=${CLANG_BIN:-$HOME/paeonia-toolchains/llvm/bin}
 PAHOLE_BIN=${PAHOLE:-$(command -v pahole 2>/dev/null || true)}
 if [ -d "$CLANG_BIN" ]; then
     export PATH="$CLANG_BIN:$PATH"
@@ -35,4 +35,10 @@ if grep -qx CONFIG_DIJUN_XPM=y "$out/.config"; then
     ! grep -Eq ' (register_sysctl_sz|__register_sysctl_table)$' "$module/undefined" || exit 1
     strings "$ko" | grep -F 'built-in XPM' > "$module/role"
 fi
-python3 -B tools/kcfi-ko-gate.py --ko "$ko" --vmlinux "$out/vmlinux"
+ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+if [ -z "${GKI_SDK_TOOLS:-}" ]; then
+    for _cand in "$ROOT/.gki-sdk/gki_porting_sdk/tools" "$ROOT/../../PaeoniaOS/gki-sdk/gki_porting_sdk/tools" "$ROOT/../gki-sdk/gki_porting_sdk/tools"; do
+        if [ -f "$_cand/kcfi-ko-gate.py" ]; then GKI_SDK_TOOLS="$_cand"; break; fi
+    done
+fi
+python3 -B "${GKI_SDK_TOOLS:-$ROOT/.gki-sdk/gki_porting_sdk/tools}/kcfi-ko-gate.py" --ko "$ko" --vmlinux "$out/vmlinux"

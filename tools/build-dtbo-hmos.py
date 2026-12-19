@@ -143,7 +143,7 @@ def main(argv):
     if not mkdtbo_dir:
         for _cand in (
             os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".gki-sdk", "gki_porting_sdk", "tools"),
-            os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))), "UniOHOS", "gki-sdk", "gki_porting_sdk", "tools"),
+            os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))), "PaeoniaOS", "gki-sdk", "gki_porting_sdk", "tools"),
         ):
             if os.path.isfile(os.path.join(_cand, "mkdtboimg.py")):
                 mkdtbo_dir = _cand

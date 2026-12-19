@@ -1,4 +1,4 @@
-UniOHOS-Devices/xiaomi-xring-o1-kernel - License & Attribution Notice
+PaeoniaOS-Devices/xiaomi-xring-o1-kernel - License & Attribution Notice
 
 1. Primary License (GPL-2.0-only)
    The HarmonyOS-specific DeviceTree overlays (`overlays/`), kernel adaptation
@@ -15,7 +15,7 @@ UniOHOS-Devices/xiaomi-xring-o1-kernel - License & Attribution Notice
    `tools/patch-module-crc.py`) and custom `.dtso` samples under
    `overlays/custom/` are licensed under the MIT License (see `LICENSE-MIT`
    and per-file SPDX headers). Generic GKI ELF/DTB/KMI/BTF analysis tools
-   reside solely in `https://github.com/UniOHOS/gki-sdk` (MIT) with zero
+   reside solely in `https://github.com/PaeoniaOS/gki-sdk` (MIT) with zero
    duplication.
 
 3. Upstream Attributions

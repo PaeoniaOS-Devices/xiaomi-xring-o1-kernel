@@ -4,13 +4,13 @@
 #
 # 做法：复制 dts-reconstructed/<baseline>/base.dts 到临时目录，在 /chosen 节点里加一个自定义属性，
 # 重新编译，与对应 baseline/<baseline>/base.dtb 做结构比较；期望 0 处节点差异、恰好 1 处属性差异。
-# 不改工程里的任何源文件，产物放于 TMPDIR 或 ~/.cache/uniohos-tmp 下并在退出时清理。
+# 不改工程里的任何源文件，产物放于 TMPDIR 或 ~/.cache/paeonia-tmp 下并在退出时清理。
 set -euo pipefail
 unset PYTHONHOME PYTHONPATH
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 if [ -z "${GKI_SDK_TOOLS:-}" ]; then
-    for _cand in "$ROOT/.gki-sdk/gki_porting_sdk/tools" "$ROOT/../../UniOHOS/gki-sdk/gki_porting_sdk/tools" "$ROOT/../gki-sdk/gki_porting_sdk/tools"; do
+    for _cand in "$ROOT/.gki-sdk/gki_porting_sdk/tools" "$ROOT/../../PaeoniaOS/gki-sdk/gki_porting_sdk/tools" "$ROOT/../gki-sdk/gki_porting_sdk/tools"; do
         if [ -f "$_cand/mkdtboimg.py" ]; then GKI_SDK_TOOLS="$_cand"; break; fi
     done
 fi
@@ -31,7 +31,7 @@ REF_DTB="$ROOT/baseline/$BASELINE_VER/base.dtb"
 [ -r "$SRC_DTS" ] || { echo "缺少 DTS: $SRC_DTS" >&2; exit 2; }
 [ -r "$REF_DTB" ] || { echo "缺少基线 DTB: $REF_DTB" >&2; exit 2; }
 
-TMP_BASE="${TMPDIR:-${XDG_CACHE_HOME:-$HOME/.cache}/uniohos-tmp}"
+TMP_BASE="${TMPDIR:-${XDG_CACHE_HOME:-$HOME/.cache}/paeonia-tmp}"
 mkdir -p "$TMP_BASE"
 T=$(mktemp -d -p "$TMP_BASE" dijun-dts-demo.XXXXXX)
 cleanup() {

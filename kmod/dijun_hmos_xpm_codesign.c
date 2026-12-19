@@ -630,6 +630,7 @@ struct dijun_codesign_kentry {
 	enum dijun_cert_entry_kind kind;
 	bool is_debug;
 	bool active;
+	bool bridged;
 	u8 afu_status;
 	u8 key_type;
 	u32 cert_type;
@@ -766,18 +767,66 @@ static int dijun_codesign_chain_fp(enum dijun_cert_entry_kind kind,
 	return 0;
 }
 
-static void dijun_codesign_bridge_keyring(const u8 *der, size_t der_len)
+static int dijun_codesign_verify_x509_kernel(const u8 *der, size_t der_len)
 {
-	if (!g_codesign_keyring || !der)
-		return;
+	struct key *probe;
+	size_t framed_len;
+	bool loaded;
+
+	if (!der || der_len < 260U || der[0] != 0x30U || der[1] != 0x82U)
+		return -EKEYREJECTED;
+
+	framed_len = (((size_t)der[2] << 8U) | (size_t)der[3]) + 4U;
+	if (framed_len != der_len)
+		return -EBADMSG;
+
 	/*
-	 * Linux x509_load_certificate_list expects standard >=260-byte DER
-	 * starting with 0x30 0x82. Shorter synthetic certs are still validated
-	 * by dijun_x509_parse_der() and tracked in the RCU table.
+	 * Validate the DER certificate through the kernel's real X.509/ECDSA/RSA
+	 * parser against an ephemeral unpublished probe keyring before committing
+	 * to RCU state or ".hmos_code_sign". KEY_ALLOC_BUILT_IN ensures kernel
+	 * credential labeling under SELinux Enforcing=1 without publishing the
+	 * probe keyring name. x509_load_certificate_list() returns 0 even on
+	 * parse errors, so inspect nr_leaves_on_tree == 1 strictly.
 	 */
-	if (der_len >= 260U && der[0] == 0x30U && der[1] == 0x82U)
+	probe = keyring_alloc(".hmos_cs_probe",
+			      GLOBAL_ROOT_UID,
+			      GLOBAL_ROOT_GID,
+			      current_cred(),
+			      KEY_POS_ALL,
+			      KEY_ALLOC_NOT_IN_QUOTA | KEY_ALLOC_BUILT_IN,
+			      NULL,
+			      NULL);
+	if (IS_ERR(probe))
+		return PTR_ERR(probe);
+
+	(void)x509_load_certificate_list(der, (unsigned long)der_len, probe);
+	loaded = READ_ONCE(probe->keys.nr_leaves_on_tree) == 1UL;
+	key_put(probe);
+	return loaded ? 0 : -EKEYREJECTED;
+}
+
+static bool dijun_codesign_der_is_bridgeable(const u8 *der, size_t der_len,
+					     bool strict_x509)
+{
+	if (!der)
+		return false;
+	return strict_x509 ||
+	       (der_len >= 260U && der[0] == 0x30U && der[1] == 0x82U);
+}
+
+static int dijun_codesign_bridge_keyring(const u8 *der, size_t der_len,
+					 bool strict_x509)
+{
+	if (!der)
+		return strict_x509 ? -EINVAL : 0;
+
+	if (dijun_codesign_der_is_bridgeable(der, der_len, strict_x509)) {
+		if (!g_codesign_keyring)
+			return -ENOKEY;
 		(void)x509_load_certificate_list(der, (unsigned long)der_len,
 						 g_codesign_keyring);
+	}
+	return 0;
 }
 
 struct dijun_parsed_chain_req {
@@ -926,6 +975,8 @@ static long dijun_codesign_ioctl_add_chain(const void __user *uarg,
 	struct dijun_codesign_kentry *found = NULL;
 	struct dijun_codesign_kentry *new_ent;
 	u32 bidx;
+	bool is_block;
+	bool should_bridge;
 	int rc;
 
 	if (kind == DIJUN_CERT_KIND_ENP_RESIGN &&
@@ -936,6 +987,25 @@ static long dijun_codesign_ioctl_add_chain(const void __user *uarg,
 				   kind == DIJUN_CERT_KIND_ENP_RESIGN, &req);
 	if (rc != 0)
 		return rc;
+
+	is_block = (req.cert_type == RELEASE_BLOCK_CODE ||
+		    req.cert_type == DEBUG_BLOCK_CODE);
+	if (kind == DIJUN_CERT_KIND_ENP_RESIGN && is_block) {
+		dijun_free_chain_req(&req);
+		return -EINVAL;
+	}
+	should_bridge = req.der_buf != NULL && !is_block;
+
+	if (req.der_buf) {
+		rc = dijun_codesign_verify_x509_kernel(req.der_buf, req.der_len);
+		if (rc != 0 &&
+		    (kind == DIJUN_CERT_KIND_ENP_RESIGN ||
+		     (req.der_len >= 260U && req.der_buf[0] == 0x30U &&
+		      req.der_buf[1] == 0x82U))) {
+			dijun_free_chain_req(&req);
+			return rc;
+		}
+	}
 
 	new_ent = kzalloc(sizeof(*new_ent), GFP_KERNEL);
 	if (!new_ent) {
@@ -955,6 +1025,12 @@ static long dijun_codesign_ioctl_add_chain(const void __user *uarg,
 
 	if (found) {
 		struct dijun_codesign_kentry *repl;
+		bool strict_enp = (kind == DIJUN_CERT_KIND_ENP_RESIGN);
+		bool upgrade_bridge = should_bridge && !found->bridged &&
+				      dijun_codesign_der_is_bridgeable(req.der_buf,
+								       req.der_len,
+								       strict_enp);
+		u64 delta_bytes = 0ULL;
 
 		kfree(new_ent);
 		if ((found->cert_type == RELEASE_BLOCK_CODE ||
@@ -974,11 +1050,39 @@ static long dijun_codesign_ioctl_add_chain(const void __user *uarg,
 			dijun_free_chain_req(&req);
 			return -EOVERFLOW;
 		}
+		if (upgrade_bridge) {
+			if (req.tracked_bytes > found->tracked_bytes)
+				delta_bytes = (u64)(req.tracked_bytes - found->tracked_bytes);
+			if (g_quota_used_bytes > g_quota_cfg.max_bytes ||
+			    delta_bytes > g_quota_cfg.max_bytes - g_quota_used_bytes) {
+				mutex_unlock(&g_codesign_lock);
+				dijun_free_chain_req(&req);
+				return -ENOSPC;
+			}
+		}
 		repl = dijun_codesign_clone_entry(found);
 		if (!repl) {
 			mutex_unlock(&g_codesign_lock);
 			dijun_free_chain_req(&req);
 			return -ENOMEM;
+		}
+		if (upgrade_bridge) {
+			rc = dijun_codesign_bridge_keyring(req.der_buf, req.der_len,
+							   strict_enp);
+			if (rc != 0) {
+				dijun_codesign_free_entry(repl);
+				mutex_unlock(&g_codesign_lock);
+				dijun_free_chain_req(&req);
+				return rc;
+			}
+			if (g_quota_used_bytes >= (u64)found->tracked_bytes)
+				g_quota_used_bytes -= (u64)found->tracked_bytes;
+			else
+				g_quota_used_bytes = 0ULL;
+			g_quota_used_bytes += (u64)req.tracked_bytes;
+			repl->tracked_bytes = req.tracked_bytes;
+			sha256(req.der_buf, req.der_len, repl->sha256_fp);
+			repl->bridged = true;
 		}
 		repl->refcnt = found->refcnt + 1U;
 		repl->path_len = req.path_len;
@@ -999,9 +1103,24 @@ static long dijun_codesign_ioctl_add_chain(const void __user *uarg,
 		return -ENOSPC;
 	}
 
+	if (should_bridge) {
+		rc = dijun_codesign_bridge_keyring(req.der_buf, req.der_len,
+						   kind == DIJUN_CERT_KIND_ENP_RESIGN);
+		if (rc != 0) {
+			mutex_unlock(&g_codesign_lock);
+			kfree(new_ent);
+			dijun_free_chain_req(&req);
+			return rc;
+		}
+	}
+
 	new_ent->kind = kind;
 	new_ent->is_debug = req.is_debug;
 	new_ent->active = true;
+	new_ent->bridged = should_bridge &&
+			   dijun_codesign_der_is_bridgeable(req.der_buf,
+							    req.der_len,
+							    kind == DIJUN_CERT_KIND_ENP_RESIGN);
 	new_ent->cert_type = req.cert_type;
 	new_ent->path_len = req.path_len;
 	new_ent->refcnt = 1U;
@@ -1023,8 +1142,6 @@ static long dijun_codesign_ioctl_add_chain(const void __user *uarg,
 	hlist_add_head_rcu(&new_ent->node, &g_codesign_buckets[bidx]);
 	mutex_unlock(&g_codesign_lock);
 
-	if (req.der_buf)
-		dijun_codesign_bridge_keyring(req.der_buf, req.der_len);
 	dijun_free_chain_req(&req);
 	return 0;
 }
@@ -1106,7 +1223,6 @@ static long dijun_codesign_ioctl_toggle_keyring(const void __user *uarg,
 	struct dijun_codesign_kentry *pos;
 	struct dijun_codesign_kentry *found = NULL;
 	u32 bidx;
-	bool load_to_keyring = false;
 	int rc;
 
 	if (!uarg)
@@ -1135,6 +1251,15 @@ static long dijun_codesign_ioctl_toggle_keyring(const void __user *uarg,
 		return rc;
 	}
 
+	if (activate) {
+		rc = dijun_codesign_verify_x509_kernel(der_buf, tog.cert_length);
+		if (rc != 0) {
+			kfree(x509);
+			kfree(der_buf);
+			return rc;
+		}
+	}
+
 	sha256(der_buf, tog.cert_length, fp);
 	bidx = dijun_codesign_bucket_fp(fp);
 
@@ -1155,6 +1280,16 @@ static long dijun_codesign_ioctl_toggle_keyring(const void __user *uarg,
 			if (!repl) {
 				rc = -ENOMEM;
 				goto out_unlock;
+			}
+			if (!found->bridged) {
+				rc = dijun_codesign_bridge_keyring(der_buf,
+								   tog.cert_length,
+								   true);
+				if (rc != 0) {
+					dijun_codesign_free_entry(repl);
+					goto out_unlock;
+				}
+				repl->bridged = true;
 			}
 			if (!found->active)
 				g_active_keyring_certs++;
@@ -1194,6 +1329,7 @@ static long dijun_codesign_ioctl_toggle_keyring(const void __user *uarg,
 			}
 			new_ent->kind = DIJUN_CERT_KIND_KEYRING;
 			new_ent->active = true;
+			new_ent->bridged = true;
 			new_ent->afu_status = tog.status;
 			new_ent->key_type = tog.type;
 			new_ent->cert_type = MAY_LOCAL_CODE;
@@ -1202,13 +1338,19 @@ static long dijun_codesign_ioctl_toggle_keyring(const void __user *uarg,
 			new_ent->tracked_bytes = tog.cert_length;
 			memcpy(new_ent->sha256_fp, fp, DIJUN_CODESIGN_SHA256_LEN);
 
+			rc = dijun_codesign_bridge_keyring(der_buf,
+							   tog.cert_length,
+							   true);
+			if (rc != 0) {
+				dijun_codesign_free_entry(new_ent);
+				goto out_unlock;
+			}
 			g_quota_used_files++;
 			g_quota_used_bytes += (u64)tog.cert_length;
 			g_active_keyring_certs++;
 			if (tog.status == CODESIGN_AFU_ON)
 				g_afu_on_certs++;
 			hlist_add_head_rcu(&new_ent->node, &g_codesign_buckets[bidx]);
-			load_to_keyring = true;
 		}
 	} else {
 		struct dijun_codesign_kentry *repl;
@@ -1235,8 +1377,6 @@ static long dijun_codesign_ioctl_toggle_keyring(const void __user *uarg,
 
 out_unlock:
 	mutex_unlock(&g_codesign_lock);
-	if (rc == 0 && load_to_keyring)
-		dijun_codesign_bridge_keyring(der_buf, tog.cert_length);
 	kfree(x509);
 	kfree(der_buf);
 	return rc;
@@ -1319,6 +1459,19 @@ static long dijun_codesign_ioctl_set_enp_flag(const void __user *uarg)
 	return 0;
 }
 
+static bool dijun_codesign_caller_authorized(void)
+{
+	/*
+	 * Matches .130 SP10 real callers: key_enable (uid=0, no SELinux sys_admin),
+	 * init (uid=0), and installs (uid=installs with CAP_SYS_ADMIN).
+	 * Short-circuit GLOBAL_ROOT_UID first so key_enable never triggers a
+	 * spurious SELinux capability(sys_admin) check under Enforcing=1.
+	 */
+	if (uid_eq(current_euid(), GLOBAL_ROOT_UID))
+		return true;
+	return capable(CAP_SYS_ADMIN);
+}
+
 static long dijun_codesign_ioctl(struct file *file,
 				 unsigned int cmd,
 				 unsigned long arg)
@@ -1326,6 +1479,8 @@ static long dijun_codesign_ioctl(struct file *file,
 	const void __user *uarg = (const void __user *)(uintptr_t)arg;
 
 	(void)file;
+	if (!dijun_codesign_caller_authorized())
+		return -EACCES;
 	switch (cmd) {
 	case CODESIGN_ADD_CERT_CHAIN_CMD:
 		return dijun_codesign_ioctl_add_chain(uarg, DIJUN_CERT_KIND_CHAIN);
@@ -1534,13 +1689,18 @@ static int __init dijun_hmos_xpm_codesign_init(void)
 			   GLOBAL_ROOT_UID,
 			   GLOBAL_ROOT_GID,
 			   current_cred(),
-			   KEY_POS_SEARCH | KEY_USR_VIEW | KEY_USR_READ |
+			   KEY_POS_SEARCH | KEY_POS_WRITE |
+			   KEY_USR_VIEW | KEY_USR_READ |
 			   KEY_USR_WRITE | KEY_USR_SEARCH,
-			   KEY_ALLOC_NOT_IN_QUOTA,
+			   KEY_ALLOC_NOT_IN_QUOTA | KEY_ALLOC_BUILT_IN,
 			   NULL,
 			   NULL);
-	if (!IS_ERR(kr))
+	if (IS_ERR(kr)) {
+		if (IS_ENABLED(CONFIG_DIJUN_XPM))
+			return PTR_ERR(kr);
+	} else {
 		g_codesign_keyring = kr;
+	}
 
 	/*
 	 * Built-in XPM owns enrollment and enforcement. Legacy mode knobs
@@ -1637,4 +1797,4 @@ module_exit(dijun_hmos_xpm_codesign_exit);
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("dijun-hmos-port");
 MODULE_DESCRIPTION("HarmonyOS NEXT 7.0 /dev/xpm, jitfort/xpm_mode sysctl, and /dev/code_sign keyring module");
-MODULE_VERSION("1.2-opt4");
+MODULE_VERSION("1.3-opt4");

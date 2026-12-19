@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
-# UniOHOS-Devices/xiaomi-xring-o1-kernel HarmonyOS Kernel Adaptation, Overlays & Custom Kmod Makefile
+# PaeoniaOS-Devices/xiaomi-xring-o1-kernel HarmonyOS Kernel Adaptation, Overlays & Custom Kmod Makefile
 # Upstream generic DeviceTree baseline lives in https://github.com/Hi-Jiajun/xiaomi-dijun-devicetree
 
 export PYTHONDONTWRITEBYTECODE := 1

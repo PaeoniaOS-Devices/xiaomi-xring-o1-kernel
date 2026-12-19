@@ -31,7 +31,7 @@ for tool in unpack_bootimg mkbootimg; do
     command -v "$tool" >/dev/null 2>&1 || { echo "缺少工具: $tool" >&2; exit 2; }
 done
 
-TMP_BASE="${TMPDIR:-${XDG_CACHE_HOME:-$HOME/.cache}/uniohos-tmp}"
+TMP_BASE="${TMPDIR:-${XDG_CACHE_HOME:-$HOME/.cache}/paeonia-tmp}"
 mkdir -p "$TMP_BASE"
 WORK=$(mktemp -d -p "$TMP_BASE" pack-boot.XXXXXX)
 trap 'find "$WORK" -depth -delete' EXIT

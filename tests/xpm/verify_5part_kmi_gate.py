@@ -23,11 +23,16 @@ sys.dont_write_bytecode = True
 
 def extract_partition_from_super(
     super_path: pathlib.Path,
-    part_candidates: tuple[str, ...],
+    part_candidates: str | tuple[str, ...],
     out_img: pathlib.Path,
 ) -> pathlib.Path:
+    candidates: tuple[str, ...] = (part_candidates,) if isinstance(part_candidates, str) else tuple(part_candidates)
+    if not candidates:
+        raise ValueError("part_candidates must be non-empty")
     with super_path.open("rb") as f:
         hdr = f.read(28)
+        if len(hdr) < 28:
+            raise RuntimeError(f"Super image too short ({len(hdr)} B): {super_path}")
         magic = struct.unpack_from("<I", hdr, 0)[0]
         chunks: list[tuple[int, int, int, int]] = []
         starts: list[int] = []
@@ -126,14 +131,14 @@ def extract_partition_from_super(
             for i in range(p_num):
                 ent = tables[p_off + i * p_esz : p_off + (i + 1) * p_esz]
                 nm = ent[:36].split(b"\x00", 1)[0].decode("ascii", "ignore")
-                if nm in part_candidates:
+                if nm in candidates:
                     _, first_ext, num_ext = struct.unpack_from("<III", ent, 36)
                     found[nm] = (first_ext, num_ext)
             if found:
                 break
-        target = next((found[c] for c in part_candidates if c in found), None)
+        target = next((found[c] for c in candidates if c in found), None)
         if target is None:
-            raise RuntimeError(f"Partitions {part_candidates} not found in {super_path}")
+            raise RuntimeError(f"Partitions {candidates} not found in {super_path}")
         out_img.parent.mkdir(parents=True, exist_ok=True)
         with out_img.open("wb") as out_f:
             for ei in range(target[0], target[0] + target[1]):
@@ -412,9 +417,13 @@ def evaluate_kmi_gate(
         })
 
     ko_count_ok = (
-        len(all_imports) == expected_in_board_count
-        if expected_in_board_count > 0
-        else len(all_imports) > 0
+        False
+        if expected_in_board_count < 0
+        else (
+            len(all_imports) == expected_in_board_count
+            if expected_in_board_count > 0
+            else len(all_imports) > 0
+        )
     )
     passed = (
         ko_count_ok
@@ -467,6 +476,22 @@ def _resolve_img(images_dir: pathlib.Path, *names: str) -> pathlib.Path:
     raise FileNotFoundError(f"Missing partition image in {images_dir} (tried: {', '.join(names)})")
 
 
+def _slot_img_candidates(stem: str, slot: str) -> tuple[str, ...]:
+    if slot == "a":
+        return (f"{stem}_a.img", f"{stem}.img")
+    if slot == "b":
+        return (f"{stem}_b.img", f"{stem}.img")
+    return (f"{stem}_b.img", f"{stem}_a.img", f"{stem}.img")
+
+
+def _slot_super_candidates(stem: str, slot: str) -> tuple[str, ...]:
+    if slot == "a":
+        return (f"{stem}_a", stem)
+    if slot == "b":
+        return (f"{stem}_b", stem)
+    return (f"{stem}_b", f"{stem}_a", stem)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Verify ThinLTO Module.symvers & companion ko vs 5-part in-board .ko")
     ap.add_argument("--symvers", required=True, help="ThinLTO Module.symvers")
@@ -475,7 +500,13 @@ def main() -> int:
     ap.add_argument(
         "--images-dir",
         required=True,
-        help="Directory containing vendor_boot[_b].img, init_boot[_b].img, recovery[_b].img, and super.img",
+        help="Directory containing vendor_boot[_a|_b].img, init_boot[_a|_b].img, recovery[_a|_b].img, and super.img",
+    )
+    ap.add_argument(
+        "--slot",
+        choices=("auto", "b", "a"),
+        default="auto",
+        help="Target A/B slot preference for partition images and super logical partitions (default: auto)",
     )
     ap.add_argument("--fsck-erofs", default=shutil.which("fsck.erofs") or "fsck.erofs", help="Path to fsck.erofs")
     ap.add_argument("--expected-ko-count", type=int, default=0, help="Optional exact expected in-board .ko count (0 = >0)")
@@ -483,15 +514,18 @@ def main() -> int:
     ap.add_argument("--json", required=True, help="Output JSON report path")
     args = ap.parse_args()
 
+    if args.expected_ko_count < 0:
+        ap.error("--expected-ko-count must be >= 0")
+
     images_dir = pathlib.Path(args.images_dir).resolve()
     fsck_erofs = shutil.which(args.fsck_erofs) or args.fsck_erofs
     if not pathlib.Path(fsck_erofs).is_file():
         raise FileNotFoundError(f"Missing fsck.erofs executable: {args.fsck_erofs}")
 
     five_parts = {
-        "1_vendor_boot": _resolve_img(images_dir, "vendor_boot_b.img", "vendor_boot.img"),
-        "2_init_boot": _resolve_img(images_dir, "init_boot_b.img", "init_boot.img"),
-        "3_recovery": _resolve_img(images_dir, "recovery_b.img", "recovery.img"),
+        "1_vendor_boot": _resolve_img(images_dir, *_slot_img_candidates("vendor_boot", args.slot)),
+        "2_init_boot": _resolve_img(images_dir, *_slot_img_candidates("init_boot", args.slot)),
+        "3_recovery": _resolve_img(images_dir, *_slot_img_candidates("recovery", args.slot)),
         "super": _resolve_img(images_dir, "super.img"),
     }
 
@@ -508,6 +542,8 @@ def main() -> int:
     tmp_work = pathlib.Path(tempfile.mkdtemp(prefix="xpm_5part_", dir=str(scratch)))
     try:
         vb = five_parts["1_vendor_boot"].read_bytes()
+        if len(vb) < 2104:
+            raise RuntimeError(f"vendor_boot image too short ({len(vb)} B): {five_parts['1_vendor_boot']}")
         _, _, page_sz, _, _, vram_sz = struct.unpack_from("<8sIIIII", vb, 0)
         hdr_sz, _ = struct.unpack_from("<II", vb, 2096)
         off_ram = ((hdr_sz + page_sz - 1) // page_sz) * page_sz
@@ -515,14 +551,16 @@ def main() -> int:
 
         for tag in ("2_init_boot", "3_recovery"):
             raw = five_parts[tag].read_bytes()
+            if len(raw) < 4096:
+                raise RuntimeError(f"{tag} image too short ({len(raw)} B): {five_parts[tag]}")
             ksize, rsize = struct.unpack_from("<II", raw, 8)
             off_r = 4096 + ((ksize + 4095) // 4096) * 4096
             extract_cpio_kos(decompress_ramdisk(raw[off_r : off_r + rsize]), tmp_work / tag)
 
         lp_dir = tmp_work / "_lp"
         lp_dir.mkdir()
-        extract_partition_from_super(five_parts["super"], ("vendor_dlkm_b", "vendor_dlkm_a", "vendor_dlkm"), lp_dir / "vendor_dlkm.img")
-        extract_partition_from_super(five_parts["super"], ("vendor_b", "vendor_a", "vendor"), lp_dir / "vendor.img")
+        extract_partition_from_super(five_parts["super"], _slot_super_candidates("vendor_dlkm", args.slot), lp_dir / "vendor_dlkm.img")
+        extract_partition_from_super(five_parts["super"], _slot_super_candidates("vendor", args.slot), lp_dir / "vendor.img")
         for tag, fn in (("4_vendor_dlkm", "vendor_dlkm.img"), ("5_vendor", "vendor.img")):
             ext = tmp_work / f"_ext_{tag}"
             subprocess.run(
@@ -571,6 +609,7 @@ def main() -> int:
             expected_in_board_count=args.expected_ko_count,
             parse_errors=parse_errors,
         )
+        report["slot_mode"] = args.slot
         out_p = pathlib.Path(args.json)
         out_p.parent.mkdir(parents=True, exist_ok=True)
         out_p.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")

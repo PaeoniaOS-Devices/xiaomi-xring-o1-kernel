@@ -1,8 +1,8 @@
 diff --git a/fs/timerfd.c b/fs/timerfd.c
-index 79122fb..54a2c40 100644
+index 79122fb..0210931 100644
 --- a/fs/timerfd.c
 +++ b/fs/timerfd.c
-@@ -10,16 +10,22 @@
+@@ -10,16 +10,23 @@
   */
  
  #include <linux/alarmtimer.h>
@@ -12,6 +12,7 @@ index 79122fb..54a2c40 100644
  #include <linux/poll.h>
  #include <linux/init.h>
  #include <linux/fs.h>
++#include <linux/jiffies.h>
 +#include <linux/mutex.h>
 +#include <linux/ratelimit.h>
 +#include <linux/rtc.h>
@@ -25,7 +26,7 @@ index 79122fb..54a2c40 100644
  #include <linux/hrtimer.h>
  #include <linux/anon_inodes.h>
  #include <linux/timerfd.h>
-@@ -27,8 +33,10 @@
+@@ -27,8 +34,10 @@
  #include <linux/compat.h>
  #include <linux/rcupdate.h>
  #include <linux/time_namespace.h>
@@ -36,11 +37,12 @@ index 79122fb..54a2c40 100644
  
  struct timerfd_ctx {
  	union {
-@@ -46,11 +54,224 @@ struct timerfd_ctx {
+@@ -46,11 +55,346 @@ struct timerfd_ctx {
  	struct list_head clist;
  	spinlock_t cancel_lock;
  	bool might_cancel;
 +	bool is_poweroff_alarm;
++	struct mutex poa_settime_mutex;
  };
  
  static LIST_HEAD(cancel_list);
@@ -53,11 +55,14 @@ index 79122fb..54a2c40 100644
 +#define HMOS_POWEROFF_RTC_DEV "rtc0"
 +#endif
 +
++#define HMOS_POA_MAX_TRANSIENT_RETRIES	8U
++
 +static DEFINE_MUTEX(poweroff_alarm_mutex);
 +static struct timerfd_poa_state poweroff_alarm_state;
 +static atomic_t poweroff_rtc_add_seq = ATOMIC_INIT(0);
 +static atomic_t poweroff_rtc_remove_seq = ATOMIC_INIT(0);
 +static int poweroff_rtc_seen_remove_seq;
++static unsigned int poweroff_alarm_transient_retries;
 +
 +static const char *timerfd_poa_rtc_dev_name(void)
 +{
@@ -115,10 +120,15 @@ index 79122fb..54a2c40 100644
 +	.alarm_irq_disable	= timerfd_poa_rtc_alarm_irq_disable,
 +};
 +
++static void timerfd_poweroff_alarm_sync_workfn(struct work_struct *work);
++static DECLARE_DELAYED_WORK(poweroff_alarm_sync_work,
++			    timerfd_poweroff_alarm_sync_workfn);
++
 +static void timerfd_poweroff_alarm_sync_workfn(struct work_struct *work)
 +{
 +	const char *rtc_name = timerfd_poa_rtc_dev_name();
 +	int rem_seq, rc;
++	bool reschedule_transient = false;
 +
 +	(void)work;
 +	mutex_lock(&poweroff_alarm_mutex);
@@ -130,35 +140,75 @@ index 79122fb..54a2c40 100644
 +		timerfd_poa_on_rtc_removed_locked(&poweroff_alarm_state);
 +	}
 +	if (!poweroff_alarm_state.pending) {
++		poweroff_alarm_transient_retries = 0U;
 +		mutex_unlock(&poweroff_alarm_mutex);
 +		return;
 +	}
 +	rc = timerfd_poa_sync_locked(&poweroff_alarm_state,
 +				     &timerfd_poa_kernel_rtc_ops, NULL,
 +				     ktime_get_real_seconds(), true);
-+	if (rc == 0)
++	if (rc == 0) {
++		poweroff_alarm_transient_retries = 0U;
 +		pr_info_ratelimited("timerfd: CLOCK_POWEROFF_ALARM deferred sync ok (rtc=%s armed=%d target=%lld)\n",
 +				    rtc_name,
 +				    poweroff_alarm_state.armed ? 1 : 0,
 +				    (long long)poweroff_alarm_state.target_sec);
-+	else if (rc != -ENODEV)
-+		pr_warn_ratelimited("timerfd: CLOCK_POWEROFF_ALARM deferred sync rc=%d (rtc=%s armed=%d target=%lld)\n",
-+				    rc, rtc_name,
-+				    poweroff_alarm_state.armed ? 1 : 0,
-+				    (long long)poweroff_alarm_state.target_sec);
++	} else if (rc == -ENODEV) {
++		poweroff_alarm_transient_retries = 0U;
++	} else if (timerfd_poa_is_transient_err(rc)) {
++		if (poweroff_alarm_transient_retries < HMOS_POA_MAX_TRANSIENT_RETRIES) {
++			poweroff_alarm_transient_retries++;
++			reschedule_transient = true;
++			pr_info_ratelimited("timerfd: CLOCK_POWEROFF_ALARM deferred transient retry %u/%u rc=%d (rtc=%s armed=%d target=%lld)\n",
++					    poweroff_alarm_transient_retries,
++					    HMOS_POA_MAX_TRANSIENT_RETRIES,
++					    rc, rtc_name,
++					    poweroff_alarm_state.armed ? 1 : 0,
++					    (long long)poweroff_alarm_state.target_sec);
++		} else {
++			poweroff_alarm_transient_retries = 0U;
++			poweroff_alarm_state.pending = false;
++			poweroff_alarm_state.error_count++;
++			pr_err_ratelimited("timerfd: CLOCK_POWEROFF_ALARM deferred sync exhausted retries rc=%d (rtc=%s armed=%d target=%lld)\n",
++					   rc, rtc_name,
++					   poweroff_alarm_state.armed ? 1 : 0,
++					   (long long)poweroff_alarm_state.target_sec);
++		}
++	} else {
++		poweroff_alarm_transient_retries = 0U;
++		pr_err_ratelimited("timerfd: CLOCK_POWEROFF_ALARM deferred sync permanent failure rc=%d (rtc=%s armed=%d target=%lld)\n",
++				   rc, rtc_name,
++				   poweroff_alarm_state.armed ? 1 : 0,
++				   (long long)poweroff_alarm_state.target_sec);
++	}
 +	mutex_unlock(&poweroff_alarm_mutex);
++
++	if (reschedule_transient)
++		mod_delayed_work(system_wq, &poweroff_alarm_sync_work,
++				 msecs_to_jiffies(100));
 +}
 +
-+static DECLARE_WORK(poweroff_alarm_sync_work,
-+		    timerfd_poweroff_alarm_sync_workfn);
-+
-+static void timerfd_poweroff_alarm_apply(int flags,
-+					 const struct itimerspec64 *new)
++static int timerfd_poweroff_alarm_apply(int flags,
++					const struct itimerspec64 *new,
++					struct timerfd_poa_snapshot *out_prev,
++					u64 *out_gen,
++					bool *out_applied,
++					bool *out_hw_disarmed)
 +{
++	struct timerfd_poa_snapshot prev;
 +	bool is_clear;
 +	s64 target_sec = 0;
 +	s32 target_nsec = 0;
 +	int seq_before, rc;
++	bool transient;
++	bool hw_disarmed = false;
++
++	if (out_applied)
++		*out_applied = false;
++	if (out_gen)
++		*out_gen = 0;
++	if (out_hw_disarmed)
++		*out_hw_disarmed = false;
 +
 +	is_clear = (new->it_value.tv_sec == 0 && new->it_value.tv_nsec == 0);
 +	if (!is_clear) {
@@ -176,48 +226,102 @@ index 79122fb..54a2c40 100644
 +	}
 +
 +	mutex_lock(&poweroff_alarm_mutex);
++	timerfd_poa_save_snapshot(&poweroff_alarm_state, &prev);
 +	/* Pairs with atomic_inc_return() in timerfd_poweroff_rtc_{add,remove}_dev(). */
 +	smp_rmb();
 +	seq_before = atomic_read(&poweroff_rtc_add_seq);
 +	{
 +		int rem_before = atomic_read(&poweroff_rtc_remove_seq);
 +
-+		rc = timerfd_poa_apply_locked(&poweroff_alarm_state,
-+					      &timerfd_poa_kernel_rtc_ops, NULL,
-+					      is_clear, target_sec, target_nsec,
-+					      ktime_get_real_seconds());
++		rc = timerfd_poa_apply_ex_locked(&poweroff_alarm_state,
++						 &timerfd_poa_kernel_rtc_ops,
++						 NULL, is_clear, target_sec,
++						 target_nsec,
++						 ktime_get_real_seconds(),
++						 &hw_disarmed);
 +		/* Pairs with atomic_inc_return() in timerfd_poweroff_rtc_add_dev(). */
 +		smp_rmb();
 +		if (rc == -ENODEV &&
 +		    atomic_read(&poweroff_rtc_add_seq) != seq_before) {
++			bool clear_hw_mutated = false;
++
 +			rem_before = atomic_read(&poweroff_rtc_remove_seq);
-+			rc = timerfd_poa_sync_locked(&poweroff_alarm_state,
-+						     &timerfd_poa_kernel_rtc_ops,
-+						     NULL,
-+						     ktime_get_real_seconds(),
-+						     true);
++			rc = timerfd_poa_sync_ex_locked(&poweroff_alarm_state,
++							&timerfd_poa_kernel_rtc_ops,
++							NULL,
++							ktime_get_real_seconds(),
++							true,
++							&clear_hw_mutated);
++			if (rc < 0 && !timerfd_poa_is_transient_err(rc))
++				hw_disarmed = timerfd_poa_recover_perm_err_locked(
++					&poweroff_alarm_state,
++					&timerfd_poa_kernel_rtc_ops, NULL,
++					&prev, clear_hw_mutated,
++					ktime_get_real_seconds());
 +		}
-+		if (rc == 0)
++		if (rc == 0) {
 +			poweroff_rtc_seen_remove_seq = rem_before;
++			poweroff_alarm_transient_retries = 0U;
++		} else if (timerfd_poa_is_transient_err(rc)) {
++			poweroff_alarm_transient_retries = 0U;
++		}
++		if (out_prev)
++			*out_prev = prev;
++		if (out_gen)
++			*out_gen = poweroff_alarm_state.generation;
++		if (out_hw_disarmed)
++			*out_hw_disarmed = hw_disarmed;
 +	}
 +	mutex_unlock(&poweroff_alarm_mutex);
 +
-+	if (rc == -EINTR)
-+		schedule_work(&poweroff_alarm_sync_work);
++	transient = timerfd_poa_is_transient_err(rc);
++	if (transient && rc != -ENODEV)
++		mod_delayed_work(system_wq, &poweroff_alarm_sync_work,
++				 msecs_to_jiffies(50));
 +
-+	if (rc == 0)
++	if (rc == 0) {
++		if (out_applied)
++			*out_applied = true;
 +		pr_info_ratelimited("timerfd: CLOCK_POWEROFF_ALARM %s rtc=%s target=%lld\n",
 +				    is_clear ? "cleared" : "armed",
 +				    timerfd_poa_rtc_dev_name(),
 +				    (long long)target_sec);
-+	else if (rc == -ENODEV)
-+		pr_info_ratelimited("timerfd: CLOCK_POWEROFF_ALARM deferred (%s unavailable, clear=%d target=%lld)\n",
-+				    timerfd_poa_rtc_dev_name(), is_clear ? 1 : 0,
-+				    (long long)target_sec);
-+	else
-+		pr_warn_ratelimited("timerfd: CLOCK_POWEROFF_ALARM sync rc=%d (rtc=%s clear=%d target=%lld)\n",
++		return 0;
++	}
++	if (transient) {
++		if (out_applied)
++			*out_applied = true;
++		pr_info_ratelimited("timerfd: CLOCK_POWEROFF_ALARM deferred rc=%d (rtc=%s clear=%d target=%lld)\n",
 +				    rc, timerfd_poa_rtc_dev_name(),
 +				    is_clear ? 1 : 0, (long long)target_sec);
++		return 0;
++	}
++
++	pr_err_ratelimited("timerfd: CLOCK_POWEROFF_ALARM permanent RTC failure rc=%d (rtc=%s clear=%d target=%lld hw_disarmed=%d)\n",
++			   rc, timerfd_poa_rtc_dev_name(),
++			   is_clear ? 1 : 0, (long long)target_sec,
++			   hw_disarmed ? 1 : 0);
++	return rc;
++}
++
++static bool timerfd_poweroff_alarm_rollback(
++	const struct timerfd_poa_snapshot *prev, u64 expected_gen)
++{
++	bool hw_disarmed = false;
++	int rc;
++
++	mutex_lock(&poweroff_alarm_mutex);
++	rc = timerfd_poa_rollback_ex_locked(&poweroff_alarm_state,
++					    &timerfd_poa_kernel_rtc_ops, NULL,
++					    prev, expected_gen,
++					    ktime_get_real_seconds(),
++					    &hw_disarmed);
++	mutex_unlock(&poweroff_alarm_mutex);
++
++	if (timerfd_poa_is_transient_err(rc) && rc != -ENODEV)
++		mod_delayed_work(system_wq, &poweroff_alarm_sync_work,
++				 msecs_to_jiffies(50));
++	return hw_disarmed;
 +}
 +
 +static int timerfd_poweroff_rtc_add_dev(struct device *dev)
@@ -225,7 +329,7 @@ index 79122fb..54a2c40 100644
 +	if (strcmp(dev_name(dev), timerfd_poa_rtc_dev_name()) == 0) {
 +		/* Full memory barrier before scheduling deferred replay work. */
 +		atomic_inc_return(&poweroff_rtc_add_seq);
-+		schedule_work(&poweroff_alarm_sync_work);
++		mod_delayed_work(system_wq, &poweroff_alarm_sync_work, 0);
 +	}
 +	return 0;
 +}
@@ -250,18 +354,45 @@ index 79122fb..54a2c40 100644
 +}
 +device_initcall(timerfd_poweroff_alarm_init);
 +#else
-+static inline void timerfd_poweroff_alarm_apply(int flags,
-+						const struct itimerspec64 *new)
++static inline int timerfd_poweroff_alarm_apply(
++	int flags, const struct itimerspec64 *new,
++	struct timerfd_poa_snapshot *out_prev, u64 *out_gen,
++	bool *out_applied, bool *out_hw_disarmed)
 +{
 +	(void)flags;
 +	(void)new;
++	if (out_prev)
++		memset(out_prev, 0, sizeof(*out_prev));
++	if (out_gen)
++		*out_gen = 0;
++	if (out_applied)
++		*out_applied = false;
++	if (out_hw_disarmed)
++		*out_hw_disarmed = false;
++	return 0;
++}
++
++static inline bool timerfd_poweroff_alarm_rollback(
++	const struct timerfd_poa_snapshot *prev, u64 expected_gen)
++{
++	(void)prev;
++	(void)expected_gen;
++	return false;
 +}
 +#endif
 +
  static inline bool isalarm(struct timerfd_ctx *ctx)
  {
  	return ctx->clockid == CLOCK_REALTIME_ALARM ||
-@@ -337,7 +558,8 @@ static void timerfd_show(struct seq_file *m, struct file *file)
+@@ -241,6 +585,7 @@ static int timerfd_release(struct inode *inode, struct file *file)
+ 		alarm_cancel(&ctx->t.alarm);
+ 	else
+ 		hrtimer_cancel(&ctx->t.tmr);
++	mutex_destroy(&ctx->poa_settime_mutex);
+ 	kfree_rcu(ctx, rcu);
+ 	return 0;
+ }
+@@ -337,7 +682,8 @@ static void timerfd_show(struct seq_file *m, struct file *file)
  		   "settime flags: 0%o\n"
  		   "it_value: (%llu, %llu)\n"
  		   "it_interval: (%llu, %llu)\n",
@@ -271,7 +402,7 @@ index 79122fb..54a2c40 100644
  		   (unsigned long long)ctx->ticks,
  		   ctx->settime_flags,
  		   (unsigned long long)value.tv_sec,
-@@ -399,11 +621,18 @@ SYSCALL_DEFINE2(timerfd_create, int, clockid, int, flags)
+@@ -399,11 +745,18 @@ SYSCALL_DEFINE2(timerfd_create, int, clockid, int, flags)
  	struct timerfd_ctx *ctx;
  	struct file *file;
  	char file_name_buf[32];
@@ -290,29 +421,102 @@ index 79122fb..54a2c40 100644
  	if ((flags & ~TFD_CREATE_FLAGS) ||
  	    (clockid != CLOCK_MONOTONIC &&
  	     clockid != CLOCK_REALTIME &&
-@@ -424,6 +653,7 @@ SYSCALL_DEFINE2(timerfd_create, int, clockid, int, flags)
+@@ -423,7 +776,9 @@ SYSCALL_DEFINE2(timerfd_create, int, clockid, int, flags)
+ 
  	init_waitqueue_head(&ctx->wqh);
  	spin_lock_init(&ctx->cancel_lock);
++	mutex_init(&ctx->poa_settime_mutex);
  	ctx->clockid = clockid;
 +	ctx->is_poweroff_alarm = is_poweroff_alarm;
  
  	if (isalarm(ctx))
  		alarm_init(&ctx->t.alarm,
-@@ -525,6 +755,8 @@ static int do_timerfd_settime(int ufd, int flags,
+@@ -456,11 +811,46 @@ SYSCALL_DEFINE2(timerfd_create, int, clockid, int, flags)
+ 	return ufd;
+ }
+ 
++static void timerfd_disarm_ctx(struct timerfd_ctx *ctx)
++{
++	static const struct itimerspec64 zero_ktmr = { };
++
++	timerfd_remove_cancel(ctx);
++	for (;;) {
++		spin_lock_irq(&ctx->wqh.lock);
++
++		if (isalarm(ctx)) {
++			if (alarm_try_to_cancel(&ctx->t.alarm) >= 0)
++				break;
++		} else {
++			if (hrtimer_try_to_cancel(&ctx->t.tmr) >= 0)
++				break;
++		}
++		spin_unlock_irq(&ctx->wqh.lock);
++
++		if (isalarm(ctx))
++			hrtimer_cancel_wait_running(&ctx->t.alarm.timer);
++		else
++			hrtimer_cancel_wait_running(&ctx->t.tmr);
++	}
++	/*
++	 * Disarm the timerfd's visible software timer/alarm state so
++	 * timerfd_gettime()/fdinfo/hrtimer strictly align with the
++	 * disarmed hardware RTC after a double-fault compensation failure.
++	 */
++	(void)timerfd_setup(ctx, 0, &zero_ktmr);
++	spin_unlock_irq(&ctx->wqh.lock);
++}
++
+ static int do_timerfd_settime(int ufd, int flags, 
+ 		const struct itimerspec64 *new,
+ 		struct itimerspec64 *old)
+ {
+ 	struct timerfd_ctx *ctx;
++	struct timerfd_poa_snapshot poa_prev;
++	u64 poa_gen = 0;
++	bool poa_applied = false;
++	bool poa_hw_disarmed = false;
+ 	int ret;
+ 
+ 	if ((flags & ~TFD_SETTIME_FLAGS) ||
+@@ -479,6 +869,18 @@ static int do_timerfd_settime(int ufd, int flags,
+ 	if (isalarm(ctx) && !capable(CAP_WAKE_ALARM))
+ 		return -EPERM;
+ 
++	if (ctx->is_poweroff_alarm) {
++		mutex_lock(&ctx->poa_settime_mutex);
++		ret = timerfd_poweroff_alarm_apply(flags, new, &poa_prev,
++						   &poa_gen, &poa_applied,
++						   &poa_hw_disarmed);
++		if (ret < 0) {
++			if (poa_hw_disarmed)
++				timerfd_disarm_ctx(ctx);
++			goto out_unlock_poa;
++		}
++	}
++
+ 	timerfd_setup_cancel(ctx, flags);
+ 
+ 	/*
+@@ -525,6 +927,13 @@ static int do_timerfd_settime(int ufd, int flags,
  	ret = timerfd_setup(ctx, flags, new);
  
  	spin_unlock_irq(&ctx->wqh.lock);
-+	if (!ret && ctx->is_poweroff_alarm)
-+		timerfd_poweroff_alarm_apply(flags, new);
++	if (ret && poa_applied) {
++		if (timerfd_poweroff_alarm_rollback(&poa_prev, poa_gen))
++			timerfd_disarm_ctx(ctx);
++	}
++out_unlock_poa:
++	if (ctx->is_poweroff_alarm)
++		mutex_unlock(&ctx->poa_settime_mutex);
  	return ret;
  }
  
 diff --git a/fs/timerfd_poweroff_alarm_core.h b/fs/timerfd_poweroff_alarm_core.h
 new file mode 100644
-index 0000000..2dccfa4
+index 0000000..2b6e5e2
 --- /dev/null
 +++ b/fs/timerfd_poweroff_alarm_core.h
-@@ -0,0 +1,218 @@
+@@ -0,0 +1,445 @@
 +/* SPDX-License-Identifier: GPL-2.0 */
 +/*
 + * timerfd_poweroff_alarm_core.h
@@ -343,6 +547,9 @@ index 0000000..2dccfa4
 +#include <stdbool.h>
 +#include <stddef.h>
 +#include <stdint.h>
++#ifndef EPROBE_DEFER
++#define EPROBE_DEFER	517
++#endif
 +typedef uint64_t u64;
 +typedef int64_t  s64;
 +typedef int32_t  s32;
@@ -351,9 +558,24 @@ index 0000000..2dccfa4
 +#define HMOS_CLOCK_POWEROFF_ALARM	12
 +#define TIMERFD_POA_S64_MAX		((s64)((~(u64)0) >> 1))
 +
++struct timerfd_poa_snapshot {
++	bool armed;
++	bool pending;
++	bool hw_desync;
++	s64 target_sec;
++	s32 target_nsec;
++};
++
++static inline bool timerfd_poa_is_transient_err(int err)
++{
++	return err == -ENODEV || err == -EINTR || err == -EAGAIN ||
++	       err == -EPROBE_DEFER || err == -EBUSY;
++}
++
 +struct timerfd_poa_state {
 +	bool armed;
 +	bool pending;
++	bool hw_desync;
 +	s64 target_sec;
 +	s32 target_nsec;
 +	u64 generation;
@@ -362,6 +584,8 @@ index 0000000..2dccfa4
 +	u64 defer_count;
 +	u64 replay_count;
 +	u64 error_count;
++	u64 comp_ok_count;
++	u64 comp_fail_count;
 +};
 +
 +struct timerfd_poa_rtc_ops {
@@ -378,6 +602,7 @@ index 0000000..2dccfa4
 +		return;
 +	st->armed = false;
 +	st->pending = false;
++	st->hw_desync = false;
 +	st->target_sec = 0;
 +	st->target_nsec = 0;
 +	st->generation = 0;
@@ -386,16 +611,47 @@ index 0000000..2dccfa4
 +	st->defer_count = 0;
 +	st->replay_count = 0;
 +	st->error_count = 0;
++	st->comp_ok_count = 0;
++	st->comp_fail_count = 0;
 +}
 +
-+static inline int timerfd_poa_sync_locked(struct timerfd_poa_state *st,
-+					  const struct timerfd_poa_rtc_ops *ops,
-+					  void *ops_ctx,
-+					  s64 fallback_now_sec,
-+					  bool is_replay)
++static inline void timerfd_poa_save_snapshot(const struct timerfd_poa_state *st,
++					     struct timerfd_poa_snapshot *snap)
++{
++	if (!st || !snap)
++		return;
++	snap->armed = st->armed;
++	snap->pending = st->pending;
++	snap->hw_desync = st->hw_desync;
++	snap->target_sec = st->target_sec;
++	snap->target_nsec = st->target_nsec;
++}
++
++static inline void timerfd_poa_revert_state_locked(
++	struct timerfd_poa_state *st,
++	const struct timerfd_poa_snapshot *snap)
++{
++	if (!st || !snap)
++		return;
++	st->armed = snap->armed;
++	st->pending = snap->pending;
++	st->hw_desync = snap->hw_desync;
++	st->target_sec = snap->target_sec;
++	st->target_nsec = snap->target_nsec;
++}
++
++static inline int timerfd_poa_sync_ex_locked(struct timerfd_poa_state *st,
++					     const struct timerfd_poa_rtc_ops *ops,
++					     void *ops_ctx,
++					     s64 fallback_now_sec,
++					     bool is_replay,
++					     bool *out_clear_hw_mutated)
 +{
 +	void *rtc;
 +	int err;
++
++	if (out_clear_hw_mutated)
++		*out_clear_hw_mutated = false;
 +
 +	if (!st || !ops || !ops->open || !ops->close || !ops->set_alarm)
 +		return -EINVAL;
@@ -421,29 +677,47 @@ index 0000000..2dccfa4
 +				dummy_sec = hw_sec;
 +		}
 +		err = ops->set_alarm(ops_ctx, rtc, false, dummy_sec);
-+		if (ops->alarm_irq_disable)
++		if (err == 0 && ops->alarm_irq_disable) {
 +			irq_err = ops->alarm_irq_disable(ops_ctx, rtc);
++			if (irq_err < 0 && out_clear_hw_mutated)
++				*out_clear_hw_mutated = true;
++		}
 +		ops->close(ops_ctx, rtc);
 +
-+		if (err == -ENODEV || err == -EINTR) {
-+			st->pending = true;
-+			st->defer_count++;
-+			return err;
-+		}
-+		if (irq_err == -ENODEV || irq_err == -EINTR) {
-+			st->pending = true;
-+			st->defer_count++;
-+			return irq_err;
-+		}
 +		{
-+			int final_err = err ? err : irq_err;
++			bool err_trans = timerfd_poa_is_transient_err(err);
++			bool irq_trans = timerfd_poa_is_transient_err(irq_err);
++			int perm_err = 0;
 +
-+			if (final_err < 0)
++			/*
++			 * Permanent hardware failures take precedence over transient
++			 * errors and MUST NOT be deferred or masked as successful replay.
++			 */
++			if (err < 0 && !err_trans)
++				perm_err = err;
++			else if (irq_err < 0 && !irq_trans)
++				perm_err = irq_err;
++
++			if (perm_err < 0) {
 +				st->error_count++;
++				st->pending = false;
++				return perm_err;
++			}
++			if (err_trans) {
++				st->pending = true;
++				st->defer_count++;
++				return err;
++			}
++			if (irq_trans) {
++				st->pending = true;
++				st->defer_count++;
++				return irq_err;
++			}
 +			st->pending = false;
++			st->hw_desync = false;
 +			if (is_replay)
 +				st->replay_count++;
-+			return final_err;
++			return 0;
 +		}
 +	}
 +
@@ -461,18 +735,104 @@ index 0000000..2dccfa4
 +		err = ops->set_alarm(ops_ctx, rtc, true, prog_sec);
 +		ops->close(ops_ctx, rtc);
 +
-+		if (err == -ENODEV || err == -EINTR) {
++		if (timerfd_poa_is_transient_err(err)) {
 +			st->pending = true;
 +			st->defer_count++;
 +			return err;
 +		}
-+		if (err < 0)
++		if (err < 0) {
 +			st->error_count++;
++			st->pending = false;
++			return err;
++		}
 +		st->pending = false;
++		st->hw_desync = false;
 +		if (is_replay)
 +			st->replay_count++;
-+		return err;
++		return 0;
 +	}
++}
++
++static inline int timerfd_poa_sync_locked(struct timerfd_poa_state *st,
++					  const struct timerfd_poa_rtc_ops *ops,
++					  void *ops_ctx,
++					  s64 fallback_now_sec,
++					  bool is_replay)
++{
++	bool clear_hw_mutated = false;
++	int rc;
++
++	rc = timerfd_poa_sync_ex_locked(st, ops, ops_ctx, fallback_now_sec,
++					is_replay, &clear_hw_mutated);
++	if (rc < 0 && !timerfd_poa_is_transient_err(rc) && clear_hw_mutated)
++		st->hw_desync = true;
++	return rc;
++}
++
++/*
++ * Reconcile software state with hardware RTC after a permanent error:
++ *   - If HW was not modified (!clear_hw_mutated), safely revert SW to prev.
++ *   - If set_alarm(false) succeeded before alarm_irq_disable() failed permanently:
++ *       * When prev was armed in HW, immediately attempt HW compensation write-back.
++ *       * If compensation succeeds, SW and HW are both restored to prev.
++ *       * If compensation also fails, mark SW unarmed + hw_desync=true so SW
++ *         never silently claims an armed alarm while HW RTC is unarmed.
++ *
++ * Returns true iff HW and POA state ended up disarmed after partial clear /
++ * double-fault, signaling the caller to disarm the timerfd's visible software
++ * timer state so fd, POA, AIE, and PMIC remain four-way coherent.
++ */
++static inline bool timerfd_poa_recover_perm_err_locked(
++	struct timerfd_poa_state *st,
++	const struct timerfd_poa_rtc_ops *ops,
++	void *ops_ctx,
++	const struct timerfd_poa_snapshot *prev,
++	bool clear_hw_mutated,
++	s64 fallback_now_sec)
++{
++	if (!st || !prev)
++		return false;
++
++	if (!clear_hw_mutated) {
++		timerfd_poa_revert_state_locked(st, prev);
++		return false;
++	}
++
++	if (prev->armed && !prev->pending) {
++		int comp_rc;
++
++		st->armed = true;
++		st->pending = false;
++		st->target_sec = prev->target_sec;
++		st->target_nsec = prev->target_nsec;
++		comp_rc = timerfd_poa_sync_ex_locked(st, ops, ops_ctx,
++						     fallback_now_sec, false,
++						     NULL);
++		if (comp_rc == 0) {
++			st->hw_desync = false;
++			st->comp_ok_count++;
++			return false;
++		}
++		st->armed = false;
++		st->pending = false;
++		st->target_sec = 0;
++		st->target_nsec = 0;
++		st->hw_desync = true;
++		st->comp_fail_count++;
++		return true;
++	}
++
++	if (prev->armed && prev->pending) {
++		timerfd_poa_revert_state_locked(st, prev);
++		return false;
++	}
++
++	st->armed = false;
++	st->pending = false;
++	st->target_sec = 0;
++	st->target_nsec = 0;
++	st->hw_desync = true;
++	return true;
 +}
 +
 +static inline void timerfd_poa_on_rtc_removed_locked(struct timerfd_poa_state *st)
@@ -481,26 +841,26 @@ index 0000000..2dccfa4
 +		st->pending = true;
 +}
 +
-+static inline int timerfd_poa_apply_locked(struct timerfd_poa_state *st,
-+					   const struct timerfd_poa_rtc_ops *ops,
-+					   void *ops_ctx,
-+					   bool is_clear,
-+					   s64 target_sec,
-+					   s32 target_nsec,
-+					   s64 fallback_now_sec)
++static inline int timerfd_poa_apply_ex_locked(struct timerfd_poa_state *st,
++					      const struct timerfd_poa_rtc_ops *ops,
++					      void *ops_ctx,
++					      bool is_clear,
++					      s64 target_sec,
++					      s32 target_nsec,
++					      s64 fallback_now_sec,
++					      bool *out_hw_disarmed)
 +{
-+	bool prev_armed, prev_pending;
-+	s64 prev_sec;
-+	s32 prev_nsec;
++	struct timerfd_poa_snapshot prev;
++	bool clear_hw_mutated = false;
 +	int rc;
++
++	if (out_hw_disarmed)
++		*out_hw_disarmed = false;
 +
 +	if (!st)
 +		return -EINVAL;
 +
-+	prev_armed = st->armed;
-+	prev_pending = st->pending;
-+	prev_sec = st->target_sec;
-+	prev_nsec = st->target_nsec;
++	timerfd_poa_save_snapshot(st, &prev);
 +
 +	st->generation++;
 +	if (is_clear) {
@@ -515,19 +875,90 @@ index 0000000..2dccfa4
 +		st->set_calls++;
 +	}
 +
-+	rc = timerfd_poa_sync_locked(st, ops, ops_ctx, fallback_now_sec, false);
-+	/*
-+	 * On a permanent arming rejection (e.g. -ERANGE / -EINVAL from
-+	 * rtc_valid_range before rtc_timer_remove), hardware still retains its
-+	 * previous alarm state; roll back software target state to stay coherent.
-+	 */
-+	if (!is_clear && rc < 0 && rc != -ENODEV && rc != -EINTR) {
-+		st->armed = prev_armed;
-+		st->pending = prev_pending;
-+		st->target_sec = prev_sec;
-+		st->target_nsec = prev_nsec;
++	rc = timerfd_poa_sync_ex_locked(st, ops, ops_ctx, fallback_now_sec,
++					false, &clear_hw_mutated);
++	if (rc < 0 && !timerfd_poa_is_transient_err(rc)) {
++		bool disarmed = timerfd_poa_recover_perm_err_locked(
++			st, ops, ops_ctx, &prev, clear_hw_mutated,
++			fallback_now_sec);
++
++		if (out_hw_disarmed)
++			*out_hw_disarmed = disarmed;
 +	}
 +	return rc;
++}
++
++static inline int timerfd_poa_apply_locked(struct timerfd_poa_state *st,
++					   const struct timerfd_poa_rtc_ops *ops,
++					   void *ops_ctx,
++					   bool is_clear,
++					   s64 target_sec,
++					   s32 target_nsec,
++					   s64 fallback_now_sec)
++{
++	return timerfd_poa_apply_ex_locked(st, ops, ops_ctx, is_clear,
++					   target_sec, target_nsec,
++					   fallback_now_sec, NULL);
++}
++
++/*
++ * Revert both software state and hardware RTC back to a saved pre-call snapshot
++ * if the subsequent timerfd_setup() fails (e.g. -ECANCELED), unless another
++ * concurrent caller has already superseded this generation.
++ */
++static inline int timerfd_poa_rollback_ex_locked(struct timerfd_poa_state *st,
++						 const struct timerfd_poa_rtc_ops *ops,
++						 void *ops_ctx,
++						 const struct timerfd_poa_snapshot *prev,
++						 u64 expected_gen,
++						 s64 fallback_now_sec,
++						 bool *out_hw_disarmed)
++{
++	struct timerfd_poa_snapshot before_rb;
++	bool clear_hw_mutated = false;
++	int rc;
++
++	if (out_hw_disarmed)
++		*out_hw_disarmed = false;
++
++	if (!st || !prev)
++		return -EINVAL;
++	if (st->generation != expected_gen)
++		return 0;
++
++	timerfd_poa_save_snapshot(st, &before_rb);
++	st->generation++;
++	st->armed = prev->armed;
++	st->target_sec = prev->target_sec;
++	st->target_nsec = prev->target_nsec;
++	if (prev->pending) {
++		st->pending = true;
++		return 0;
++	}
++	rc = timerfd_poa_sync_ex_locked(st, ops, ops_ctx, fallback_now_sec,
++					false, &clear_hw_mutated);
++	if (rc < 0 && !timerfd_poa_is_transient_err(rc)) {
++		bool disarmed = timerfd_poa_recover_perm_err_locked(
++			st, ops, ops_ctx, &before_rb, clear_hw_mutated,
++			fallback_now_sec);
++
++		st->hw_desync = true;
++		if (out_hw_disarmed)
++			*out_hw_disarmed = disarmed || !st->armed;
++	}
++	return rc;
++}
++
++static inline int timerfd_poa_rollback_locked(struct timerfd_poa_state *st,
++					      const struct timerfd_poa_rtc_ops *ops,
++					      void *ops_ctx,
++					      const struct timerfd_poa_snapshot *prev,
++					      u64 expected_gen,
++					      s64 fallback_now_sec)
++{
++	return timerfd_poa_rollback_ex_locked(st, ops, ops_ctx, prev,
++					      expected_gen, fallback_now_sec,
++					      NULL);
 +}
 +
 +#endif /* _FS_TIMERFD_POWEROFF_ALARM_CORE_H */

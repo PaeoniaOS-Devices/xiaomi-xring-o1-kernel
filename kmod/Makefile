@@ -13,7 +13,7 @@ all:
 	  --mod-src "$(ROOT)/kmod" \
 	  --out "$(OUT)" \
 	  --profile hmos-opt4 \
-	  --vmlinux-symvers "$(ROOT)/symvers/vmlinux-hmos-opt4-v332.symvers" \
+	  --vmlinux-symvers "$(ROOT)/symvers/vmlinux-hmos-opt4-v338.symvers" \
 	  --vendor-symvers \
 	  --make-arg 'KCFLAGS=-g0 -fno-ident'
 

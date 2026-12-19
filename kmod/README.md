@@ -8,4 +8,4 @@ Pure C sources (`GPL-2.0-only`, zero GOT `311/312` relocations) built against a 
 - `dijun_rekernel_hmos.c`: Event-driven binder/signal notification helper for frozen background tasks.
 - `dijun_pps_smartfv_unlock.c`: Optional PD-PPS charging curve research module (use at your own risk).
 
-Build & verify ABI/KCFI compliance via `scripts/build-extmod.sh` (requires [`UniOHOS/gki-sdk`](https://github.com/UniOHOS/gki-sdk) cloned to `.gki-sdk` or `GKI_SDK_TOOLS` set).
+Build & verify ABI/KCFI compliance via `scripts/build-extmod.sh` (requires [`PaeoniaOS/gki-sdk`](https://github.com/PaeoniaOS/gki-sdk) cloned to `.gki-sdk` or `GKI_SDK_TOOLS` set).

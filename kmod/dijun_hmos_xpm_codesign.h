@@ -181,10 +181,14 @@ enum dijun_process_ownerid_type {
 	PROCESS_OWNERID_DEBUG          = 3,
 	PROCESS_OWNERID_COMPAT         = 4,
 	PROCESS_OWNERID_EXTEND         = 5,
-	PROCESS_OWNERID_NWEB           = 6,
-	PROCESS_OWNERID_SHARED         = 7,
-	PROCESS_OWNERID_APP_TEMP_ALLOW = 8,
-	DIJUN_XPM_OWNERID_TYPE_MAX     = 32,
+	PROCESS_OWNERID_NWEB                = 6,
+	PROCESS_OWNERID_SHARED              = 7,
+	PROCESS_OWNERID_APP_TEMP_ALLOW      = 8,
+	PROCESS_OWNERID_NWEB_130            = 9,
+	PROCESS_OWNERID_APP_TEMP_ALLOW_130  = 10,
+	PROCESS_OWNERID_ENTERPRISE_RESIGN   = 11,
+	PROCESS_OWNERID_PROD_MAX            = 11,
+	DIJUN_XPM_OWNERID_TYPE_MAX          = 32,
 };
 
 #define DIJUN_XPM_PAGE_SIZE                4096ULL
@@ -1166,6 +1170,384 @@ static inline int dijun_codesign_validate_quota_cfg(const struct dijun_verity_qu
 	    cfg->max_files > DIJUN_VERITY_QUOTA_MAX_FILES)
 		return -EINVAL;
 	return 0;
+}
+
+/* -------------------------------------------------------------------------
+ * 5b. Production XPM owner policy, FS_IOC_ENABLE_CODE_SIGN ABI, and
+ *     canonical DER PKCS#7 signedAttrs OwnerId extractor (shared host+kernel)
+ * ------------------------------------------------------------------------- */
+#define DIJUN_FS_VERITY_CS_FLAG_MERKLE_INLINED	0x00000001U
+#define DIJUN_FS_VERITY_CS_FLAG_DESC_MASK	0x0000000fU
+#define DIJUN_FS_VERITY_CS_FLAG_ALL_MASK	0x0000006fU
+
+struct dijun_code_sign_enable_arg_abi {
+	uint32_t version;
+	uint32_t hash_algorithm;
+	uint32_t block_size;
+	uint32_t salt_size;
+	uint64_t salt_ptr;
+	uint32_t sig_size;
+	uint32_t __reserved1;
+	uint64_t sig_ptr;
+	uint64_t __reserved2[5];
+	uint32_t __reserved3;
+	uint32_t pgtypeinfo_size;
+	uint64_t pgtypeinfo_off;
+	uint64_t tree_offset;
+	uint64_t root_hash_ptr;
+	uint64_t data_size;
+	uint32_t flags;
+	uint32_t cs_version;
+};
+
+#define DIJUN_FS_IOC_ENABLE_CODE_SIGN \
+	_IOW('f', 200, struct dijun_code_sign_enable_arg_abi)
+
+_Static_assert(sizeof(struct dijun_code_sign_enable_arg_abi) == 128U,
+	       "code_sign_enable_arg ABI must be 128 bytes");
+_Static_assert(DIJUN_FS_IOC_ENABLE_CODE_SIGN == 0x408066c8UL,
+	       "FS_IOC_ENABLE_CODE_SIGN must equal 0x408066c8");
+
+static inline int dijun_codesign_validate_enable_arg(
+	const struct dijun_code_sign_enable_arg_abi *arg,
+	uint64_t file_size)
+{
+	uint64_t data_size;
+	uint32_t desc_flags;
+	size_t i;
+
+	if (!arg)
+		return -EFAULT;
+	if (arg->version != 1U || arg->cs_version > 2U)
+		return -EINVAL;
+	if (arg->__reserved1 != 0U || arg->__reserved3 != 0U)
+		return -EINVAL;
+	for (i = 0U; i < 5U; i++) {
+		if (arg->__reserved2[i] != 0ULL)
+			return -EINVAL;
+	}
+	if ((arg->flags & ~DIJUN_FS_VERITY_CS_FLAG_ALL_MASK) != 0U)
+		return -EINVAL;
+	if (arg->block_size < 1024U || arg->block_size > 4096U ||
+	    (arg->block_size & (arg->block_size - 1U)) != 0U)
+		return -EINVAL;
+	if (arg->hash_algorithm != 1U && arg->hash_algorithm != 2U)
+		return -EINVAL;
+	if (arg->salt_size > 32U)
+		return -EMSGSIZE;
+	if (arg->sig_size == 0U)
+		return -EINVAL;
+	if (arg->sig_size > (16384U - 256U))
+		return -EMSGSIZE;
+	if (arg->sig_ptr == 0ULL)
+		return -EFAULT;
+
+	desc_flags = arg->flags & DIJUN_FS_VERITY_CS_FLAG_DESC_MASK;
+	if (arg->data_size == 0ULL &&
+	    (desc_flags & DIJUN_FS_VERITY_CS_FLAG_MERKLE_INLINED) == 0U) {
+		data_size = file_size;
+	} else {
+		if (arg->data_size == 0ULL || arg->data_size > file_size)
+			return -EINVAL;
+		if (arg->data_size < file_size) {
+			if ((desc_flags & DIJUN_FS_VERITY_CS_FLAG_MERKLE_INLINED) == 0U)
+				return -EINVAL;
+			if ((arg->data_size & (DIJUN_XPM_PAGE_SIZE - 1ULL)) != 0ULL)
+				return -EINVAL;
+			if ((arg->data_size & ((uint64_t)arg->block_size - 1ULL)) != 0ULL)
+				return -EINVAL;
+		}
+		data_size = arg->data_size;
+	}
+
+	if (data_size < file_size) {
+		if ((arg->tree_offset & ((uint64_t)arg->block_size - 1ULL)) != 0ULL)
+			return -EINVAL;
+		if (arg->tree_offset < data_size || arg->tree_offset > file_size)
+			return -EINVAL;
+	} else if (arg->tree_offset != 0ULL) {
+		return -EINVAL;
+	}
+
+	if (arg->cs_version == 2U) {
+		if (arg->pgtypeinfo_off > file_size ||
+		    (uint64_t)arg->pgtypeinfo_size > file_size - arg->pgtypeinfo_off)
+			return -EINVAL;
+	} else if (arg->pgtypeinfo_off != 0ULL || arg->pgtypeinfo_size != 0U) {
+		return -EINVAL;
+	}
+
+	return 0;
+}
+
+static inline int dijun_der_read_tlv_portable(const uint8_t *buf, size_t len,
+					      size_t *pos, uint8_t *tag_out,
+					      const uint8_t **val_out,
+					      size_t *vlen_out)
+{
+	size_t p = *pos;
+	uint8_t tag, lb;
+	size_t vlen = 0U;
+
+	if (p + 2U > len)
+		return -EBADMSG;
+	tag = buf[p++];
+	lb = buf[p++];
+	if ((lb & 0x80U) == 0U) {
+		vlen = (size_t)lb;
+	} else {
+		unsigned int nbytes = (unsigned int)(lb & 0x7fU);
+		unsigned int i;
+
+		if (nbytes == 0U || nbytes > 4U || p + nbytes > len)
+			return -EBADMSG;
+		if (buf[p] == 0U)
+			return -EBADMSG;
+		for (i = 0U; i < nbytes; i++)
+			vlen = (vlen << 8U) | (size_t)buf[p++];
+		if (vlen < 128U)
+			return -EBADMSG;
+	}
+	if (vlen > len - p)
+		return -EBADMSG;
+	*tag_out = tag;
+	*val_out = buf + p;
+	*vlen_out = vlen;
+	*pos = p + vlen;
+	return 0;
+}
+
+/*
+ * Canonical DER CMS/PKCS#7 signedAttrs Huawei OwnerId extractor.
+ * Mirrors fs/verity/signature.c::fsverity_extract_pkcs7_ownerid().
+ * Only inspects SignerInfo.[0] signedAttrs (0xa0); never unsignedAttrs (0xa1).
+ */
+static inline int dijun_pkcs7_extract_ownerid(const uint8_t *sig, size_t sig_len,
+					      char *out, size_t out_cap)
+{
+	static const uint8_t oid_signed_data[] = {
+		0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02,
+	};
+	static const uint8_t oid_ownerid[] = {
+		0x2b, 0x06, 0x01, 0x04, 0x01, 0x8f, 0x5b,
+		0x02, 0x82, 0x78, 0x01, 0x04, 0x01,
+	};
+	size_t pos = 0U, ci_pos = 0U, sd_pos = 0U, sis_pos = 0U;
+	uint8_t tag = 0U;
+	const uint8_t *ci = NULL, *oid = NULL, *c0 = NULL, *sd = NULL;
+	const uint8_t *sis = NULL, *val = NULL;
+	size_t ci_len = 0U, oid_len = 0U, c0_len = 0U, sd_len = 0U;
+	size_t sis_len = 0U, vlen = 0U;
+	unsigned int signer_count = 0U;
+	bool found = false;
+
+	if (!out || out_cap == 0U)
+		return -EINVAL;
+	out[0] = '\0';
+	if (!sig || sig_len == 0U)
+		return -EBADMSG;
+
+	if (dijun_der_read_tlv_portable(sig, sig_len, &pos, &tag, &ci, &ci_len) ||
+	    tag != 0x30U || pos != sig_len)
+		return -EBADMSG;
+	if (dijun_der_read_tlv_portable(ci, ci_len, &ci_pos, &tag, &oid, &oid_len) ||
+	    tag != 0x06U || oid_len != sizeof(oid_signed_data) ||
+	    memcmp(oid, oid_signed_data, sizeof(oid_signed_data)) != 0)
+		return -EBADMSG;
+	if (dijun_der_read_tlv_portable(ci, ci_len, &ci_pos, &tag, &c0, &c0_len) ||
+	    tag != 0xa0U || ci_pos != ci_len)
+		return -EBADMSG;
+
+	pos = 0U;
+	if (dijun_der_read_tlv_portable(c0, c0_len, &pos, &tag, &sd, &sd_len) ||
+	    tag != 0x30U || pos != c0_len)
+		return -EBADMSG;
+	if (dijun_der_read_tlv_portable(sd, sd_len, &sd_pos, &tag, &val, &vlen) ||
+	    tag != 0x02U)
+		return -EBADMSG;
+	if (dijun_der_read_tlv_portable(sd, sd_len, &sd_pos, &tag, &val, &vlen) ||
+	    tag != 0x31U)
+		return -EBADMSG;
+	if (dijun_der_read_tlv_portable(sd, sd_len, &sd_pos, &tag, &val, &vlen) ||
+	    tag != 0x30U)
+		return -EBADMSG;
+	while (sd_pos < sd_len) {
+		if (dijun_der_read_tlv_portable(sd, sd_len, &sd_pos, &tag, &val, &vlen))
+			return -EBADMSG;
+		if (tag == 0xa0U || tag == 0xa1U)
+			continue;
+		if (tag == 0x31U && sd_pos == sd_len) {
+			sis = val;
+			sis_len = vlen;
+			break;
+		}
+		return -EBADMSG;
+	}
+	if (!sis || sis_len == 0U)
+		return -EBADMSG;
+
+	while (sis_pos < sis_len) {
+		const uint8_t *si = NULL;
+		size_t si_len = 0U, si_pos = 0U;
+
+		signer_count++;
+		if (signer_count > 1U)
+			return -EBADMSG;
+
+		if (dijun_der_read_tlv_portable(sis, sis_len, &sis_pos, &tag, &si, &si_len) ||
+		    tag != 0x30U)
+			return -EBADMSG;
+		if (dijun_der_read_tlv_portable(si, si_len, &si_pos, &tag, &val, &vlen) ||
+		    tag != 0x02U)
+			return -EBADMSG;
+		if (dijun_der_read_tlv_portable(si, si_len, &si_pos, &tag, &val, &vlen) ||
+		    (tag != 0x30U && tag != 0x80U))
+			return -EBADMSG;
+		if (dijun_der_read_tlv_portable(si, si_len, &si_pos, &tag, &val, &vlen) ||
+		    tag != 0x30U)
+			return -EBADMSG;
+		if (dijun_der_read_tlv_portable(si, si_len, &si_pos, &tag, &val, &vlen))
+			return -EBADMSG;
+		if (tag == 0xa0U) {
+			const uint8_t *sa = val;
+			size_t sa_len = vlen, sa_pos = 0U;
+
+			while (sa_pos < sa_len) {
+				const uint8_t *attr = NULL, *aoid = NULL;
+				const uint8_t *aset = NULL, *astr = NULL;
+				size_t attr_len = 0U, aoid_len = 0U;
+				size_t aset_len = 0U, astr_len = 0U;
+				size_t attr_pos = 0U, aset_pos = 0U, i;
+
+				if (dijun_der_read_tlv_portable(sa, sa_len, &sa_pos, &tag,
+								&attr, &attr_len) ||
+				    tag != 0x30U)
+					return -EBADMSG;
+				if (dijun_der_read_tlv_portable(attr, attr_len, &attr_pos,
+								&tag, &aoid, &aoid_len) ||
+				    tag != 0x06U)
+					return -EBADMSG;
+				if (aoid_len != sizeof(oid_ownerid) ||
+				    memcmp(aoid, oid_ownerid, sizeof(oid_ownerid)) != 0)
+					continue;
+				if (dijun_der_read_tlv_portable(attr, attr_len, &attr_pos,
+								&tag, &aset, &aset_len) ||
+				    tag != 0x31U || attr_pos != attr_len)
+					return -EBADMSG;
+				if (dijun_der_read_tlv_portable(aset, aset_len, &aset_pos,
+								&tag, &astr, &astr_len) ||
+				    tag != 0x0cU || aset_pos != aset_len)
+					return -EBADMSG;
+				if (astr_len == 0U || astr_len >= out_cap)
+					return -EBADMSG;
+				for (i = 0U; i < astr_len; i++) {
+					if (astr[i] < 0x21U || astr[i] > 0x7eU)
+						return -EBADMSG;
+				}
+				if (found) {
+					if (strlen(out) != astr_len ||
+					    memcmp(out, astr, astr_len) != 0)
+						return -EBADMSG;
+				} else {
+					memcpy(out, astr, astr_len);
+					out[astr_len] = '\0';
+					found = true;
+				}
+			}
+			if (dijun_der_read_tlv_portable(si, si_len, &si_pos, &tag, &val, &vlen))
+				return -EBADMSG;
+		}
+		if (tag != 0x30U)
+			return -EBADMSG;
+		if (dijun_der_read_tlv_portable(si, si_len, &si_pos, &tag, &val, &vlen) ||
+		    tag != 0x04U || vlen == 0U)
+			return -EBADMSG;
+		if (si_pos < si_len) {
+			if (dijun_der_read_tlv_portable(si, si_len, &si_pos, &tag, &val, &vlen) ||
+			    tag != 0xa1U || si_pos != si_len)
+				return -EBADMSG;
+		}
+	}
+	return signer_count == 1U ? 0 : -EBADMSG;
+}
+
+static inline int dijun_xpm_validate_prod_owner(uint32_t id_type,
+						const char owner[MAX_OWNERID_LEN])
+{
+	size_t len, i;
+
+	if (!owner)
+		return -EINVAL;
+	if (id_type < PROCESS_OWNERID_SYSTEM || id_type > PROCESS_OWNERID_PROD_MAX)
+		return -EINVAL;
+	len = strnlen(owner, MAX_OWNERID_LEN);
+	if (len >= MAX_OWNERID_LEN)
+		return -EINVAL;
+	for (i = len; i < MAX_OWNERID_LEN; i++) {
+		if (owner[i] != '\0')
+			return -EINVAL;
+	}
+	if (len == 0U &&
+	    (id_type == PROCESS_OWNERID_APP ||
+	     id_type == PROCESS_OWNERID_APP_TEMP_ALLOW ||
+	     id_type == PROCESS_OWNERID_APP_TEMP_ALLOW_130 ||
+	     id_type == PROCESS_OWNERID_ENTERPRISE_RESIGN))
+		return -EINVAL;
+	for (i = 0U; i < len; i++) {
+		unsigned char c = (unsigned char)owner[i];
+
+		if (c < 0x21U || c > 0x7eU)
+			return -EINVAL;
+	}
+	return 0;
+}
+
+/*
+ * Production XPM owner-policy decision model mirroring mm/dijun_xpm.c.
+ * Returns 0 on admit, -EACCES on owner/trust denial, -EKEYREJECTED on unsigned.
+ */
+static inline int dijun_xpm_eval_owner_policy(bool trust_root_ready,
+					      bool is_verity_signed,
+					      bool is_system_ro_erofs,
+					      uint32_t proc_id_type,
+					      bool proc_owner_locked,
+					      const char *proc_owner,
+					      const char *file_owner)
+{
+	if (!trust_root_ready)
+		return -EACCES;
+	if (is_system_ro_erofs)
+		return 0;
+	if (!is_verity_signed)
+		return -EKEYREJECTED;
+
+	if (!file_owner || file_owner[0] == '\0' ||
+	    strcmp(file_owner, "SHARED_LIB_ID") == 0 ||
+	    strcmp(file_owner, "SYSTEM_LIB_ID") == 0)
+		return 0;
+
+	if (!proc_owner_locked)
+		return -EACCES;
+	if (strcmp(file_owner, "DEBUG_LIB_ID") == 0)
+		return proc_id_type == PROCESS_OWNERID_DEBUG ? 0 : -EACCES;
+
+	if (proc_id_type < PROCESS_OWNERID_SYSTEM ||
+	    proc_id_type > PROCESS_OWNERID_PROD_MAX)
+		return -EACCES;
+	if (!proc_owner || proc_owner[0] == '\0')
+		return -EACCES;
+	return strcmp(proc_owner, file_owner) == 0 ? 0 : -EACCES;
+}
+
+static inline bool dijun_codesign_caller_allowed(uint32_t euid, bool has_cap_sys_admin)
+{
+	return euid == 0U || has_cap_sys_admin;
+}
+
+static inline bool dijun_xpm_ioctl_caller_allowed(bool trust_root_ready,
+						  bool has_cap_sys_admin)
+{
+	return trust_root_ready && has_cap_sys_admin;
 }
 
 /* -------------------------------------------------------------------------

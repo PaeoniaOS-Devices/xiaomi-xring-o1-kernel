@@ -196,6 +196,6 @@ module_init(dijun_pps_smartfv_unlock_init);
 module_exit(dijun_pps_smartfv_unlock_exit);
 
 MODULE_LICENSE("GPL");
-MODULE_AUTHOR("uniohos-bsp");
+MODULE_AUTHOR("paeoniaos-bsp");
 MODULE_DESCRIPTION("generic PD 3.0 PPS DIV_4 unlock & smart_fv=0 capacity release");
 MODULE_VERSION("1.0-postw48");
