@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
-# PaeoniaOS-Devices/xiaomi-xring-o1-kernel Pure-Source Hygiene & GPL-2.0 Audit Gate
+# PaeoniaOS-Devices/xiaomi-xring-o1-kernel Pure-Source Hygiene & GPL-2.0-only Audit Gate
 set -euo pipefail
 unset PYTHONHOME PYTHONPATH
 export PYTHONDONTWRITEBYTECODE=1
@@ -83,7 +83,7 @@ except subprocess.CalledProcessError:
     revs = subprocess.check_output(["git", "rev-list", "--no-merges", "--all"], text=True).splitlines()
 for rev in revs:
     msg = subprocess.check_output(["git", "show", "-s", "--format=%B", rev], text=True)
-    if "Signed-off-by:" not in msg:
+    if not re.search(r"^Signed-off-by:[ \t]+.+[ \t]+<[^<>\s@]+@[^<>\s@.]+(?:\.[^<>\s@.]+)+>[ \t\r]*$", msg, re.M):
         errs.append(f"missing_dco:{rev[:12]}")
 
 if errs:

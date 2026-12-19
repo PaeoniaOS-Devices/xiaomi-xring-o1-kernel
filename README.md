@@ -34,7 +34,7 @@ Platform-neutral base DeviceTrees are maintained separately upstream to avoid du
 
 ---
 
-## 3. Quick Start (30-Second Build & Verification)
+## 3. Quick Start (Build & Verification)
 
 ```bash
 # Clone upstream DeviceTree baseline & GKI SDK into .devicetree / .gki-sdk:
