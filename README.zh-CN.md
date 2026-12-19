@@ -2,11 +2,11 @@
 
 # PaeoniaOS-Devices/xiaomi-xring-o1-kernel
 
-[![CI 状态](https://github.com/PaeoniaOS-Devices/xiaomi-xring-o1-kernel/actions/workflows/ci.yml/badge.svg)](https://github.com/PaeoniaOS-Devices/xiaomi-xring-o1-kernel/actions/workflows/ci.yml) [![最新版本](https://img.shields.io/github/v/release/PaeoniaOS-Devices/xiaomi-xring-o1-kernel?include_prereleases&label=Release)](https://github.com/PaeoniaOS-Devices/xiaomi-xring-o1-kernel/releases) [![开源许可证: GPL-2.0-only](https://img.shields.io/badge/License-GPL--2.0--only-23644C)](LICENSE) [![官方文档站](https://img.shields.io/badge/Docs-PaeoniaOS_Portal-D62846)](https://paeoniaos.github.io/docs/zh/devices/xiaomi-dijun)
+[![CI 状态](https://github.com/PaeoniaOS-Devices/xiaomi-xring-o1-kernel/actions/workflows/ci.yml/badge.svg)](https://github.com/PaeoniaOS-Devices/xiaomi-xring-o1-kernel/actions/workflows/ci.yml) [![最新版本](https://img.shields.io/github/v/release/PaeoniaOS-Devices/xiaomi-xring-o1-kernel?include_prereleases&label=%E7%89%88%E6%9C%AC)](https://github.com/PaeoniaOS-Devices/xiaomi-xring-o1-kernel/releases) [![开源许可证：GPL-2.0-only](https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF%E8%AF%81-GPL--2.0--only-23644C)](LICENSE) [![官方文档站](https://img.shields.io/badge/%E6%96%87%E6%A1%A3-PaeoniaOS_%E4%B8%AD%E6%96%87%E9%97%A8%E6%88%B7-D62846)](https://paeoniaos.github.io/docs/zh/devices/xiaomi-dijun)
 
 **面向 PaeoniaOS / OpenHarmony 的小米玄戒 `XRING O1` Linux 6.18 特化内核补丁、增量叠加层与自定义 `.ko` 模块源码仓（`GPL-2.0-only`）**
 
-> **官方文档专题**：[Xiaomi 15S Pro（`dijun` / 玄戒 O1）内核与移植指南 — PaeoniaOS 文档站](https://paeoniaos.github.io/docs/zh/devices/xiaomi-dijun)  
+> **官方文档专题**：[Xiaomi 15S Pro（`dijun` / 玄戒 O1）内核与移植指南：PaeoniaOS 文档站](https://paeoniaos.github.io/docs/zh/devices/xiaomi-dijun)  
 > **开发阶段与合规说明**：PaeoniaOS 处于早期迭代阶段，接口与目录结构仍可能调整。公开仓库仅存放开源代码、构建配方与文档，不托管任何闭源固件或商业预编译镜像；完整合规与非官方关联说明见 [`LEGAL.zh-CN.md`](https://github.com/PaeoniaOS/.github/blob/main/LEGAL.zh-CN.md)。
 
 ---
@@ -29,12 +29,12 @@
 通用底包 `.dts` 源码统一维护在上游设备树仓库中，本仓仅保留 OpenHarmony / HarmonyOS 特化内核适配层：
 
 - **小米 15S Pro（`dijun`）多代通用纯文本设备树与自编内核基线（`OS2` / `OS3` / `OS4` / `custom-6.18`）**：[`Hi-Jiajun/xiaomi-dijun-devicetree`](https://github.com/Hi-Jiajun/xiaomi-dijun-devicetree)
-- **小米官方开源内核参考仓库（`Android 15 V` / `6.6.30`）**：[`MiCode/Xiaomi_Kernel_OpenSource` (`dijun-v-oss`)](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/tree/dijun-v-oss)
+- **小米官方开源内核参考仓库（`Android 15 V` / `6.6.30`）**：[`MiCode/Xiaomi_Kernel_OpenSource`（`dijun-v-oss`）](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/tree/dijun-v-oss)
 - **GKI ABI / KMI / KCFI / DTB 纯 Python 工具箱**：[`PaeoniaOS/gki-sdk`](https://github.com/PaeoniaOS/gki-sdk)
 
 ---
 
-## 3. 快速上手（30 秒构建与联动校验）
+## 3. 快速上手（构建与联动校验）
 
 ```bash
 # 拉取上游通用设备树仓与 GKI 工具箱：
@@ -48,7 +48,7 @@ make verify            # 运行叠加层编译、DTBO 合并与零二进制/DCO 
 
 ---
 
-## 4. 上下游协同与关联仓库
+## 4. 相关仓库
 
 - **官方文档站点**：[Xiaomi 15S Pro（`dijun`）专题文档](https://paeoniaos.github.io/docs/zh/devices/xiaomi-dijun)
 - **配套用户态 BSP 与机型索引**：[`PaeoniaOS-Devices/xiaomi-xring-o1-bsp`](https://github.com/PaeoniaOS-Devices/xiaomi-xring-o1-bsp) 与 [`PaeoniaOS/devices`](https://github.com/PaeoniaOS/devices)

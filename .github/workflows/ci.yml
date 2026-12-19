@@ -1,4 +1,4 @@
-name: xiaomi-xring-o1-kernel Pure-Source & GPL-2.0 Hygiene Gate
+name: xiaomi-xring-o1-kernel Pure-Source & GPL-2.0-only Hygiene Gate
 
 on:
   push:

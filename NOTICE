@@ -20,13 +20,13 @@ PaeoniaOS-Devices/xiaomi-xring-o1-kernel - License & Attribution Notice
 
 3. Upstream Attributions
    - Linux Kernel Contributors (`GPL-2.0-only`): mainline Linux 6.18 LTS base.
-   - X-Ring technologies Inc. / XRing Technologies Co., Ltd. (`GPL-2.0`):
+   - X-Ring technologies Inc. / XRing Technologies Co., Ltd. (`GPL-2.0-only`):
      `include/dt-bindings/xring/*.h` and XRING O1 optimization headers/patches.
    - Yann Collet & Sven Schmidt (`BSD-2-Clause` / `GPL-2.0-only`): upstream
      LZ4 reference primitives referenced in `patches/10-xring-opt/`.
-   - AnyHarmonyOSNext (`GPL-2.0`): early OpenHarmony kernel IPC compatibility
+   - AnyHarmonyOSNext (`GPL-2.0-only`): early OpenHarmony kernel IPC compatibility
      concepts acknowledged in `patches/20-hmos/0001-dijun-hmos-ipc-readonly-typed-api-v2.patch`.
-   - Re-Kernel (`GPL-2.0`): binder/netlink frozen-task wakeup design reference
+   - Re-Kernel (`GPL-2.0-only`): binder/netlink frozen-task wakeup design reference
      acknowledged in `kmod/dijun_rekernel_hmos.c`.
 
 4. Zero Proprietary Binary Hosting

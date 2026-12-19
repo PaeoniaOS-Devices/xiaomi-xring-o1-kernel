@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: GPL-2.0
+# SPDX-License-Identifier: GPL-2.0-only
 """Verify ThinLTO Module.symvers & companion module against offline 5-partition in-board .ko modules.
 
 Supports both legacy Linux __versions sections and Linux 6.18+
