@@ -42,8 +42,7 @@ git clone https://github.com/Hi-Jiajun/xiaomi-dijun-devicetree.git .devicetree
 git clone https://github.com/PaeoniaOS/gki-sdk.git .gki-sdk
 
 make overlays          # Compile incremental .dtbo overlays
-make dtboimg-hmos      # Merge hmos-usb-peripheral.dts onto upstream xiaomi-dijun-devicetree
-make verify            # Run overlay, DTBO merge, and zero-binary/DCO hygiene gate
+make dtboimg-hmos      # Merge hmos-usb-peripheral.dts onto upstream xiaomi-dijun-devicetree into dtbo-os4050-hmos.img
 ```
 
 ---
@@ -59,5 +58,5 @@ make verify            # Run overlay, DTBO merge, and zero-binary/DCO hygiene ga
 ## 5. License & Compliance
 
 - Licensed under **`GPL-2.0-only`** (see [`LICENSE`](LICENSE), [`COPYING`](COPYING), [`LICENSES/preferred/GPL-2.0`](LICENSES/preferred/GPL-2.0), [`LICENSES/exceptions/Linux-syscall-note`](LICENSES/exceptions/Linux-syscall-note), and [`NOTICE`](NOTICE); auxiliary build/audit scripts under [`LICENSE-MIT`](LICENSE-MIT)).
-- **Compliance & Contributing**: Source and configuration only (zero proprietary binaries); commits require DCO 1.1 sign-off (`git commit -s`). See [`LEGAL.md`](https://github.com/PaeoniaOS/.github/blob/main/LEGAL.md) and [`CONTRIBUTING.md`](https://github.com/PaeoniaOS/.github/blob/main/CONTRIBUTING.md).
+- **Compliance & Contributing**: Source and configuration only (zero proprietary binaries); commits require DCO 1.1 sign-off (`git commit -s`); run `make verify` (overlay build, DTBO merge, and zero-binary/DCO hygiene gate) before opening a PR. See [`LEGAL.md`](https://github.com/PaeoniaOS/.github/blob/main/LEGAL.md) and [`CONTRIBUTING.md`](https://github.com/PaeoniaOS/.github/blob/main/CONTRIBUTING.md).
 - **Non-Affiliation**: PaeoniaOS is not a standalone operating system; it is an independent open-source project porting HarmonyOS & OpenHarmony to non-native hardware, not affiliated with any silicon or device vendor; brand names are used solely for hardware compatibility identification.

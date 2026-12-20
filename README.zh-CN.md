@@ -43,7 +43,6 @@ git clone https://github.com/PaeoniaOS/gki-sdk.git .gki-sdk
 
 make overlays          # 编译增量 .dtbo 叠加层
 make dtboimg-hmos      # 基于上游 xiaomi-dijun-devicetree 合并生成 dtbo-os4050-hmos.img
-make verify            # 运行叠加层编译、DTBO 合并与零二进制/DCO 审计门禁
 ```
 
 ---
@@ -59,5 +58,5 @@ make verify            # 运行叠加层编译、DTBO 合并与零二进制/DCO 
 ## 5. 开源许可证与合规
 
 - 本仓库核心内容采用 **`GPL-2.0-only`**（详见 [`LICENSE`](LICENSE)、[`COPYING`](COPYING)、[`LICENSES/preferred/GPL-2.0`](LICENSES/preferred/GPL-2.0)、[`LICENSES/exceptions/Linux-syscall-note`](LICENSES/exceptions/Linux-syscall-note) 与 [`NOTICE`](NOTICE)；辅助构建与审计脚本采用 [`LICENSE-MIT`](LICENSE-MIT)）。
-- **开源合规与贡献**：仅接收纯文本源码与配置（不含任何闭源固件或编译二进制），提交须附带 DCO 1.1 签名（`git commit -s`），详见 [`LEGAL.zh-CN.md`](https://github.com/PaeoniaOS/.github/blob/main/LEGAL.zh-CN.md) 与 [`CONTRIBUTING.zh-CN.md`](https://github.com/PaeoniaOS/.github/blob/main/CONTRIBUTING.zh-CN.md)。
+- **开源合规与贡献**：仅接收纯文本源码与配置（不含任何闭源固件或编译二进制），提交须附带 DCO 1.1 签名（`git commit -s`），提交 PR 前可运行 `make verify`（含叠加层编译、DTBO 合并与零二进制/DCO 审计门禁）自检，详见 [`LEGAL.zh-CN.md`](https://github.com/PaeoniaOS/.github/blob/main/LEGAL.zh-CN.md) 与 [`CONTRIBUTING.zh-CN.md`](https://github.com/PaeoniaOS/.github/blob/main/CONTRIBUTING.zh-CN.md)。
 - **项目定位与非官方声明**：PaeoniaOS 并非独立操作系统，而是将 HarmonyOS 与 OpenHarmony 移植到非原生硬件的独立开源项目，与各芯片及终端厂商无隶属或背书关系，文中品牌名称仅用于硬件兼容说明。
