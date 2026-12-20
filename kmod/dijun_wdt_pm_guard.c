@@ -378,6 +378,6 @@ module_init(dijun_wdt_pm_guard_init);
 module_exit(dijun_wdt_pm_guard_exit);
 
 MODULE_LICENSE("GPL");
-MODULE_AUTHOR("UniOHOS Project");
+MODULE_AUTHOR("PaeoniaOS Project");
 MODULE_DESCRIPTION("Xiaomi 15S Pro (XRING O1) s2idle noirq hardware watchdog pause/resume guard");
 MODULE_VERSION("1.1-opt4");
