@@ -10,6 +10,6 @@
 
 ## `v0.1.0` (2026-11-29)
 
-- Initial HarmonyOS / PaeoniaOS Linux 6.18 kernel adaptation repository for Xiaomi `XRING O1` (`main`).
+- Initial OpenHarmony / HarmonyOS Linux 6.18 kernel adaptation repository for Xiaomi `XRING O1` (`main`, PaeoniaOS).
 - Decoupled platform-neutral base DeviceTrees to upstream [`Hi-Jiajun/xiaomi-dijun-devicetree`](https://github.com/Hi-Jiajun/xiaomi-dijun-devicetree), retaining strictly HarmonyOS incremental overlays (`overlays/hmos-usb-peripheral.dts`).
 - Added mandatory OpenHarmony IPC v2 + `F2FS` `HMFS ioctl` compatibility patches (`patches/20-hmos/`) and three custom zero-GOT `.ko` C sources (`kmod/`).
