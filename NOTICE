@@ -1,35 +1,201 @@
 PaeoniaOS-Devices/xiaomi-xring-o1-kernel - License & Attribution Notice
 
-1. Primary License (GPL-2.0-only)
-   The HarmonyOS-specific DeviceTree overlays (`overlays/`), kernel adaptation
-   patch stack (`patches/`), out-of-tree kernel module C sources (`kmod/`),
-   kernel configurations (`configs/6.18/`), and plain-text symbol tables
-   (`symvers/`, `vendor-modules.symvers`) are licensed under the GNU General
-   Public License, version 2 only (`GPL-2.0-only`). See `LICENSE`, `COPYING`,
-   `LICENSES/preferred/GPL-2.0`, and `LICENSES/exceptions/Linux-syscall-note`.
+1. Primary License (GPL-2.0-only) & Per-File GPL-Family SPDX Inventory
+   The repository default license is GNU General Public License, version 2 only
+   (`GPL-2.0-only`). See `LICENSE`, `COPYING`, `LICENSES/preferred/GPL-2.0`,
+   and `LICENSES/exceptions/Linux-syscall-note`. Unless explicitly listed in
+   Section 2 (`MIT`) below, source code, kernel adaptation patches (`patches/`),
+   kernel module sources (`kmod/` excluding `kmod/Makefile`), `include/dt-bindings/`,
+   `overlays/custom/*.dtso`, `configs/6.18/fragments/k1-bbml2-docker-podman.config`,
+   root `Makefile`, C/assembly tests (`tests/*.c`, `tests/xpm/*`), baseline
+   configs (`configs/6.18/*.{env,patches,config}` and `ksym-whitelist*.txt`
+   without per-file SPDX), and plain-text symbol tables (`symvers/`,
+   `vendor-modules.symvers`) are governed by `GPL-2.0-only` when distributed as
+   a combined kernel adaptation tree.
+
+   Exact per-file GPL-family SPDX expressions verified across all non-doc,
+   non-patch tracked source/config/test files (172 files total):
+   - `GPL-2.0-only` (30 files):
+     - Root `Makefile` (1)
+     - `configs/6.18/fragments/k1-bbml2-docker-podman.config` (1)
+     - `include/dt-bindings/` (13: `sound/madera.h`, `spmi/spmi.h`,
+       `thermal/thermal.h`, `xring/platform-specific/common/reset/xr_reset_common.h`,
+       `xring/platform-specific/common/tsens/vsens.h`, `xring/xr-clk-vote.h`,
+       `xring/xr-clock-base.h`, `xring/xr-heaps-dts.h`, `xring/xr-id.h`,
+       `xring/xr-o1-clock.h`, `xring/xr_thermal.h`, `xring/xr_thermal_cdev.h`,
+       `xring/xring_dt_debug.h`)
+     - `kmod/dijun_hmos_ipc/` (7: `binder.c`, `binder_alloc.c`,
+       `binder_alloc.h`, `binder_trace.h`, `dbitmap.h`, `private_api.c`,
+       `private_api.h`)
+     - `kmod/sharefs/` (7: `dentry.c`, `file.c`, `inode.c`, `lookup.c`,
+       `main.c`, `sharefs.h`, `super.c`)
+     - `tests/xpm/verify_5part_kmi_gate.py` (1)
+   - `GPL-2.0` (124 files):
+     - `kmod/` (97: `kmod/Kbuild`, `kmod/dijun_hmos_ipc/` 8 files, `kmod/hmdfs/`
+       57 files, `kmod/epfs/` 10 files, `kmod/sharefs/` 5 files, and 16
+       top-level `kmod/dijun_*.{c,h}` files excluding the two
+       `Linux-syscall-note` headers below)
+     - `include/dt-bindings/xring/` (2: `memlat_define.h`, `vote_mng_define.h`)
+     - `overlays/custom/` (2: `chosen-diag-example.dtso`,
+       `panthor-g925-experimental.dtso`)
+     - `tests/*.c` (6: `test_dijun_bbg_lun.c`, `test_dijun_poweroff_alarm.c`,
+       `test_dijun_wakelock_clamp.c`, `test_hmfs_ioctl_compat.c`,
+       `test_hmos_kmods_harden.c`, `test_r8r10_1c_memcg_kstate.c`)
+     - `tests/xpm/` (17: all files except `verify_5part_kmi_gate.py`)
+   - `GPL-2.0 WITH Linux-syscall-note` (2 files):
+     - `kmod/dijun_hmos_exagear.h`, `kmod/dijun_hmos_sec_dlp.h`
+   - `GPL-2.0-only WITH Linux-syscall-note` (1 file):
+     - `include/dt-bindings/input/linux-event-codes.h`
+   - `GPL-2.0-or-later` (9 files):
+     - `include/dt-bindings/xring/platform-specific/` (`asic/memory_layout.h`,
+       `hwlock/spin_lock_id.h`, `intr_ipc_acpu.h`, `ip_regulator_define.h`,
+       `ipc_resource.h`, `memory_layout.h`, `pmic/pmic_regulator_def.h`,
+       `wldo/wldo_regulator_def.h`, `xr_reset_resource.h`)
+   - `GPL-2.0+` (3 files):
+     - `include/dt-bindings/xring/xr-usb-combophy.h`,
+       `include/dt-bindings/xring/xr-usb-hsphy.h`,
+       `include/dt-bindings/xring/xr-usb-reset.h`
+   - `GPL-2.0 OR MIT` (2 files):
+     - `include/dt-bindings/interrupt-controller/arm-gic.h`,
+       `include/dt-bindings/interrupt-controller/irq.h`
+   - `(GPL-2.0 OR BSD-2-Clause)` (1 file):
+     - `include/dt-bindings/gpio/gpio.h`
+
    Platform-neutral base DeviceTree sources reside upstream in
    `https://github.com/Hi-Jiajun/xiaomi-dijun-devicetree` (`GPL-2.0-only`).
 
-2. Auxiliary Build & Verification Scripts (MIT)
-   Standalone host helper scripts (`scripts/`, `tools/build-dtbo-hmos.py`,
-   `tools/patch-module-crc.py`) and custom `.dtso` samples under
-   `overlays/custom/` are licensed under the MIT License (see `LICENSE-MIT`
-   and per-file SPDX headers). Generic GKI ELF/DTB/KMI/BTF analysis tools
-   reside solely in `https://github.com/PaeoniaOS/gki-sdk` (MIT) with zero
-   duplication.
+2. MIT-Licensed Overlays, Config Fragments, Makefiles & Helper Scripts (MIT)
+   The following exact 24 regular files (plus 1 relative symlink) declare
+   `SPDX-License-Identifier: MIT` (see `LICENSE-MIT`):
+   - `overlays/hmos-usb-peripheral.dts` (1 file; `overlays/hmos-xr-usb-peripheral.dtso`
+     is a relative symlink to it. Note: `overlays/custom/*.dtso` are `GPL-2.0`,
+     not `MIT`.)
+   - `configs/6.18/fragments/` (3 files: `hmos-opt4-v331.config`,
+     `hmos-xpm-61867.config`, `os4-ultra-v331.config`)
+   - `kmod/Makefile` (1 file; `kmod/Kbuild` and all `.c`/`.h`/`Kconfig` remain
+     `GPL-2.0` / `GPL-2.0-only` / `GPL-2.0 WITH Linux-syscall-note`)
+   - `scripts/*.sh` (11 files: `audit-public-ready.sh`, `build-extmod.sh`,
+     `build-kernel.sh`, `demo-patch.sh`, `dijun_opt4_v331_tune_ae.sh`,
+     `hotload_os4_15mods_4groups.sh`, `lib-baseline.sh`, `pack-boot.sh`,
+     `pack-vendor_boot.sh`, `resolve-build-timestamp.sh`, `verify.sh`)
+   - `tools/` (2 files: `build-dtbo-hmos.py`, `patch-module-crc.py`)
+   - `tests/test_*.py` (6 files: `test_android_container_kernel_options_gate.py`,
+     `test_build_timestamp.py`, `test_fs_kmods_p1_regressions.py`,
+     `test_kmi_and_build_gates.py`, `test_lts_61867_zram_manifest.py`,
+     `test_xhee2kvm_whitelist_opt.py`)
+   Generic GKI ELF/DTB/KMI/BTF analysis tools reside solely in
+   `https://github.com/PaeoniaOS/gki-sdk` (MIT) with zero duplication.
 
-3. Upstream Attributions
-   - Linux Kernel Contributors (`GPL-2.0-only`): mainline Linux 6.18 LTS base.
-   - X-Ring technologies Inc. / XRing Technologies Co., Ltd. (`GPL-2.0-only`):
-     `include/dt-bindings/xring/*.h` and XRING O1 optimization headers/patches.
-   - Yann Collet & Sven Schmidt (`BSD-2-Clause` / `GPL-2.0-only`): upstream
-     LZ4 reference primitives referenced in `patches/10-xring-opt/`.
-   - AnyHarmonyOSNext (`GPL-2.0-only`): early OpenHarmony kernel IPC compatibility
-     concepts acknowledged in `patches/20-hmos/0001-dijun-hmos-ipc-readonly-typed-api-v2.patch`.
-   - Re-Kernel (`GPL-2.0-only`): binder/netlink frozen-task wakeup design reference
-     acknowledged in `kmod/dijun_rekernel_hmos.c`.
+3. Verified Third-Party Copyright Notices & Upstream Attributions
+   All copyright statements below are transcribed strictly from verbatim source
+   headers verified in this repository:
+
+   - Linux Kernel Contributors (`GPL-2.0-only`):
+     Mainline Linux 6.18 LTS base and upstream binding headers.
+
+   - Google, Inc. / Google LLC (`GPL-2.0-only`):
+     - `kmod/dijun_hmos_ipc/binder.c`: Copyright (C) 2007-2008 Google, Inc.
+     - `kmod/dijun_hmos_ipc/binder_alloc.c`: Copyright (C) 2007-2017 Google, Inc.
+     - `kmod/dijun_hmos_ipc/binder_alloc.h`: Copyright (C) 2017 Google, Inc.
+     - `kmod/dijun_hmos_ipc/binder_trace.h`: Copyright (C) 2012 Google, Inc.
+     - `kmod/dijun_hmos_ipc/dbitmap.h`: Copyright 2024 Google LLC
+
+   - Huawei Technologies Co., Ltd. (`GPL-2.0` / `GPL-2.0-only`):
+     - `kmod/dijun_hmos_ipc/access_tokenid.c`,
+       `kmod/dijun_hmos_ipc/access_tokenid.h`:
+       Copyright (C) 2022-2023 Huawei Technologies Co., Ltd. All rights reserved.
+     - `kmod/epfs/` (8 files: `dentry.c`, `dir.c`, `epfs.h`, `file.c`,
+       `inode.c`, `internal.h`, `main.c`, `super.c`):
+       Copyright (c) 2022 Huawei Technologies Co., Ltd.
+       (`kmod/epfs/main.c` also lists author `weilongping@huawei.com`.)
+
+   - Huawei Device Co., Ltd. (`GPL-2.0` / `GPL-2.0-only`):
+     - `kmod/hmdfs/` (55 C/header files carrying verbatim headers):
+       - 47 files: Copyright (c) 2020-2021 Huawei Device Co., Ltd.
+       - `authority/config.c` (1 file):
+         Copyright (c) 2020-2025 Huawei Device Co., Ltd.
+       - `hmdfs_share.c`, `hmdfs_share.h` (2 files):
+         Copyright (c) 2021-2022 Huawei Device Co., Ltd.
+       - `file_cloud.c`, `hmdfs_dentryfile_cloud.c`,
+         `hmdfs_dentryfile_cloud.h`, `inode_cloud.c`,
+         `inode_cloud_merge.c` (5 files):
+         Copyright (c) 2023-2023 Huawei Device Co., Ltd.
+     - `kmod/sharefs/` (9 files: `authentication.c`, `authentication.h`,
+       `config.c`, `dentry.c`, `file.c`, `inode.c`, `lookup.c`, `main.c`,
+       `sharefs.h`):
+       Copyright (c) 2023 Huawei Device Co., Ltd.
+
+   - Wrapfs Upstream Authors (`GPL-2.0-only`, retained in 7 files under
+     `kmod/sharefs/`: `dentry.c`, `file.c`, `inode.c`, `lookup.c`, `main.c`,
+     `sharefs.h`, `super.c`):
+     - Copyright (c) 1998-2022 Erez Zadok
+     - Copyright (c) 2009 Shrikar Archak
+     - Copyright (c) 2003-2022 Stony Brook University
+     - Copyright (c) 2003-2022 The Research Foundation of SUNY
+
+   - X-Ring technologies Inc. / XRing Technologies Co., Ltd.
+     (`GPL-2.0` / `GPL-2.0-only`):
+     - `include/dt-bindings/xring/` (23 headers carrying verbatim notices):
+       - 3 files (`xr-usb-combophy.h`, `xr-usb-hsphy.h`, `xr-usb-reset.h`):
+         Copyright (C) 2022-2023, X-Ring technologies Inc., All rights reserved.
+       - 9 files under `include/dt-bindings/xring/platform-specific/`:
+         Copyright (C) 2022-2025, X-Ring technologies Inc., All rights reserved.
+       - `include/dt-bindings/xring/platform-specific/common/tsens/vsens.h`:
+         Copyright (C) 2024-2024, X-Ring technologies Inc., All rights reserved.
+       - 9 files (`memlat_define.h`, `xr_reset_common.h`, `vote_mng_define.h`,
+         `xr-clk-vote.h`, `xr-clock-base.h`, `xr-heaps-dts.h`, `xr-o1-clock.h`,
+         `xr_thermal.h`, `xring_dt_debug.h`):
+         Copyright (c) 2023-2023 XRing Technologies Co., Ltd.
+       - `include/dt-bindings/xring/xr_thermal_cdev.h`:
+         Copyright (c) 2024-2024 XRing Technologies Co., Ltd.
+     - Files added by `patches/10-xring-opt/0004-crypto-zram-xring-arm64-lz4p-and-mthp-batch.patch`
+       and `patches/30-lts-61867/0003-crypto-lib-lz4p-ultra-v331-core.patch`:
+       Copyright (C) 2024, X-Ring technologies Inc., All rights reserved.
+
+   - Upstream `include/dt-bindings/` Headers (non-xring):
+     - `include/dt-bindings/input/linux-event-codes.h`:
+       Copyright (c) 1999-2002 Vojtech Pavlik;
+       Copyright (c) 2015 Hans de Goede <hdegoede@redhat.com>
+     - `include/dt-bindings/sound/madera.h`:
+       Copyright (C) 2016-2017 Cirrus Logic, Inc. and Cirrus Logic
+       International Semiconductor Ltd.
+     - `include/dt-bindings/spmi/spmi.h`:
+       Copyright (c) 2013, The Linux Foundation. All rights reserved.
+     - `include/dt-bindings/thermal/thermal.h`:
+       Copyright (C) 2013 Texas Instruments
+
+   - Yann Collet & Sven Schmidt (`BSD-2-Clause` / `GPL-2.0-only`):
+     Upstream LZ4 implementation (`Copyright (C) 2011 - 2016, Yann Collet.`,
+     Linux kernel adaptation by `Sven Schmidt`) referenced in files added by
+     `patches/10-xring-opt/0004-crypto-zram-xring-arm64-lz4p-and-mthp-batch.patch`
+     and `patches/30-lts-61867/0003-crypto-lib-lz4p-ultra-v331-core.patch`.
+
+   - AnyHarmonyOSNext (`GPL-2.0` / `GPL-2.0-only`):
+     Early OpenHarmony kernel IPC compatibility design acknowledged in
+     `kmod/dijun_hmos_ipc/dijun_hmos_ipc_api_v2.h`,
+     `patches/20-hmos/0001-dijun-hmos-ipc-readonly-typed-api-v2.patch`, and
+     `patches/30-lts-61867/0008-dijun-hmos-ipc-readonly-typed-api-v2-61867-rebase.patch`.
+
+   - Re-Kernel Design Reference:
+     Frozen-task binder/netlink wakeup architectural reference acknowledged by
+     module lineage in `kmod/dijun_rekernel_hmos.c`.
+
+   - Interoperability Specification Citations (No Third-Party Code Copied):
+     Comments in `kmod/dijun_hmos_exagear.h`, `kmod/dijun_hmos_net_mem_qos.h`,
+     `kmod/dijun_hmos_sec_dlp.h`, `kmod/dijun_hmos_syscompat.h`, and
+     `kmod/dijun_hmos_xpm_codesign.h` document interface compatibility notes
+     targeting Huawei/HarmonyOS userland contracts strictly for
+     interoperability.
 
 4. Zero Proprietary Binary Hosting
    This repository contains strictly pure UTF-8 text sources and valid relative
    symlinks. Zero compiled `.dtb`, `.dtbo`, `.ko`, or firmware binaries are
    stored in Git history.
+
+5. Non-Affiliation & Trademark Notice
+   PaeoniaOS is an independent open-source porting project and is not a
+   standalone operating system. It is not affiliated with, endorsed by, or
+   sponsored by Xiaomi Corporation, X-Ring technologies Inc., Huawei Technologies
+   Co., Ltd., Huawei Device Co., Ltd., Google LLC, OpenHarmony, or any other
+   brand owner. All trademarks and hardware identifiers are referenced solely
+   for interoperability and device compatibility identification.
