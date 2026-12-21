@@ -2,11 +2,11 @@
 
 # PaeoniaOS-Devices/xiaomi-xring-o1-kernel
 
-[![CI](https://github.com/PaeoniaOS-Devices/xiaomi-xring-o1-kernel/actions/workflows/ci.yml/badge.svg)](https://github.com/PaeoniaOS-Devices/xiaomi-xring-o1-kernel/actions/workflows/ci.yml) [![Latest Release](https://img.shields.io/github/v/release/PaeoniaOS-Devices/xiaomi-xring-o1-kernel?include_prereleases&label=Release)](https://github.com/PaeoniaOS-Devices/xiaomi-xring-o1-kernel/releases) [![License: GPL-2.0-only](https://img.shields.io/badge/License-GPL--2.0--only-23644C)](LICENSE) [![Docs Portal](https://img.shields.io/badge/Docs-PaeoniaOS_Portal-D62846)](https://paeoniaos.github.io/docs/devices/xiaomi-dijun)
+[![CI](https://github.com/PaeoniaOS-Devices/xiaomi-xring-o1-kernel/actions/workflows/ci.yml/badge.svg)](https://github.com/PaeoniaOS-Devices/xiaomi-xring-o1-kernel/actions/workflows/ci.yml) [![Latest Release](https://img.shields.io/github/v/release/PaeoniaOS-Devices/xiaomi-xring-o1-kernel?include_prereleases&label=Release)](https://github.com/PaeoniaOS-Devices/xiaomi-xring-o1-kernel/releases) [![License: GPL-2.0-only](https://img.shields.io/badge/License-GPL--2.0--only-23644C)](LICENSE) [![Docs Portal](https://img.shields.io/badge/Docs-PaeoniaOS_Portal-D62846)](https://paeoniaos.com/devices/xiaomi-dijun)
 
 **OpenHarmony / HarmonyOS Linux 6.18 Kernel Adaptation, Incremental Overlays, and Custom `.ko` Modules for Xiaomi `XRING O1` (`GPL-2.0-only`)**
 
-> **Official Documentation**: [Xiaomi 15S Pro (`dijun` / `XRING O1`) Kernel & Porting Guide — PaeoniaOS Docs Portal](https://paeoniaos.github.io/docs/devices/xiaomi-dijun)  
+> **Official Documentation**: [Xiaomi 15S Pro (`dijun` / `XRING O1`) Kernel & Porting Guide — PaeoniaOS Docs Portal](https://paeoniaos.com/devices/xiaomi-dijun)  
 > **Project Scope & Compliance**: **Bringing HarmonyOS to more devices.** PaeoniaOS is **not a standalone operating system**; it is an open-source project porting HarmonyOS & OpenHarmony to non-native hardware (BSP, verification, recovery, and tooling). Currently under active development with zero proprietary firmware or prebuilt commercial images hosted; see [`LEGAL.md`](https://github.com/PaeoniaOS/.github/blob/main/LEGAL.md).
 
 ---
@@ -49,7 +49,7 @@ make dtboimg-hmos      # Merge hmos-usb-peripheral.dts onto upstream xiaomi-diju
 
 ## 4. Upstream & Downstream Ecosystem
 
-- **Official Documentation Portal**: [Xiaomi 15S Pro (`dijun`) Device Guide](https://paeoniaos.github.io/docs/devices/xiaomi-dijun)
+- **Official Documentation Portal**: [Xiaomi 15S Pro (`dijun`) Device Guide](https://paeoniaos.com/devices/xiaomi-dijun)
 - **Userspace BSP & Device Registry**: [`PaeoniaOS-Devices/xiaomi-xring-o1-bsp`](https://github.com/PaeoniaOS-Devices/xiaomi-xring-o1-bsp) and [`PaeoniaOS/devices`](https://github.com/PaeoniaOS/devices)
 - **Open-Source Driver Modules (`K-Track`)**: [`Hi-Jiajun/xiaomi-xring-o1-kernel-modules`](https://github.com/Hi-Jiajun/xiaomi-xring-o1-kernel-modules)
 

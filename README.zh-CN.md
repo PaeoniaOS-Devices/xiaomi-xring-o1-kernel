@@ -2,11 +2,11 @@
 
 # PaeoniaOS-Devices/xiaomi-xring-o1-kernel
 
-[![CI 状态](https://github.com/PaeoniaOS-Devices/xiaomi-xring-o1-kernel/actions/workflows/ci.yml/badge.svg)](https://github.com/PaeoniaOS-Devices/xiaomi-xring-o1-kernel/actions/workflows/ci.yml) [![最新版本](https://img.shields.io/github/v/release/PaeoniaOS-Devices/xiaomi-xring-o1-kernel?include_prereleases&label=%E7%89%88%E6%9C%AC)](https://github.com/PaeoniaOS-Devices/xiaomi-xring-o1-kernel/releases) [![开源许可证：GPL-2.0-only](https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF%E8%AF%81-GPL--2.0--only-23644C)](LICENSE) [![官方文档站](https://img.shields.io/badge/%E6%96%87%E6%A1%A3-PaeoniaOS_%E4%B8%AD%E6%96%87%E9%97%A8%E6%88%B7-D62846)](https://paeoniaos.github.io/docs/zh/devices/xiaomi-dijun)
+[![CI 状态](https://github.com/PaeoniaOS-Devices/xiaomi-xring-o1-kernel/actions/workflows/ci.yml/badge.svg)](https://github.com/PaeoniaOS-Devices/xiaomi-xring-o1-kernel/actions/workflows/ci.yml) [![最新版本](https://img.shields.io/github/v/release/PaeoniaOS-Devices/xiaomi-xring-o1-kernel?include_prereleases&label=%E7%89%88%E6%9C%AC)](https://github.com/PaeoniaOS-Devices/xiaomi-xring-o1-kernel/releases) [![开源许可证：GPL-2.0-only](https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF%E8%AF%81-GPL--2.0--only-23644C)](LICENSE) [![官方文档站](https://img.shields.io/badge/%E6%96%87%E6%A1%A3-PaeoniaOS_%E4%B8%AD%E6%96%87%E9%97%A8%E6%88%B7-D62846)](https://paeoniaos.com/zh/devices/xiaomi-dijun)
 
 **面向 HarmonyOS 与 OpenHarmony 移植（PaeoniaOS）的小米玄戒 `XRING O1` Linux 6.18 特化内核补丁、增量叠加层与自定义 `.ko` 模块源码仓（`GPL-2.0-only`）**
 
-> **官方文档专题**：[Xiaomi 15S Pro（`dijun` / 玄戒 O1）内核与移植指南：PaeoniaOS 文档站](https://paeoniaos.github.io/docs/zh/devices/xiaomi-dijun)  
+> **官方文档专题**：[Xiaomi 15S Pro（`dijun` / 玄戒 O1）内核与移植指南：PaeoniaOS 文档站](https://paeoniaos.com/zh/devices/xiaomi-dijun)  
 > **项目定位与合规说明**：**把鸿蒙带到更多设备。** PaeoniaOS **并非独立操作系统**，而是将 HarmonyOS 与 OpenHarmony 移植到非原生硬件的开源项目（提供硬件适配层、内核校验、图形恢复与测试工具）。当前处于早期迭代阶段，公开仓库不托管闭源固件或商业预编译镜像；完整合规与非官方关联说明见 [`LEGAL.zh-CN.md`](https://github.com/PaeoniaOS/.github/blob/main/LEGAL.zh-CN.md)。
 
 ---
@@ -49,7 +49,7 @@ make dtboimg-hmos      # 基于上游 xiaomi-dijun-devicetree 合并生成 dtbo-
 
 ## 4. 相关仓库
 
-- **官方文档站点**：[Xiaomi 15S Pro（`dijun`）专题文档](https://paeoniaos.github.io/docs/zh/devices/xiaomi-dijun)
+- **官方文档站点**：[Xiaomi 15S Pro（`dijun`）专题文档](https://paeoniaos.com/zh/devices/xiaomi-dijun)
 - **配套用户态 BSP 与机型索引**：[`PaeoniaOS-Devices/xiaomi-xring-o1-bsp`](https://github.com/PaeoniaOS-Devices/xiaomi-xring-o1-bsp) 与 [`PaeoniaOS/devices`](https://github.com/PaeoniaOS/devices)
 - **开源驱动模块独立轨**：[`Hi-Jiajun/xiaomi-xring-o1-kernel-modules`](https://github.com/Hi-Jiajun/xiaomi-xring-o1-kernel-modules)
 
