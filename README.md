@@ -15,7 +15,7 @@ Linux 6.18 kernel patch stacks, incremental DTBO overlays, and out-of-tree modul
 </div>
 
 > [!NOTE]
-> PaeoniaOS brings HarmonyOS and OpenHarmony to non-native hardware and is not a standalone operating system. Repositories hold only open-source code, configs, and documentation; no firmware or prebuilt images are hosted. See [`LEGAL.md`](https://github.com/PaeoniaOS/.github/blob/main/LEGAL.md).
+> PaeoniaOS is not a standalone operating system; it provides open-source porting code for HarmonyOS and OpenHarmony with zero hosted firmware ([`LEGAL.md`](https://github.com/PaeoniaOS/.github/blob/main/LEGAL.md)).
 
 <p align="center">
   <picture>
@@ -48,6 +48,8 @@ Linux 6.18 kernel patch stacks, incremental DTBO overlays, and out-of-tree modul
 
 Prerequisites: install `device-tree-compiler` (`dtc`) and clone both upstream [`Hi-Jiajun/xiaomi-dijun-devicetree`](https://github.com/Hi-Jiajun/xiaomi-dijun-devicetree) (into `.devicetree`) and [`PaeoniaOS/gki-sdk`](https://github.com/PaeoniaOS/gki-sdk) (into `.gki-sdk`) before running `make dtboimg-hmos` or `make verify`.
 
+CI scope: checks shell/Python syntax, overlay and DTBO merges against upstream `.devicetree` and `.gki-sdk`, and public hygiene; full kernel builds require a local Linux 6.18 source checkout.
+
 ```bash
 # Ubuntu / Debian: sudo apt-get install -y device-tree-compiler
 git clone https://github.com/Hi-Jiajun/xiaomi-dijun-devicetree.git .devicetree
@@ -77,4 +79,4 @@ make verify
 ## License
 
 - `GPL-2.0-only` ([`LICENSE`](LICENSE), [`COPYING`](COPYING), [`LICENSES/preferred/GPL-2.0`](LICENSES/preferred/GPL-2.0), [`LICENSES/exceptions/Linux-syscall-note`](LICENSES/exceptions/Linux-syscall-note), [`NOTICE`](NOTICE); helper scripts under [`LICENSE-MIT`](LICENSE-MIT)).
-- Source code and configuration only; no proprietary binaries. Please sign commits with `git commit -s` (DCO 1.1). Unofficial community project; see [`LEGAL.md`](https://github.com/PaeoniaOS/.github/blob/main/LEGAL.md) and [`CONTRIBUTING.md`](https://github.com/PaeoniaOS/.github/blob/main/CONTRIBUTING.md).
+Legal & DCO 1.1: [`LEGAL.md`](https://github.com/PaeoniaOS/.github/blob/main/LEGAL.md) | [`CONTRIBUTING.md`](https://github.com/PaeoniaOS/.github/blob/main/CONTRIBUTING.md).

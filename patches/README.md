@@ -8,12 +8,17 @@ All **35** `.patch` files under `patches/` target the Linux 6.18 kernel tree and
 
 ## 1. Patch Set Inventory (35 Patches Total)
 
-| Directory | Count | Role & Notes | Subdir Docs |
-| :--- | ---: | :--- | :--- |
-| `00-upstream-lts/` | 1 | `6.18.32 -> 6.18.65` KMI-safe mainline LTS backport reference (`0001-upstream-6.18.33-to-6.18.65-kmi-safe-backports.patch`, 78 files / 202 hunks) | [`README.md`](00-upstream-lts/README.md) |
-| `10-xring-opt/` | 12 | `XRING O1` platform optimization, KMI-5 shims, BBG/wakelock guards, ThinLTO, and `LZ4P` acceleration (`0001`..`0012`) | [`README.md`](10-xring-opt/README.md) |
-| `20-hmos/` | 9 | OpenHarmony / HarmonyOS kernel compatibility patches (`0001`..`0009`: IPC API v2, F2FS HMFS ioctl compat, fscrypt sysctl, SELinux classes, poweroff alarm, proc sched/xpm hooks, exec stack, XPM sealed window) | [`README.md`](20-hmos/README.md) |
-| `30-lts-61867/` | 13 | Rebased/split patches for `Linux 6.18.67-4k` LTS (`KMI_GENERATION=6`, `0001`..`0013`) paired with [`configs/6.18/baselines/6.18-lts-hmos.patches`](../configs/6.18/baselines/6.18-lts-hmos.patches) (22-patch ordered manifest) | [`README.md`](30-lts-61867/README.md) |
+| Directory | Count | Subdir Docs |
+| :--- | ---: | :--- |
+| `00-upstream-lts/` | 1 | [`README.md`](00-upstream-lts/README.md) |
+| `10-xring-opt/` | 12 | [`README.md`](10-xring-opt/README.md) |
+| `20-hmos/` | 9 | [`README.md`](20-hmos/README.md) |
+| `30-lts-61867/` | 13 | [`README.md`](30-lts-61867/README.md) |
+
+- **`00-upstream-lts/`**: `6.18.32 -> 6.18.65` KMI-safe mainline LTS backport reference (`0001-upstream-6.18.33-to-6.18.65-kmi-safe-backports.patch`, 78 files / 202 hunks).
+- **`10-xring-opt/`**: `XRING O1` platform optimization, KMI-5 shims, BBG/wakelock guards, ThinLTO, and `LZ4P` acceleration (`0001`..`0012`).
+- **`20-hmos/`**: OpenHarmony / HarmonyOS kernel compatibility patches (`0001`..`0009`: IPC API v2, F2FS HMFS ioctl compat, fscrypt sysctl, SELinux classes, poweroff alarm, proc sched/xpm hooks, exec stack, XPM sealed window).
+- **`30-lts-61867/`**: Rebased/split patches for `Linux 6.18.67-4k` LTS (`KMI_GENERATION=6`, `0001`..`0013`) paired with [`configs/6.18/baselines/6.18-lts-hmos.patches`](../configs/6.18/baselines/6.18-lts-hmos.patches) (22-patch ordered manifest).
 
 ### Third-Party Notices & Payload SPDX Declarations (14 of 35 Patches Add Files with SPDX)
 

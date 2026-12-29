@@ -8,12 +8,17 @@
 
 ## 1. 补丁目录总览（共 35 个补丁）
 
-| 子目录 | 数量 | 用途与说明 | 子目录文档 |
-| :--- | ---: | :--- | :--- |
-| `00-upstream-lts/` | 1 | `6.18.32 -> 6.18.65` 主线 KMI 安全回移参考补丁（`0001-upstream-6.18.33-to-6.18.65-kmi-safe-backports.patch`，78 文件 / 202 hunks） | [`README.zh-CN.md`](00-upstream-lts/README.zh-CN.md) |
-| `10-xring-opt/` | 12 | `XRING O1` 平台优化、KMI-5 零漂移垫片、BBG/wakelock 护栏、ThinLTO 与 `LZ4P` 加速补丁（`0001`..`0012`） | [`README.zh-CN.md`](10-xring-opt/README.zh-CN.md) |
-| `20-hmos/` | 9 | OpenHarmony / HarmonyOS 内核兼容补丁（`0001`..`0009`：IPC API v2、F2FS HMFS ioctl 兼容、fscrypt sysctl、SELinux 安全类、关机闹钟、proc 调度/XPM 钩子、exec 栈预扩与 XPM 封闭窗口） | [`README.zh-CN.md`](20-hmos/README.zh-CN.md) |
-| `30-lts-61867/` | 13 | 面向 `Linux 6.18.67-4k` LTS（`KMI_GENERATION=6`）的变基与拆分补丁（`0001`..`0013`），配合 22 补丁有序清单 [`configs/6.18/baselines/6.18-lts-hmos.patches`](../configs/6.18/baselines/6.18-lts-hmos.patches) 使用 | ``README.zh-CN.md`` |
+| 子目录 | 数量 | 子目录文档 |
+| :--- | ---: | :--- |
+| `00-upstream-lts/` | 1 | [`README.zh-CN.md`](00-upstream-lts/README.zh-CN.md) |
+| `10-xring-opt/` | 12 | [`README.zh-CN.md`](10-xring-opt/README.zh-CN.md) |
+| `20-hmos/` | 9 | [`README.zh-CN.md`](20-hmos/README.zh-CN.md) |
+| `30-lts-61867/` | 13 | ``README.zh-CN.md`` |
+
+- **`00-upstream-lts/`**：`6.18.32 -> 6.18.65` 主线 KMI 安全回移参考补丁（`0001-upstream-6.18.33-to-6.18.65-kmi-safe-backports.patch`，78 文件 / 202 hunks）。
+- **`10-xring-opt/`**：`XRING O1` 平台优化、KMI-5 零漂移垫片、BBG/wakelock 护栏、ThinLTO 与 `LZ4P` 加速补丁（`0001`..`0012`）。
+- **`20-hmos/`**：OpenHarmony / HarmonyOS 内核兼容补丁（`0001`..`0009`：IPC API v2、F2FS HMFS ioctl 兼容、fscrypt sysctl、SELinux 安全类、关机闹钟、proc 调度/XPM 钩子、exec 栈预扩与 XPM 封闭窗口）。
+- **`30-lts-61867/`**：面向 `Linux 6.18.67-4k` LTS（`KMI_GENERATION=6`）的变基与拆分补丁（`0001`..`0013`），配合 22 补丁有序清单 [`configs/6.18/baselines/6.18-lts-hmos.patches`](../configs/6.18/baselines/6.18-lts-hmos.patches) 使用。
 
 ### 补丁载荷内含第三方版权与 SPDX 声明（共 14/35 份补丁新增带 SPDX 文件）
 
