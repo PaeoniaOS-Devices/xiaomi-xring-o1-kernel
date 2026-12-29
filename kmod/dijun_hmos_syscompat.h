@@ -16,10 +16,14 @@
  *   2. /dev/encaps:
  *      - HongMeng-Kernel SGT-AL10 6.1.0 vfs_dev_encaps.h (magic 'E', minor 0x20,
  *        cmds 0x15..0x1C, 0x1E struct user_lv_encaps, and 0x1F SET_ULV_PROC_TYPE_CMD)
- *      - libhmencaps/encaps_str2int.cfg (core IDs 1..18 + extended IDs 19..26,
- *        10000..10002) & encaps_parser.c JSON grammar
+ *      - libhmencaps/encaps_str2int.cfg (core IDs 1..18 + extended IDs 19..29,
+ *        10000..10002; verified 1.13.0 sysmgr.elf encaps_ioctl @ 0x8fa38c handles
+ *        exact 6 cmds 0x40044518, 0x4008451a, 0x4008451b, 0x4008451c, 0x4010451e,
+ *        0x4004451f, all implemented with zero omissions) & encaps_parser.c
  *   3. Native container (aoco) handshake 3 nodes:
- *      - /proc/hongmeng_version (seq_file read + ioctl 0x4400 per CIL allowx)
+ *      - /proc/hongmeng_version (seq_file read + ioctl 0x4400 per CIL allowx;
+ *        defaults to 1.9.3 to preserve aoco contract tests, overridable via
+ *        module param hm_version)
  *      - /proc/sys/kernel/container_info (liblxc.so.1 pidns registration)
  *      - /proc/sys/kernel/hw_futex_pi_enabled (IS_ENABLED(CONFIG_FUTEX_PI))
  */
@@ -217,8 +221,63 @@ _Static_assert(sizeof(struct dijun_user_lv_encaps) == 0x10U, "dijun_user_lv_enca
 	"HongMeng Kernel 1.9.3 (Linux " DIJUN_HM_KERNEL_RELEASE ") #1 SMP PREEMPT\n"
 #endif
 
+#define DIJUN_HM_VERSION_DEFAULT_VER  "1.9.3"
+#define DIJUN_HM_VERSION_MAX_LEN      32U
+
 #define DIJUN_CONTAINER_SLOTS         16U
 #define DIJUN_CONTAINER_NAME_MAX      64U
+
+static inline size_t dijun_hm_version_format(
+	const char *ver, const char *uts, char *out, size_t cap)
+{
+	const char *use_ver = DIJUN_HM_VERSION_DEFAULT_VER;
+	const char *use_uts = (uts && uts[0] != '\0') ? uts : "6.18-4k";
+	static const char prefix[] = "HongMeng Kernel ";
+	static const char mid[] = " (Linux ";
+	static const char suffix[] = ") #1 SMP PREEMPT\n";
+	size_t vlen = 0U;
+	size_t ulen;
+	size_t pos = 0U;
+	size_t i;
+
+	if (!out || cap == 0U)
+		return 0U;
+	if (ver && ver[0] != '\0') {
+		size_t cand_len = strnlen(ver, DIJUN_HM_VERSION_MAX_LEN + 1U);
+		bool ok = (cand_len > 0U && cand_len <= DIJUN_HM_VERSION_MAX_LEN);
+
+		for (i = 0U; ok && i < cand_len; i++) {
+			unsigned char c = (unsigned char)ver[i];
+
+			if (c < 0x21U || c > 0x7eU)
+				ok = false;
+		}
+		if (ok) {
+			use_ver = ver;
+			vlen = cand_len;
+		}
+	}
+	if (vlen == 0U)
+		vlen = strlen(use_ver);
+	ulen = strlen(use_uts);
+	if ((sizeof(prefix) - 1U) + vlen + (sizeof(mid) - 1U) + ulen +
+	    (sizeof(suffix) - 1U) + 1U > cap) {
+		out[0] = '\0';
+		return 0U;
+	}
+	memcpy(out + pos, prefix, sizeof(prefix) - 1U);
+	pos += sizeof(prefix) - 1U;
+	memcpy(out + pos, use_ver, vlen);
+	pos += vlen;
+	memcpy(out + pos, mid, sizeof(mid) - 1U);
+	pos += sizeof(mid) - 1U;
+	memcpy(out + pos, use_uts, ulen);
+	pos += ulen;
+	memcpy(out + pos, suffix, sizeof(suffix) - 1U);
+	pos += sizeof(suffix) - 1U;
+	out[pos] = '\0';
+	return pos;
+}
 
 _Static_assert(DIJUN_HM_VERSION_IOCTL_CHECK == 0x4400U,
 	       "aoco /proc/hongmeng_version allowx ioctl must equal 0x4400");
@@ -254,6 +313,10 @@ enum dijun_encaps_key_id {
 	DIJUN_ENCAPS_KEY_IGNORE_LIB_VALIDATION       = 24,
 	DIJUN_ENCAPS_KEY_LOAD_INDEPENDENT_LIB        = 25,
 	DIJUN_ENCAPS_KEY_EXEMPT_ANON_EXEC_MEM        = 26,
+	/* HongMeng 1.13.0 (.130) sysmgr.elf VA 0xf24928/0xf24808/0xf247c8 */
+	DIJUN_ENCAPS_KEY_ALLOW_USE_JITFORT_INTERFACE = 27,
+	DIJUN_ENCAPS_KEY_LOAD_CERTSIGN_LIBRARY_FOR_WEB = 28,
+	DIJUN_ENCAPS_KEY_SUPPORT_LOCAL_PLUGIN        = 29,
 	DIJUN_ENCAPS_KEY_NET_RAW                     = 10000,
 	DIJUN_ENCAPS_KEY_DEBUGGER                    = 10001,
 	DIJUN_ENCAPS_KEY_ALLOW_DEBUG                 = 10002,
@@ -291,6 +354,9 @@ static const struct dijun_encaps_key_map g_dijun_encaps_key_table[] = {
 	{ "ohos.permission.kernel.IGNORE_LIBRARY_VALIDATION",     24U },
 	{ "ohos.permission.kernel.LOAD_INDEPENDENT_LIBRARY",       25U },
 	{ "ohos.permission.kernel.EXEMPT_ANONYMOUS_EXECUTABLE_MEMORY", 26U },
+	{ "ohos.permission.kernel.ALLOW_USE_JITFORT_INTERFACE",       27U },
+	{ "ohos.permission.kernel.LOAD_CERTSIGN_LIBRARY_FOR_WEB",     28U },
+	{ "ohos.permission.kernel.SUPPORT_LOCAL_PLUGIN",              29U },
 	{ "ohos.permission.kernel.NET_RAW",                    10000U },
 	{ "ohos.permission.kernel.DEBUGGER",                   10001U },
 	{ "ohos.permission.kernel.ALLOW_DEBUG",                10002U },

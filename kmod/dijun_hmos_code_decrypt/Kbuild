@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: GPL-2.0
+ccflags-y += -I$(src) -g0 -ffile-prefix-map=$(src)=. -fno-ident
+
+obj-m += dijun_hmos_code_decrypt.o
+dijun_hmos_code_decrypt-y := hmos_code_decrypt.o

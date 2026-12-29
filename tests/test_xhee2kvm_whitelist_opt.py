@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Regression checks for opt-in xhee2kvm minimal ksym whitelist add-on."""
+"""Regression checks for xhee2kvm ksym whitelist exports and legacy opt-in add-on compatibility."""
 from __future__ import annotations
 
 import re
@@ -19,11 +19,13 @@ EXPECTED_ADDON_SYMS = ["kernel_neon_begin", "kernel_neon_end"]
 
 
 class TestXhee2KvmWhitelistOpt(unittest.TestCase):
-    def test_default_whitelist_untouched(self) -> None:
-        lines = [ln.strip() for ln in DEFAULT_WL.read_text(encoding="utf-8").splitlines() if ln.strip()]
-        self.assertEqual(len(lines), 5088)
+    def test_default_whitelist_includes_xhee2kvm_exports(self) -> None:
+        raw_lines = DEFAULT_WL.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(raw_lines), 5096)
+        self.assertEqual(raw_lines, sorted(raw_lines), "default whitelist must stay ASCII-sorted")
+        self.assertEqual(len(raw_lines), len(set(raw_lines)), "default whitelist has duplicates")
         for sym in EXPECTED_ADDON_SYMS:
-            self.assertNotIn(sym, lines)
+            self.assertIn(sym, raw_lines)
 
     def test_addon_whitelist_minimal_and_sorted(self) -> None:
         raw_lines = ADDON_WL.read_text(encoding="utf-8").splitlines()

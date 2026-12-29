@@ -68,7 +68,7 @@ new file mode 100644
 index 0000000..c7faa3f
 --- /dev/null
 +++ b/fs/f2fs/hmfs_ioctl_compat.h
-@@ -0,0 +1,562 @@
+@@ -0,0 +1,608 @@
 +/* SPDX-License-Identifier: GPL-2.0 */
 +/*
 + * HarmonyOS HMFS ioctl semantic compatibility layer for mainline Linux 6.18 F2FS.
@@ -130,6 +130,11 @@ index 0000000..c7faa3f
 + *
 + * 6. Installer post-write sync/flush barrier (libsys_installer):
 + *    - 0x0000f55d = _IO(0xf5, 0x5d)
++ *
++ * 7. Space-optimizer read-only queries (libspaceoptimize_service.z.so,
++ *    verified on HarmonyOS 7.0.0.130 SP10 b000044-r6):
++ *    - 0x8001f53f = _IOR(0xf5, 0x3f, __u8)   [CheckFileCompressed:343]
++ *    - 0x8008f535 = _IOR(0xf5, 0x35, __u64)  [FileIsLayered:332]
 + */
 +
 +struct hmfs_compat_resize_req {
@@ -155,6 +160,8 @@ index 0000000..c7faa3f
 +#define HMFS_IOC_GET_SDP_POLICY		_IOR(F2FS_IOCTL_MAGIC, 0x51, struct hmfs_compat_sdp_policy)
 +#define HMFS_IOC_SET_EL5_POLICY		_IOW(F2FS_IOCTL_MAGIC, 0x54, struct hmfs_compat_el5_policy)
 +#define HMFS_IOC_GET_EL5_POLICY		_IOR(F2FS_IOCTL_MAGIC, 0x55, struct hmfs_compat_el5_policy)
++#define HMFS_IOC_GET_LAYERED_STATUS	_IOR(F2FS_IOCTL_MAGIC, 0x35, __u64)
++#define HMFS_IOC_GET_COMPRESSED_STATUS	_IOR(F2FS_IOCTL_MAGIC, 0x3f, __u8)
 +#define HMFS_IOC_SYNC_INSTALL_META	_IO(F2FS_IOCTL_MAGIC, 0x5d)
 +
 +/*
@@ -184,6 +191,8 @@ index 0000000..c7faa3f
 +		       (unsigned int)(f2fs_cmd) != (unsigned int)HMFS_IOC_GET_SDP_POLICY && \
 +		       (unsigned int)(f2fs_cmd) != (unsigned int)HMFS_IOC_SET_EL5_POLICY && \
 +		       (unsigned int)(f2fs_cmd) != (unsigned int)HMFS_IOC_GET_EL5_POLICY && \
++		       (unsigned int)(f2fs_cmd) != (unsigned int)HMFS_IOC_GET_LAYERED_STATUS && \
++		       (unsigned int)(f2fs_cmd) != (unsigned int)HMFS_IOC_GET_COMPRESSED_STATUS && \
 +		       (unsigned int)(f2fs_cmd) != (unsigned int)HMFS_IOC_SYNC_INSTALL_META, \
 +		       "Upstream F2FS ioctl " #f2fs_cmd " collides with HMFS compat ioctl")
 +
@@ -309,6 +318,8 @@ index 0000000..c7faa3f
 +	case HMFS_IOC_GET_SDP_POLICY:
 +	case HMFS_IOC_SET_EL5_POLICY:
 +	case HMFS_IOC_GET_EL5_POLICY:
++	case HMFS_IOC_GET_LAYERED_STATUS:
++	case HMFS_IOC_GET_COMPRESSED_STATUS:
 +	case HMFS_IOC_SYNC_INSTALL_META:
 +		return true;
 +	default:
@@ -591,6 +602,37 @@ index 0000000..c7faa3f
 +	return 0;
 +}
 +
++static int f2fs_hmfs_ioc_get_compressed_status(struct file *filp, unsigned long arg)
++{
++	struct inode *inode = file_inode(filp);
++	__u8 compressed;
++
++	if (!S_ISREG(inode->i_mode) && !S_ISDIR(inode->i_mode))
++		return -EINVAL;
++	if (!arg)
++		return -EFAULT;
++
++	inode_lock_shared(inode);
++	compressed = f2fs_compressed_file(inode) ? 1 : 0;
++	inode_unlock_shared(inode);
++
++	return put_user(compressed, (__u8 __user *)arg);
++}
++
++static int f2fs_hmfs_ioc_get_layered_status(struct file *filp, unsigned long arg)
++{
++	struct inode *inode = file_inode(filp);
++	__u64 info = 0;
++
++	if (!S_ISREG(inode->i_mode) && !S_ISDIR(inode->i_mode))
++		return -EINVAL;
++	if (!arg)
++		return -EFAULT;
++
++	/* Standard F2FS has no HMFS layered-storage overlay: report honest 0 (not layered). */
++	return put_user(info, (__u64 __user *)arg);
++}
++
 +static long f2fs_hmfs_compat_ioctl(struct file *filp, unsigned int cmd,
 +				   unsigned long arg)
 +{
@@ -621,6 +663,10 @@ index 0000000..c7faa3f
 +		return f2fs_hmfs_ioc_get_xattr_policy(
 +			filp, arg, HMFS_XATTR_NAME_EL5,
 +			sizeof(struct hmfs_compat_el5_policy));
++	case HMFS_IOC_GET_COMPRESSED_STATUS:
++		return f2fs_hmfs_ioc_get_compressed_status(filp, arg);
++	case HMFS_IOC_GET_LAYERED_STATUS:
++		return f2fs_hmfs_ioc_get_layered_status(filp, arg);
 +	case HMFS_IOC_SYNC_INSTALL_META:
 +		return f2fs_hmfs_ioc_sync_install_meta(filp);
 +	default:

@@ -22,6 +22,8 @@ req_files = [
     "LICENSES/exceptions/Linux-syscall-note",
     "LICENSE-MIT",
     "NOTICE",
+    "patches/README.md",
+    "patches/README.zh-CN.md",
     "overlays/hmos-usb-peripheral.dts",
 ]
 errs = []

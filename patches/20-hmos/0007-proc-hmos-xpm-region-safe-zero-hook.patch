@@ -1,10 +1,23 @@
+From: Hi-Jiajun <Hi-Jiajun@users.noreply.github.com>
+Date: Fri, 04 Dec 2026 06:24:47 +0800
+Subject: [PATCH] proc: add safe zero-range /proc/<pid>/xpm_region hook
+
+SPDX-License-Identifier: GPL-2.0-only
+
+Expose /proc/<pid>/xpm_region and /proc/<pid>/task/<tid>/xpm_region
+emitting "0-0\n" by default for libarkverifier compatibility.
+
+Signed-off-by: Hi-Jiajun <Hi-Jiajun@users.noreply.github.com>
+---
+
 diff --git a/fs/proc/base.c b/fs/proc/base.c
 index 6aac8f2..9d4f2a1 100644
 --- a/fs/proc/base.c
 +++ b/fs/proc/base.c
-@@ -3591,6 +3591,22 @@ static const struct file_operations proc_dijun_rtg_ops = {
+@@ -3595,7 +3595,23 @@ static const struct file_operations proc_dijun_rtg_ops = {
  	.release	= proc_dijun_sched_release,
  };
+ #endif /* CONFIG_DIJUN_HMOS_IPC_API */
  
 +/*
 + * Safe zero-range /proc/<pid>/xpm_region contract (C3 anti-bootloop guard):
@@ -25,18 +38,20 @@ index 6aac8f2..9d4f2a1 100644
  static const struct pid_entry tgid_base_stuff[] = {
  	DIR("task",       S_IRUGO|S_IXUGO, proc_task_inode_operations, proc_task_operations),
  	DIR("fd",         S_IRUSR|S_IXUSR, proc_fd_inode_operations, proc_fd_operations),
-@@ -3713,6 +3729,7 @@ static const struct pid_entry tgid_base_stuff[] = {
- #endif
+@@ -3718,7 +3734,8 @@ static const struct pid_entry tgid_base_stuff[] = {
+ #ifdef CONFIG_DIJUN_HMOS_IPC_API
  	REG("sched_rtg_ctrl", S_IRUGO|S_IWUGO, proc_dijun_rtg_ops),
  	REG("sched_qos_ctrl", S_IRUGO|S_IWUGO, proc_dijun_qos_ops),
+ #endif
 +	ONE("xpm_region", S_IRUGO, proc_pid_xpm_region),
  };
  
  static int proc_tgid_base_readdir(struct file *file, struct dir_context *ctx)
-@@ -4054,6 +4071,7 @@ static const struct pid_entry tid_base_stuff[] = {
- #endif
+@@ -4061,7 +4078,8 @@ static const struct pid_entry tid_base_stuff[] = {
+ #ifdef CONFIG_DIJUN_HMOS_IPC_API
  	REG("sched_qos_ctrl", S_IRUGO|S_IWUGO, proc_dijun_qos_ops),
  	REG("sched_rtg_ctrl", S_IRUGO|S_IWUGO, proc_dijun_rtg_ops),
+ #endif
 +	ONE("xpm_region", S_IRUGO, proc_pid_xpm_region),
  };
  

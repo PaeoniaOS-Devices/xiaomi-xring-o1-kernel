@@ -491,8 +491,11 @@ class KmiAndBuildGatesTests(unittest.TestCase):
     def test_04_p1_20_p1_22_missing_fragments_and_no_cross_baseline_mix(self) -> None:
         ksrc_4040 = self._make_fake_kernel_src("ksrc_4040", commit="ecdaacc9a0ee87eaf9544e1836d86bd9d590312e")
         ksrc_4050 = self._make_fake_kernel_src("ksrc_4050", commit="b1e96f99cc54fce82ed2e4f3ddc909e5e25fa5a3")
-        ksrc_61867 = self._make_fake_kernel_src(
-            "ksrc_61867", version=(6, 18, 67), commit="3a182c7628ca5d85d08438b5772e0033a5a6b35a"
+        ksrc_61870 = self._make_fake_kernel_src(
+            "ksrc_61870", version=(6, 18, 70), commit="9a2b741e393318774a1b39b2dbc293e0415e9219"
+        )
+        ksrc_61867_stale = self._make_fake_kernel_src(
+            "ksrc_61867_stale", version=(6, 18, 67), commit="3a182c7628ca5d85d08438b5772e0033a5a6b35a"
         )
         env = dict(os.environ)
         env["CLANG_BIN"] = str(self.fake_bin)
@@ -534,7 +537,7 @@ class KmiAndBuildGatesTests(unittest.TestCase):
         r3 = _run(
             [
                 "bash", str(BUILD_EXTMOD),
-                "--kernel-src", str(ksrc_61867),
+                "--kernel-src", str(ksrc_61870),
                 "--mod-src", str(KERNEL_REPO / "kmod"),
                 "--out", str(self.work_dir / "out_mix3"),
                 "--baseline", "6.18-lts-hmos",
@@ -545,6 +548,22 @@ class KmiAndBuildGatesTests(unittest.TestCase):
         )
         self.assertNotEqual(r3.returncode, 0)
         self.assertIn("禁止跨基线隐式混用 profile", r3.stderr)
+
+        # Boundary negative check: stale 6.18.67 source tree MUST be rejected against 6.18.70 baseline
+        r3_stale = _run(
+            [
+                "bash", str(BUILD_EXTMOD),
+                "--kernel-src", str(ksrc_61867_stale),
+                "--mod-src", str(KERNEL_REPO / "kmod"),
+                "--out", str(self.work_dir / "out_stale67"),
+                "--baseline", "6.18-lts-hmos",
+            ],
+            env=env,
+            check=False,
+        )
+        self.assertNotEqual(r3_stale.returncode, 0)
+        self.assertIn("6.18.67", r3_stale.stderr)
+        self.assertIn("6.18.70", r3_stale.stderr)
 
         # P1-20: baseline-env with missing fragment MUST fail-closed in BOTH scripts
         bad_frag_env = self.work_dir / "bad_frag.env"

@@ -65,6 +65,15 @@ module_param(dsl_level, int, 0644);
 MODULE_PARM_DESC(dsl_level,
 		 "HarmonyOS /proc/dsmm/dsl device_security_level (0..5, default 4=SL4)");
 
+/*
+ * /proc/hongmeng_version remains "1.9.3" by default to preserve existing aoco
+ * contract tests; pass hm_version=1.13.0 at insmod time when needed.
+ */
+static char *hm_version = DIJUN_HM_VERSION_DEFAULT_VER;
+module_param(hm_version, charp, 0444);
+MODULE_PARM_DESC(hm_version,
+		 "HarmonyOS /proc/hongmeng_version token (default 1.9.3, read-only)");
+
 struct dijun_encaps_bucket {
 	spinlock_t lock;
 	struct hlist_head head;
@@ -905,8 +914,13 @@ static struct miscdevice g_encaps_misc = {
  * ------------------------------------------------------------------------- */
 static int dijun_hm_version_show(struct seq_file *m, void *v)
 {
+	char buf[128];
+
 	(void)v;
-	seq_puts(m, DIJUN_HM_VERSION_DEFAULT_STR);
+	if (dijun_hm_version_format(hm_version, UTS_RELEASE, buf, sizeof(buf)) > 0U)
+		seq_puts(m, buf);
+	else
+		seq_puts(m, DIJUN_HM_VERSION_DEFAULT_STR);
 	return 0;
 }
 

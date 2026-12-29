@@ -1,20 +1,37 @@
+From: Hi-Jiajun <Hi-Jiajun@users.noreply.github.com>
+Date: Wed, 02 Dec 2026 02:58:32 +0800
+Subject: [PATCH] proc: add HarmonyOS sched_qos_ctrl and sched_rtg_ctrl hooks
+
+SPDX-License-Identifier: GPL-2.0-only
+
+Register /proc/<pid>/{sched_qos_ctrl,sched_rtg_ctrl} and RCU-managed
+fops registration exports gated by CONFIG_DIJUN_HMOS_IPC_API so default
+dijun HMOS builds keep zero KMI drift while disabling the config cleanly
+omits both procfs nodes and GPL exports.
+
+Signed-off-by: Hi-Jiajun <Hi-Jiajun@users.noreply.github.com>
+---
+
 diff --git a/fs/proc/base.c b/fs/proc/base.c
 index b81d122..6aac8f2 100644
 --- a/fs/proc/base.c
 +++ b/fs/proc/base.c
-@@ -94,6 +94,7 @@
+@@ -94,6 +94,9 @@
  #include <linux/sched/debug.h>
  #include <linux/sched/stat.h>
  #include <linux/posix-timers.h>
++#ifdef CONFIG_DIJUN_HMOS_IPC_API
 +#include <linux/dijun_proc_sched.h>
++#endif
  #include <linux/time_namespace.h>
  #include <linux/resctrl.h>
  #include <linux/cn_proc.h>
-@@ -3474,6 +3475,122 @@ static int proc_dmabuf_pss_show(struct seq_file *m, struct pid_namespace *ns,
+@@ -3474,6 +3477,124 @@ static int proc_dmabuf_pss_show(struct seq_file *m, struct pid_namespace *ns,
  static const struct file_operations proc_task_operations;
  static const struct inode_operations proc_task_inode_operations;
  
 +
++#ifdef CONFIG_DIJUN_HMOS_IPC_API
 +static DEFINE_MUTEX(g_dijun_proc_sched_lock);
 +static const struct file_operations __rcu *g_dijun_proc_qos_fops;
 +static const struct file_operations __rcu *g_dijun_proc_rtg_fops;
@@ -129,25 +146,30 @@ index b81d122..6aac8f2 100644
 +#endif
 +	.release	= proc_dijun_sched_release,
 +};
++#endif /* CONFIG_DIJUN_HMOS_IPC_API */
 +
  static const struct pid_entry tgid_base_stuff[] = {
  	DIR("task",       S_IRUGO|S_IXUGO, proc_task_inode_operations, proc_task_operations),
  	DIR("fd",         S_IRUSR|S_IXUSR, proc_fd_inode_operations, proc_fd_operations),
-@@ -3594,6 +3711,8 @@ static const struct pid_entry tgid_base_stuff[] = {
+@@ -3594,6 +3715,10 @@ static const struct pid_entry tgid_base_stuff[] = {
  	REG("dmabuf_rss_hwm", 0644, proc_dmabuf_rss_hwm_operations),
  	ONE("dmabuf_pss", 0444, proc_dmabuf_pss_show),
  #endif
++#ifdef CONFIG_DIJUN_HMOS_IPC_API
 +	REG("sched_rtg_ctrl", S_IRUGO|S_IWUGO, proc_dijun_rtg_ops),
 +	REG("sched_qos_ctrl", S_IRUGO|S_IWUGO, proc_dijun_qos_ops),
++#endif
  };
  
  static int proc_tgid_base_readdir(struct file *file, struct dir_context *ctx)
-@@ -3933,6 +4052,8 @@ static const struct pid_entry tid_base_stuff[] = {
+@@ -3933,6 +4058,10 @@ static const struct pid_entry tid_base_stuff[] = {
  #ifdef CONFIG_CPU_FREQ_TIMES
  	ONE("time_in_state", 0444, proc_time_in_state_show),
  #endif
++#ifdef CONFIG_DIJUN_HMOS_IPC_API
 +	REG("sched_qos_ctrl", S_IRUGO|S_IWUGO, proc_dijun_qos_ops),
 +	REG("sched_rtg_ctrl", S_IRUGO|S_IWUGO, proc_dijun_rtg_ops),
++#endif
  };
  
  static int proc_tid_base_readdir(struct file *file, struct dir_context *ctx)
@@ -156,15 +178,29 @@ new file mode 100644
 index 0000000..0c25509
 --- /dev/null
 +++ b/include/linux/dijun_proc_sched.h
-@@ -0,0 +1,11 @@
+@@ -0,0 +0,25 @@
 +/* SPDX-License-Identifier: GPL-2.0 */
 +#ifndef _LINUX_DIJUN_PROC_SCHED_H
 +#define _LINUX_DIJUN_PROC_SCHED_H
 +
++#include <linux/errno.h>
 +#include <linux/fs.h>
 +
++#ifdef CONFIG_DIJUN_HMOS_IPC_API
 +int dijun_register_proc_sched_fops(const struct file_operations *qos_fops,
 +				   const struct file_operations *rtg_fops);
 +void dijun_unregister_proc_sched_fops(void);
++#else
++static inline int dijun_register_proc_sched_fops(
++	const struct file_operations *qos_fops,
++	const struct file_operations *rtg_fops)
++{
++	return -EOPNOTSUPP;
++}
++
++static inline void dijun_unregister_proc_sched_fops(void)
++{
++}
++#endif
 +
 +#endif /* _LINUX_DIJUN_PROC_SCHED_H */

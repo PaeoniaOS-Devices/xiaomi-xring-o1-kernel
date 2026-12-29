@@ -30,12 +30,15 @@
 #include <linux/cred.h>
 #include <linux/errno.h>
 #include <linux/eventfd.h>
+#include <linux/file.h>
 #include <linux/fs.h>
 #include <linux/fs_context.h>
 #include <linux/init.h>
 #include <linux/kernel.h>
 #include <linux/kref.h>
+#include <linux/ktime.h>
 #include <linux/list.h>
+#include <linux/memcontrol.h>
 #include <linux/miscdevice.h>
 #include <linux/mm.h>
 #include <linux/mmzone.h>
@@ -46,10 +49,12 @@
 #include <linux/overflow.h>
 #include <linux/pid.h>
 #include <linux/proc_fs.h>
+#include <linux/ratelimit.h>
 #include <linux/rcupdate.h>
 #include <linux/sched/mm.h>
 #include <linux/sched/signal.h>
 #include <linux/seq_file.h>
+#include <linux/shrinker.h>
 #include <linux/skbuff.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
@@ -94,6 +99,10 @@ static DEFINE_SPINLOCK(g_mem_lock);
 static struct dijun_protect_lru_state g_protect_lru;
 static struct dijun_memctrl_cfg g_memctrl_cfg;
 static struct dijun_workingset_state g_workingset;
+static struct dijun_reclaim_mm_state g_reclaim_mm;
+static struct dijun_dma_reclaim_state g_dma_reclaim;
+static DEFINE_RATELIMIT_STATE(g_reclaim_mm_rs, 2 * HZ, 2);
+static DEFINE_RATELIMIT_STATE(g_dma_pressure_rs, HZ, 2);
 
 static struct proc_dir_entry *g_proc_fg_uid;
 static struct proc_dir_entry *g_proc_dpa_uid;
@@ -104,9 +113,11 @@ static struct proc_dir_entry *g_proc_diag;
 static struct ctl_table_header *g_sysctl_memctrl_hdr;
 static struct ctl_table_header *g_sysctl_memledger_hdr;
 static struct ctl_table_header *g_sysctl_protectlru_hdr;
+static struct ctl_table_header *g_sysctl_vm_ext_hdr;
 
 static bool g_nf_hooks_registered;
 static bool g_ws_misc_registered;
+static bool g_dma_reclaim_registered;
 
 /* -------------------------------------------------------------------------
  * RCU Snapshot Publication & Netfilter NF_INET_LOCAL_OUT Hook
@@ -1161,6 +1172,379 @@ static int dijun_sysctl_protect_lru_u32(const struct ctl_table *ctl, int write,
 	return dijun_sysctl_emit_str(out, (size_t)len, buffer, lenp, ppos);
 }
 
+static int dijun_sysctl_membuf_usage(const struct ctl_table *ctl, int write,
+				     void *buffer, size_t *lenp, loff_t *ppos)
+{
+	struct dijun_mem_ledger_sample sample;
+	char out[384];
+	int len;
+
+	(void)ctl;
+	if (!buffer || !lenp || !ppos)
+		return -EINVAL;
+	if (write)
+		return -EACCES;
+
+	dijun_sample_live_mem_ledger(&sample);
+	len = scnprintf(out, sizeof(out),
+			"mem_total_kb=%llu\nmem_avail_kb=%llu\n"
+			"anon_kb=%llu\nfile_kb=%llu\nshmem_kb=%llu\n"
+			"slab_reclaim_kb=%llu\nslab_unreclaim_kb=%llu\n"
+			"zram_zspages_kb=%llu\nprotect_lru_bytes=%llu\n",
+			(unsigned long long)sample.mem_total_kb,
+			(unsigned long long)sample.mem_avail_kb,
+			(unsigned long long)sample.anon_kb,
+			(unsigned long long)sample.file_kb,
+			(unsigned long long)sample.shmem_kb,
+			(unsigned long long)sample.slab_reclaim_kb,
+			(unsigned long long)sample.slab_unreclaim_kb,
+			(unsigned long long)sample.zram_zspages_kb,
+			(unsigned long long)sample.protect_lru_bytes);
+	return dijun_sysctl_emit_str(out, (size_t)len, buffer, lenp, ppos);
+}
+
+static int dijun_sysctl_compact_async_initiative(const struct ctl_table *ctl, int write,
+						 void *buffer, size_t *lenp, loff_t *ppos)
+{
+	static const char nosys_msg[] = "nosys\n";
+
+	(void)ctl;
+	if (!buffer || !lenp || !ppos)
+		return -EINVAL;
+	if (write)
+		return -ENOSYS;
+	return dijun_sysctl_emit_str(nosys_msg, sizeof(nosys_msg) - 1U,
+				     buffer, lenp, ppos);
+}
+
+static unsigned long dijun_safe_slab_reclaim(void)
+{
+	/* Exported in 6.18.67 KMI-6 (0x3739a2b7); prototyped in mm/internal.h. */
+	extern unsigned long shrink_slab(gfp_t gfp_mask, int nid,
+					 struct mem_cgroup *memcg,
+					 int priority);
+	struct mem_cgroup *mc;
+	struct mem_cgroup *prev = NULL;
+	unsigned long freed = 0UL;
+	u32 iter_guard = 0U;
+
+	/*
+	 * Walk mem_cgroup_iter() to completion so every css ref is released
+	 * without needing unexported mem_cgroup_iter_break().
+	 */
+	while ((mc = mem_cgroup_iter(NULL, prev, NULL)) != NULL) {
+		if (iter_guard < 32U)
+			freed += shrink_slab(GFP_KERNEL, 0, mc, 10);
+		iter_guard++;
+		prev = mc;
+	}
+	return freed;
+}
+
+static int dijun_sysctl_reclaim_mm(const struct ctl_table *ctl, int write,
+				   void *buffer, size_t *lenp, loff_t *ppos)
+{
+	struct dijun_mem_ledger_sample sample;
+	struct dijun_reclaim_mm_state snap;
+	char *out;
+	size_t len;
+	int rc;
+
+	(void)ctl;
+	if (!buffer || !lenp || !ppos)
+		return -EINVAL;
+
+	if (write) {
+		char wbuf[96];
+		size_t wlen = *lenp;
+		loff_t next_pos = 0;
+		u32 mod_id = 0U;
+		s32 target_pid = 0;
+		u64 pages = 0ULL;
+		u64 t0, t1;
+		unsigned long reclaimed = 0UL;
+
+		if (!dijun_nmq_current_memctrl_allowed(DIJUN_MEMCTRL_NODE_MEMMGR_CTRL))
+			return -EACCES;
+		rc = dijun_nmq_check_ppos(ppos, wlen, &next_pos);
+		if (rc != 0)
+			return rc;
+		if (wlen == 0U || wlen >= sizeof(wbuf))
+			return -EINVAL;
+		memcpy(wbuf, buffer, wlen);
+		rc = dijun_memcg_validate_write_buf(wbuf, wlen, sizeof(wbuf), NULL);
+		if (rc != 0)
+			return rc;
+		rc = dijun_reclaim_mm_parse_cmd(wbuf, &mod_id, &target_pid, &pages);
+		if (rc != 0)
+			return rc;
+
+		if (!__ratelimit(&g_reclaim_mm_rs)) {
+			spin_lock(&g_mem_lock);
+			g_reclaim_mm.rate_limited_drops++;
+			spin_unlock(&g_mem_lock);
+			return -EBUSY;
+		}
+
+		if (target_pid > 0) {
+			bool found;
+
+			rcu_read_lock();
+			found = (pid_task(find_vpid(target_pid), PIDTYPE_PID) != NULL);
+			rcu_read_unlock();
+			if (!found)
+				return -ESRCH;
+		}
+
+		t0 = ktime_get_mono_fast_ns();
+		if (mod_id == 0U)
+			reclaimed = dijun_safe_slab_reclaim();
+		t1 = ktime_get_mono_fast_ns();
+
+		spin_lock(&g_mem_lock);
+		g_reclaim_mm.last_id = mod_id;
+		g_reclaim_mm.last_pid = target_pid;
+		g_reclaim_mm.target_pages = pages;
+		g_reclaim_mm.reclaimed_pages = (u64)reclaimed;
+		g_reclaim_mm.total_us = (t1 >= t0) ? ((t1 - t0) / 1000ULL) : 0ULL;
+		g_reclaim_mm.total_triggers++;
+		spin_unlock(&g_mem_lock);
+
+		*ppos = next_pos;
+		return 0;
+	}
+
+	out = kmalloc(1024U, GFP_KERNEL);
+	if (!out)
+		return -ENOMEM;
+
+	dijun_sample_live_mem_ledger(&sample);
+	spin_lock(&g_mem_lock);
+	snap = g_reclaim_mm;
+	g_reclaim_mm.last_id = DIJUN_RECLAIM_MM_MOD_COUNT;
+	spin_unlock(&g_mem_lock);
+
+	len = dijun_reclaim_mm_format(&snap, &sample, out, 1024U);
+	rc = dijun_sysctl_emit_str(out, len, buffer, lenp, ppos);
+	kfree(out);
+	return rc;
+}
+
+static int dijun_dma_reclaim_show(struct seq_file *m, void *v)
+{
+	struct dijun_mem_ledger_sample sample;
+	struct dijun_dma_reclaim_state st;
+	u32 lvl;
+
+	(void)v;
+	dijun_sample_live_mem_ledger(&sample);
+	lvl = dijun_dma_reclaim_pressure_level(sample.mem_total_kb, sample.mem_avail_kb);
+	spin_lock(&g_mem_lock);
+	g_dma_reclaim.last_pressure_level = lvl;
+	st = g_dma_reclaim;
+	spin_unlock(&g_mem_lock);
+
+	seq_printf(m,
+		   "hyperhold=disabled\n"
+		   "memcg_v1=disabled\n"
+		   "mem_total_kb=%llu\n"
+		   "mem_avail_kb=%llu\n"
+		   "pressure_level=%u\n"
+		   "eswap_hint_bytes=%llu\n"
+		   "init_switch=%u\n"
+		   "resume_batch_switch=%u\n"
+		   "diff_reclaim_switch=%u\n"
+		   "consistency_check_lvl=%u\n"
+		   "init_ops=%llu\n"
+		   "swapout_reqs=%llu\n"
+		   "swapin_reqs=%llu\n"
+		   "clear_reqs=%llu\n"
+		   "codec_swapout_reqs=%llu\n"
+		   "swapin_fd_reqs=%llu\n"
+		   "unsupported_ops=%llu\n"
+		   "pressure_events=%llu\n",
+		   (unsigned long long)sample.mem_total_kb,
+		   (unsigned long long)sample.mem_avail_kb,
+		   lvl,
+		   (unsigned long long)st.eswap_hint_bytes,
+		   st.init_switch,
+		   st.resume_batch_switch,
+		   st.diff_reclaim_switch,
+		   st.consistency_check_lvl,
+		   (unsigned long long)st.init_ops,
+		   (unsigned long long)st.swapout_reqs,
+		   (unsigned long long)st.swapin_reqs,
+		   (unsigned long long)st.clear_reqs,
+		   (unsigned long long)st.codec_swapout_reqs,
+		   (unsigned long long)st.swapin_fd_reqs,
+		   (unsigned long long)st.unsupported_ops,
+		   (unsigned long long)st.pressure_events);
+	return 0;
+}
+
+static int dijun_dma_reclaim_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, dijun_dma_reclaim_show, inode);
+}
+
+static void dijun_dma_reclaim_maybe_notify(void)
+{
+	struct dijun_mem_ledger_sample sample;
+	u32 lvl;
+
+	dijun_sample_live_mem_ledger(&sample);
+	lvl = dijun_dma_reclaim_pressure_level(sample.mem_total_kb, sample.mem_avail_kb);
+	if (lvl == 0U || !__ratelimit(&g_dma_pressure_rs))
+		return;
+	spin_lock(&g_mem_lock);
+	g_dma_reclaim.last_pressure_level = lvl;
+	g_dma_reclaim.pressure_events++;
+	spin_unlock(&g_mem_lock);
+}
+
+static long dijun_dma_reclaim_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
+	uid_t euid = from_kuid(&init_user_ns, current_euid());
+	bool is_admin = capable(CAP_SYS_ADMIN);
+
+	(void)file;
+	switch (cmd) {
+	case DIJUN_DMA_RECLAIM_IOC_INIT_ESWAP:
+		if (!dijun_dma_reclaim_global_allowed(euid, is_admin))
+			return -EACCES;
+		spin_lock(&g_mem_lock);
+		g_dma_reclaim.eswap_hint_bytes = (u64)arg;
+		g_dma_reclaim.init_switch = 1U;
+		g_dma_reclaim.init_ops++;
+		spin_unlock(&g_mem_lock);
+		return 0;
+	case DIJUN_DMA_RECLAIM_IOC_DEINIT_ESWAP:
+		if (!dijun_dma_reclaim_global_allowed(euid, is_admin))
+			return -EACCES;
+		spin_lock(&g_mem_lock);
+		g_dma_reclaim.init_switch = 0U;
+		g_dma_reclaim.init_ops++;
+		spin_unlock(&g_mem_lock);
+		return 0;
+	case DIJUN_DMA_RECLAIM_IOC_RESUME_BATCH:
+		if (!dijun_dma_reclaim_global_allowed(euid, is_admin))
+			return -EACCES;
+		if (dijun_dma_reclaim_validate_scalar(cmd, arg) != 0)
+			return -EINVAL;
+		spin_lock(&g_mem_lock);
+		g_dma_reclaim.resume_batch_switch = (u32)arg;
+		spin_unlock(&g_mem_lock);
+		return 0;
+	case DIJUN_DMA_RECLAIM_IOC_DIFF_RECLAIM:
+		if (!dijun_dma_reclaim_global_allowed(euid, is_admin))
+			return -EACCES;
+		if (dijun_dma_reclaim_validate_scalar(cmd, arg) != 0)
+			return -EINVAL;
+		spin_lock(&g_mem_lock);
+		g_dma_reclaim.diff_reclaim_switch = (u32)arg;
+		spin_unlock(&g_mem_lock);
+		return 0;
+	case DIJUN_DMA_RECLAIM_IOC_CONSISTENCY_LVL:
+		if (!dijun_dma_reclaim_global_allowed(euid, is_admin))
+			return -EACCES;
+		if (dijun_dma_reclaim_validate_scalar(cmd, arg) != 0)
+			return -EINVAL;
+		spin_lock(&g_mem_lock);
+		g_dma_reclaim.consistency_check_lvl = (u32)arg;
+		spin_unlock(&g_mem_lock);
+		return 0;
+	case DIJUN_DMA_RECLAIM_IOC_SWAPOUT:
+	case DIJUN_DMA_RECLAIM_IOC_SWAPIN:
+	case DIJUN_DMA_RECLAIM_IOC_CLEAR:
+	case DIJUN_DMA_RECLAIM_IOC_CODEC_SWAPOUT:
+	case DIJUN_DMA_RECLAIM_IOC_SWAPIN_BY_FD: {
+		void __user *uarg = (void __user *)(uintptr_t)arg;
+		s32 pid_or_fd = 0;
+
+		if (!uarg)
+			return -EINVAL;
+		/* Never copy more than _IOC_SIZE(cmd) == 4 bytes (offset 0 = pid_or_fd). */
+		if (!dijun_dma_reclaim_copy_len_valid(cmd, sizeof(pid_or_fd)))
+			return -EINVAL;
+		if (copy_from_user(&pid_or_fd, uarg, sizeof(pid_or_fd)))
+			return -EFAULT;
+		if (cmd == DIJUN_DMA_RECLAIM_IOC_CODEC_SWAPOUT ||
+		    cmd == DIJUN_DMA_RECLAIM_IOC_SWAPIN_BY_FD) {
+			struct file *target_file;
+
+			if (pid_or_fd < 0)
+				return -EINVAL;
+			target_file = fget(pid_or_fd);
+			if (!target_file)
+				return -EBADF;
+			fput(target_file);
+		} else {
+			struct pid *pobj;
+			struct task_struct *t;
+			s32 target_tgid = 0;
+			u32 target_euid = 0U;
+			bool found = false;
+
+			if (pid_or_fd <= 0)
+				return -EINVAL;
+			rcu_read_lock();
+			pobj = find_vpid(pid_or_fd);
+			t = pobj ? pid_task(pobj, PIDTYPE_PID) : NULL;
+			if (t && !(t->flags & PF_EXITING)) {
+				target_tgid = (s32)task_tgid_vnr(t);
+				target_euid = from_kuid(&init_user_ns, __task_cred(t)->euid);
+				found = (target_tgid > 0);
+			}
+			rcu_read_unlock();
+			if (!found)
+				return -ESRCH;
+			if (!dijun_dma_reclaim_pid_allowed(euid, is_admin,
+							   (s32)task_tgid_vnr(current),
+							   target_tgid, target_euid))
+				return -EPERM;
+		}
+		spin_lock(&g_mem_lock);
+		if (cmd == DIJUN_DMA_RECLAIM_IOC_SWAPOUT)
+			g_dma_reclaim.swapout_reqs++;
+		else if (cmd == DIJUN_DMA_RECLAIM_IOC_SWAPIN)
+			g_dma_reclaim.swapin_reqs++;
+		else if (cmd == DIJUN_DMA_RECLAIM_IOC_CLEAR)
+			g_dma_reclaim.clear_reqs++;
+		else if (cmd == DIJUN_DMA_RECLAIM_IOC_CODEC_SWAPOUT)
+			g_dma_reclaim.codec_swapout_reqs++;
+		else
+			g_dma_reclaim.swapin_fd_reqs++;
+		if (cmd != DIJUN_DMA_RECLAIM_IOC_CLEAR)
+			g_dma_reclaim.unsupported_ops++;
+		spin_unlock(&g_mem_lock);
+		if (cmd == DIJUN_DMA_RECLAIM_IOC_SWAPOUT ||
+		    cmd == DIJUN_DMA_RECLAIM_IOC_CODEC_SWAPOUT)
+			dijun_dma_reclaim_maybe_notify();
+		/* No Hyperhold / CONFIG_MEMCG_V1 swap backend in 6.18.70 KMI-6. */
+		return (cmd == DIJUN_DMA_RECLAIM_IOC_CLEAR) ? 0 : -EOPNOTSUPP;
+	}
+	default:
+		return -ENOTTY;
+	}
+}
+
+static const struct file_operations g_dma_reclaim_fops = {
+	.owner          = THIS_MODULE,
+	.open           = dijun_dma_reclaim_open,
+	.read           = seq_read,
+	.llseek         = seq_lseek,
+	.release        = single_release,
+	.unlocked_ioctl = dijun_dma_reclaim_ioctl,
+	.compat_ioctl   = compat_ptr_ioctl,
+};
+
+static struct miscdevice g_dma_reclaim_misc = {
+	.minor = MISC_DYNAMIC_MINOR,
+	.name  = "dma_reclaim",
+	.fops  = &g_dma_reclaim_fops,
+	.mode  = 0660,
+};
+
 static const struct ctl_table g_memctrl_sysctl_table[] = {
 	{
 		.procname     = "mem_slice",
@@ -1185,6 +1569,27 @@ static const struct ctl_table g_memctrl_sysctl_table[] = {
 		.maxlen       = 32,
 		.mode         = 0666,
 		.proc_handler = dijun_sysctl_seczone_adj,
+	},
+	{
+		.procname     = "membuf_usage",
+		.maxlen       = 512,
+		.mode         = 0444,
+		.proc_handler = dijun_sysctl_membuf_usage,
+	},
+};
+
+static const struct ctl_table g_vm_ext_sysctl_table[] = {
+	{
+		.procname     = "reclaim_mm",
+		.maxlen       = 1024,
+		.mode         = 0660,
+		.proc_handler = dijun_sysctl_reclaim_mm,
+	},
+	{
+		.procname     = "compact_async_initiative",
+		.maxlen       = 32,
+		.mode         = 0444,
+		.proc_handler = dijun_sysctl_compact_async_initiative,
 	},
 };
 
@@ -2932,6 +3337,10 @@ static void dijun_nmq_cleanup_proc_net(void)
 
 static void dijun_nmq_cleanup_sysctls(void)
 {
+	if (g_sysctl_vm_ext_hdr) {
+		unregister_sysctl_table(g_sysctl_vm_ext_hdr);
+		g_sysctl_vm_ext_hdr = NULL;
+	}
 	if (g_sysctl_memledger_hdr) {
 		unregister_sysctl_table(g_sysctl_memledger_hdr);
 		g_sysctl_memledger_hdr = NULL;
@@ -2955,6 +3364,8 @@ static int __init dijun_hmos_net_mem_qos_init(void)
 	dijun_protect_lru_init(&g_protect_lru);
 	dijun_memctrl_cfg_init(&g_memctrl_cfg);
 	dijun_workingset_init(&g_workingset);
+	dijun_reclaim_mm_init(&g_reclaim_mm);
+	dijun_dma_reclaim_init(&g_dma_reclaim);
 
 	init_snap = kzalloc(sizeof(*init_snap), GFP_KERNEL);
 	if (!init_snap)
@@ -2999,10 +3410,19 @@ static int __init dijun_hmos_net_mem_qos_init(void)
 	g_sysctl_memctrl_hdr = register_sysctl("vm/memctrl", g_memctrl_sysctl_table);
 	g_sysctl_memledger_hdr = register_sysctl("vm/memctrl/mem_ledger", g_memledger_sysctl_table);
 	g_sysctl_protectlru_hdr = register_sysctl("vm/protect_lru", g_protectlru_sysctl_table);
-	if (!g_sysctl_memctrl_hdr || !g_sysctl_memledger_hdr || !g_sysctl_protectlru_hdr) {
+	g_sysctl_vm_ext_hdr = register_sysctl("vm", g_vm_ext_sysctl_table);
+	if (!g_sysctl_memctrl_hdr || !g_sysctl_memledger_hdr ||
+	    !g_sysctl_protectlru_hdr || !g_sysctl_vm_ext_hdr) {
 		rc = -ENOMEM;
 		goto err_clean_sysctls;
 	}
+
+	g_dma_reclaim_misc.minor = MISC_DYNAMIC_MINOR;
+	rc = misc_register(&g_dma_reclaim_misc);
+	if (rc == 0)
+		g_dma_reclaim_registered = true;
+	else
+		pr_warn("dijun_hmos_net_mem_qos: /dev/dma_reclaim skipped (%d)\n", rc);
 
 	rc = nf_register_net_hooks(&init_net, g_nf_hooks, ARRAY_SIZE(g_nf_hooks));
 	if (rc != 0) {
@@ -3034,6 +3454,10 @@ static int __init dijun_hmos_net_mem_qos_init(void)
 	return 0;
 
 err_clean_sysctls:
+	if (g_dma_reclaim_registered) {
+		misc_deregister(&g_dma_reclaim_misc);
+		g_dma_reclaim_registered = false;
+	}
 	dijun_nmq_cleanup_sysctls();
 	if (g_proc_protect_lru) {
 		proc_remove(g_proc_protect_lru);
@@ -3063,6 +3487,10 @@ static void __exit dijun_hmos_net_mem_qos_exit(void)
 	if (g_memcg_fs_registered) {
 		unregister_filesystem(&g_dijun_memcg_fs_type);
 		g_memcg_fs_registered = false;
+	}
+	if (g_dma_reclaim_registered) {
+		misc_deregister(&g_dma_reclaim_misc);
+		g_dma_reclaim_registered = false;
 	}
 	if (g_ws_misc_registered) {
 		misc_deregister(&g_ws_misc);

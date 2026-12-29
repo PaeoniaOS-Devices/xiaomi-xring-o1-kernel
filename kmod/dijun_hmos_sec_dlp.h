@@ -827,4 +827,33 @@ static inline size_t dijun_sg_format_event_json(const struct dijun_sg_event *ev,
 	return pos;
 }
 
+static inline int dijun_hguard_validate_userlist(const char *buf,
+						 size_t wlen,
+						 char *out,
+						 size_t out_cap)
+{
+	size_t eff_len;
+	size_t i;
+
+	if (!buf || !out || out_cap < 2U)
+		return -EINVAL;
+	if (wlen >= out_cap)
+		return -EINVAL;
+	eff_len = wlen;
+	while (eff_len > 0U && (buf[eff_len - 1U] == '\n' || buf[eff_len - 1U] == '\r'))
+		eff_len--;
+	if (eff_len > 0U && memchr(buf, '\0', eff_len) != NULL)
+		return -EINVAL;
+	for (i = 0U; i < eff_len; i++) {
+		unsigned char c = (unsigned char)buf[i];
+
+		if (c < 0x20U || c > 0x7eU)
+			return -EINVAL;
+	}
+	if (eff_len > 0U)
+		memcpy(out, buf, eff_len);
+	out[eff_len] = '\0';
+	return 0;
+}
+
 #endif /* DIJUN_HMOS_SEC_DLP_H */

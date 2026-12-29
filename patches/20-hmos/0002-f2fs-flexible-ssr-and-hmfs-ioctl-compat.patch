@@ -1,3 +1,16 @@
+From: Hi-Jiajun <Hi-Jiajun@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 14:16:15 +0800
+Subject: [PATCH] fs/f2fs: add flexible SSR and HarmonyOS HMFS ioctl compat layer
+
+SPDX-License-Identifier: GPL-2.0-only
+
+Add CONFIG_F2FS_FLEXIBLE_SSR and CONFIG_F2FS_HMFS_IOCTL_COMPAT to map
+HarmonyOS HMFS 0xf5xx ioctls onto standard F2FS semantics with zero
+KMI ABI drift.
+
+Signed-off-by: Hi-Jiajun <Hi-Jiajun@users.noreply.github.com>
+---
+
 diff --git a/fs/f2fs/Kconfig b/fs/f2fs/Kconfig
 index 5916a02..bdb101f 100644
 --- a/fs/f2fs/Kconfig

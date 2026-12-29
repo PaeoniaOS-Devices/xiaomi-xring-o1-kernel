@@ -28,7 +28,7 @@ BASELINE_ENV = KERNEL_REPO / "configs/6.18/baselines/6.18-lts-hmos.env"
 MANIFEST_FILE = KERNEL_REPO / "configs/6.18/baselines/6.18-lts-hmos.patches"
 LIB_BASELINE = KERNEL_REPO / "scripts/lib-baseline.sh"
 
-# Exact 8 patches whose upstream target files are outside the 47-file ref_61867 slice
+# Exact 9 patches whose upstream target files are outside the 47-file ref_61867 slice
 OUTSIDE_REF_61867 = {
     "patches/10-xring-opt/0003-arm64-armv92a-and-two-pass-thinlto-kabi.patch",
     "patches/10-xring-opt/0010-bluetooth-hci-sync-cache-conn-params-count-for-ubsan.patch",
@@ -38,6 +38,9 @@ OUTSIDE_REF_61867 = {
     "patches/30-lts-61867/0011-dijun-xpm-sealed-verity-window-61867-rebase.patch",
     "patches/30-lts-61867/0012-ipc-export-init-and-put-ipc-ns-for-rust-binder-kmi6.patch",
     "patches/30-lts-61867/0013-kbuild-gen-btf-skip-empty-rust-excluded-module-btf-61867.patch",
+    "patches/30-lts-61867/0014-coredump-skip-coredump-wait-when-rlimit-core-zero-file-61867.patch",
+    "patches/30-lts-61867/0015-staging-android-ashmem-allow-set-name-after-mmap-61867.patch",
+    "patches/30-lts-61867/0016-mm-vfs-hmos-code-decrypt-mmap-hook-61867.patch",
 }
 
 FORBIDDEN_KMI5_PATCHES = {
@@ -49,6 +52,24 @@ FORBIDDEN_KMI5_PATCHES = {
     "patches/10-xring-opt/0011-cfg80211-aosp-6.18.32-os4-probe-client-crc-and-ubsan-fix.patch",
     "patches/10-xring-opt/0012-cgroup-devices-kabi-zero-drift.patch",
 }
+
+
+def _locate_lts_61870() -> pathlib.Path | None:
+    for cand in (
+        os.environ.get("KERNEL_AUDIT_SRC"),
+        os.environ.get("DIJUN_SRC_61870"),
+        str(pathlib.Path.home() / "kernel-src/aosp-6.18-lts-61870"),
+        str(pathlib.Path.home() / ".cache/paeonia-tmp/kernel-src/aosp-6.18-lts-61870"),
+    ):
+        if not cand:
+            continue
+        p = pathlib.Path(cand)
+        mf = p / "Makefile"
+        if p.is_dir() and mf.is_file():
+            head = mf.read_text(encoding="utf-8", errors="replace")[:512]
+            if "VERSION = 6" in head and "PATCHLEVEL = 18" in head and "SUBLEVEL = 70" in head:
+                return p
+    return None
 
 
 def _locate_ref_61867() -> pathlib.Path | None:
@@ -110,22 +131,56 @@ class Lts61867ZramAndManifestTests(unittest.TestCase):
 
         entries = _parse_manifest_entries(MANIFEST_FILE)
         self.assertEqual(int(kv["COUNT"]), len(entries))
-        self.assertEqual(len(entries), 22)
+        self.assertEqual(len(entries), 25)
         self.assertEqual(len(entries), len(set(entries)), "Manifest must not contain duplicates")
 
         for bad in FORBIDDEN_KMI5_PATCHES:
             self.assertNotIn(bad, entries, f"KMI-5 shim must be excluded from 6.18-lts-hmos: {bad}")
 
         self.assertIn(
+            "patches/30-lts-61870/0004-zram-lz4p-61870-zcomp-cstrm-dstrm-shared.patch",
+            entries,
+        )
+        self.assertIn(
+            "patches/30-lts-61870/0006-arm64-bbml2-errata-safe-allowlist-and-rodata-noalias-61870-rebase.patch",
+            entries,
+        )
+        self.assertNotIn(
             "patches/30-lts-61867/0004-zram-lz4p-61867-zcomp-cstrm-dstrm-shared.patch",
             entries,
         )
+        self.assertNotIn(
+            "patches/30-lts-61867/0006-arm64-bbml2-errata-safe-allowlist-and-rodata-noalias-61867-rebase.patch",
+            entries,
+        )
+        zram70_patch = (
+            KERNEL_REPO / "patches/30-lts-61870/0004-zram-lz4p-61870-zcomp-cstrm-dstrm-shared.patch"
+        ).read_text(encoding="utf-8")
+        self.assertIn("+		kvfree(buffer);", zram70_patch)
+        self.assertIn("+	kvfree(zstrm->buffer);", zram70_patch)
+        self.assertIn("+	kvfree(zstrm->local_copy);", zram70_patch)
+        bbml70_patch = (
+            KERNEL_REPO / "patches/30-lts-61870/0006-arm64-bbml2-errata-safe-allowlist-and-rodata-noalias-61870-rebase.patch"
+        ).read_text(encoding="utf-8")
+        self.assertNotIn("-		MIDR_REV_RANGE(MIDR_CORTEX_X4", bbml70_patch)
         self.assertIn(
             "patches/30-lts-61867/0012-ipc-export-init-and-put-ipc-ns-for-rust-binder-kmi6.patch",
             entries,
         )
         self.assertIn(
             "patches/30-lts-61867/0013-kbuild-gen-btf-skip-empty-rust-excluded-module-btf-61867.patch",
+            entries,
+        )
+        self.assertIn(
+            "patches/30-lts-61867/0014-coredump-skip-coredump-wait-when-rlimit-core-zero-file-61867.patch",
+            entries,
+        )
+        self.assertIn(
+            "patches/30-lts-61867/0015-staging-android-ashmem-allow-set-name-after-mmap-61867.patch",
+            entries,
+        )
+        self.assertIn(
+            "patches/30-lts-61867/0016-mm-vfs-hmos-code-decrypt-mmap-hook-61867.patch",
             entries,
         )
         ipc_patch = (KERNEL_REPO / "patches/30-lts-61867/0012-ipc-export-init-and-put-ipc-ns-for-rust-binder-kmi6.patch").read_text(encoding="utf-8")
@@ -135,6 +190,13 @@ class Lts61867ZramAndManifestTests(unittest.TestCase):
         btf_patch = (KERNEL_REPO / "patches/30-lts-61867/0013-kbuild-gen-btf-skip-empty-rust-excluded-module-btf-61867.patch").read_text(encoding="utf-8")
         self.assertIn('BTFGEN_MODE}" = "module"', btf_patch)
         self.assertIn("--lang_exclude=rust", btf_patch)
+        cd_patch = (KERNEL_REPO / "patches/30-lts-61867/0014-coredump-skip-coredump-wait-when-rlimit-core-zero-file-61867.patch").read_text(encoding="utf-8")
+        self.assertIn("READ_ONCE(core_pattern[0])", cd_patch)
+        self.assertIn("cprm->limit == 0 && first_char != '|' && first_char != '@'", cd_patch)
+        ash_patch = (KERNEL_REPO / "patches/30-lts-61867/0015-staging-android-ashmem-allow-set-name-after-mmap-61867.patch").read_text(encoding="utf-8")
+        self.assertIn("CONFIG_DIJUN_HMOS_ASHMEM_POST_MMAP_SET_NAME", ash_patch)
+        self.assertIn("#[cfg(not(CONFIG_DIJUN_HMOS_ASHMEM_POST_MMAP_SET_NAME))]", ash_patch)
+        self.assertNotIn("EXPORT_SYMBOL", ash_patch)
         for rel in entries:
             fp = KERNEL_REPO / rel
             self.assertTrue(fp.is_file() and fp.stat().st_size > 0, f"Missing/empty patch: {rel}")
@@ -168,30 +230,47 @@ class Lts61867ZramAndManifestTests(unittest.TestCase):
             self.assertNotEqual(res.returncode, 0, f"Manifest parser must reject {name}")
 
     def test_03_ref_61867_cascade_and_zram_split_context_compile_and_behavior(self) -> None:
-        ref = _locate_ref_61867()
-        if ref is None:
-            self.skipTest("ref_61867 47-file reference slice not present locally")
+        src70 = _locate_lts_61870()
+        if src70 is None:
+            self.skipTest("Full aosp-6.18-lts-61870 tree not present locally")
+
+        entries = _parse_manifest_entries(MANIFEST_FILE)
+        touched = {"include/uapi/linux/f2fs.h"}
+        for rel in entries:
+            txt = (KERNEL_REPO / rel).read_text(encoding="utf-8")
+            for m in re.finditer(r"^(?:\+\+\+ b/|--- a/)(.+)$", txt, re.M):
+                if m.group(1) != "/dev/null":
+                    touched.add(m.group(1))
 
         tree = self.work_dir / "ref_cascade"
         if tree.exists():
             shutil.rmtree(tree)
-        shutil.copytree(ref, tree, ignore=shutil.ignore_patterns(".git"))
+        tree.mkdir(parents=True)
+        for path_rel in sorted(touched):
+            src_f = src70 / path_rel
+            if src_f.is_file():
+                dst_f = tree / path_rel
+                dst_f.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src_f, dst_f)
         _run(["git", "init", "-q"], cwd=tree)
         _run(["git", "config", "user.name", "Test"], cwd=tree)
         _run(["git", "config", "user.email", "test@example.invalid"], cwd=tree)
         _run(["git", "add", "."], cwd=tree)
-        _run(["git", "commit", "-q", "-m", "ref"], cwd=tree)
+        _run(["git", "commit", "-q", "-m", "base70"], cwd=tree)
 
-        entries = _parse_manifest_entries(MANIFEST_FILE)
-        covered = [e for e in entries if e not in OUTSIDE_REF_61867]
-        self.assertEqual(len(covered), 14)
-
-        for rel in covered:
+        self.assertEqual(len(entries), 25)
+        for rel in entries:
             pf = str(KERNEL_REPO / rel)
             _run(["git", "apply", "--check", "--whitespace=error", pf], cwd=tree)
             _run(["git", "apply", "--whitespace=error", pf], cwd=tree)
 
-        # Verify patched ZRAM files use 6.18.67 split-context API exclusively
+        # Verify patched ZRAM files use 6.18.70 split-context API + kvfree exclusively
+        zcomp_c = (tree / "drivers/block/zram/zcomp.c").read_text(encoding="utf-8")
+        self.assertNotRegex(zcomp_c, r"(?<![A-Za-z0-9_])vfree\(", "zcomp.c must not call raw vfree() on kzalloc buffers")
+        self.assertIn("kvfree(buffer);", zcomp_c)
+        self.assertIn("kvfree(zstrm->buffer);", zcomp_c)
+        self.assertIn("kvfree(zstrm->local_copy);", zcomp_c)
+
         blz4p = (tree / "drivers/block/zram/backend_lz4p.c").read_text(encoding="utf-8")
         self.assertIn(".create_cctx", blz4p)
         self.assertIn(".destroy_cctx", blz4p)
@@ -205,7 +284,7 @@ class Lts61867ZramAndManifestTests(unittest.TestCase):
         self.assertNotIn("zcomp_stream_get", zdrv)
         self.assertNotIn("zcomp_stream_put", zdrv)
 
-        # Real Clang compile & ASan+UBSan execution of backend_lz4p.c against patched ref_61867/zcomp.h
+        # Real Clang compile & ASan+UBSan execution of backend_lz4p.c against patched 6.18.70 zcomp.h
         self._compile_and_run_backend_lz4p_host_harness(tree)
 
         # Real Clang compile & ASan+UBSan behavioral test of zram_bio_write_mthp_batch lock order & handle cleanup
@@ -240,8 +319,8 @@ class Lts61867ZramAndManifestTests(unittest.TestCase):
         )
         self.assertNotEqual(r_neg.returncode, 0, "F2FS collision must fail compile-time _Static_assert")
 
-        # Reverse apply all 15 covered patches cleanly to exact original state
-        for rel in reversed(covered):
+        # Reverse apply all 25 patches cleanly to exact original state
+        for rel in reversed(entries):
             pf = str(KERNEL_REPO / rel)
             _run(["git", "apply", "--reverse", "--check", "--whitespace=error", pf], cwd=tree)
             _run(["git", "apply", "--reverse", "--whitespace=error", pf], cwd=tree)
@@ -670,14 +749,15 @@ int main(void) {
         res = _run(["bash", "-euo", "pipefail", "-c", cmd])
         kv = dict(ln.split("=", 1) for ln in res.stdout.strip().splitlines() if "=" in ln)
         sym_path = KERNEL_REPO / kv["SYMVERS"]
-        self.assertTrue(sym_path.is_file(), f"Missing 6.18.67 symvers: {sym_path}")
+        self.assertEqual(kv["SYMVERS"], "symvers/6.18.70-hmos/vmlinux-hmos-lts.symvers")
+        self.assertTrue(sym_path.is_file(), f"Missing 6.18.70 symvers: {sym_path}")
         actual_sha = hashlib.sha256(sym_path.read_bytes()).hexdigest()
         self.assertEqual(actual_sha, kv["SHA256"])
 
         entries: dict[str, tuple[str, str, str]] = {}
         vmlinux_cnt = 0
         lines = sym_path.read_text(encoding="utf-8").splitlines()
-        self.assertEqual(len(lines), 4095)
+        self.assertEqual(len(lines), 4108)
         for ln in lines:
             parts = ln.split("\t")
             self.assertEqual(len(parts), 5, f"Malformed 5-col symvers line: {ln!r}")
@@ -688,7 +768,7 @@ int main(void) {
             if owner == "vmlinux":
                 vmlinux_cnt += 1
 
-        self.assertEqual(vmlinux_cnt, 3805)
+        self.assertEqual(vmlinux_cnt, 3817)
         self.assertEqual(entries["module_layout"][0], kv["ML"])
         self.assertEqual(entries["dijun_hmos_ipc_api_v2"][0], kv["IPC"])
         for req_sym in (
@@ -698,11 +778,24 @@ int main(void) {
             "anon_inode_getfile",
             "init_ipc_ns",
             "put_ipc_ns",
+            "do_timens_ktime_to_host",
+            "init_time_ns",
+            "schedule_hrtimeout_range_clock",
+            "hmos_code_decrypt_maybe_attach_vma",
+            "hmos_code_decrypt_register_ops",
+            "hmos_code_decrypt_unregister_ops",
+            "kernel_neon_begin",
+            "kernel_neon_end",
         ):
             self.assertIn(req_sym, entries, f"Missing required vmlinux export: {req_sym}")
             self.assertEqual(entries[req_sym][1], "vmlinux")
 
-    def test_05_vendor_symvers_61867_closure_and_anchors(self) -> None:
+        # Historical 6.18.67 symvers must remain preserved intact
+        hist_67 = KERNEL_REPO / "symvers/6.18.67-hmos/vmlinux-hmos-lts.symvers"
+        self.assertTrue(hist_67.is_file(), "Historical 6.18.67 symvers must not be deleted")
+        self.assertEqual(len(hist_67.read_text(encoding="utf-8").splitlines()), 4095)
+
+    def test_05_vendor_symvers_61870_and_61867_closure_and_anchors(self) -> None:
         cmd = (
             f'source "{LIB_BASELINE}"; '
             f'dijun_load_baseline_env "{BASELINE_ENV}"; '
@@ -712,36 +805,13 @@ int main(void) {
         )
         res = _run(["bash", "-euo", "pipefail", "-c", cmd])
         kv = dict(ln.split("=", 1) for ln in res.stdout.strip().splitlines() if "=" in ln)
-        vm_path = KERNEL_REPO / kv["VMLINUX"]
-        vd_path = KERNEL_REPO / kv["VENDOR"]
-        self.assertTrue(vd_path.is_file(), f"Missing 6.18.67 vendor symvers: {vd_path}")
+        # Fail-closed boundary: 6.18.70 baseline must lock 6.18.70-hmos vendor table, never 6.18.67
+        self.assertNotIn("6.18.67-hmos", kv["VENDOR"])
+        self.assertEqual(kv["VENDOR"], "symvers/6.18.70-hmos/vendor-modules.symvers")
+        self.assertEqual(kv["ANCHOR_SYM"], "edr_drv_submit_api_sync")
+        self.assertEqual(kv["ANCHOR_CRC"], "0x39bc4e1a")
 
-        vm_syms = {
-            ln.split("\t")[1]
-            for ln in vm_path.read_text(encoding="utf-8").splitlines()
-            if len(ln.split("\t")) >= 4
-        }
-        lines = vd_path.read_text(encoding="utf-8").splitlines()
-        self.assertEqual(len(lines), 2424)
-
-        entries: dict[str, tuple[str, str, str]] = {}
-        order: list[str] = []
-        for ln in lines:
-            parts = ln.split("\t")
-            self.assertEqual(len(parts), 5, f"Malformed 5-col vendor symvers line: {ln!r}")
-            crc, sym, owner, exp_kind, _ns = parts
-            self.assertRegex(crc, r"^0x[0-9a-f]{8}$")
-            self.assertNotEqual(crc, "0x00000000")
-            self.assertNotIn(sym, entries, f"Duplicate vendor export: {sym}")
-            self.assertNotIn(sym, vm_syms, f"Vendor export collides with vmlinux: {sym}")
-            entries[sym] = (crc, owner, exp_kind)
-            order.append(sym)
-
-        self.assertEqual(order, sorted(order), "vendor-modules.symvers must be deterministically sorted")
-        self.assertIn(kv["ANCHOR_SYM"], entries)
-        self.assertEqual(entries[kv["ANCHOR_SYM"]][0], kv["ANCHOR_CRC"])
-
-        for req_sym in (
+        req_vendor_syms = (
             "dw_wdt_pause",
             "on_hwc_fence_signal",
             "set_vip_prio",
@@ -765,7 +835,79 @@ int main(void) {
             "aud_log_enable",
             "walt_get_next_arrival_cpu",
             "get_qos_lvl",
+        )
+
+        # Verify locked 6.18.70 vendor-modules.symvers (2,425 exports, strict 5-col, 5 core anchors)
+        vm70_path = KERNEL_REPO / "symvers/6.18.70-hmos/vmlinux-hmos-lts.symvers"
+        vd70_path = KERNEL_REPO / "symvers/6.18.70-hmos/vendor-modules.symvers"
+        self.assertTrue(vd70_path.is_file(), f"Missing 6.18.70 vendor symvers: {vd70_path}")
+        self.assertEqual(
+            hashlib.sha256(vd70_path.read_bytes()).hexdigest(),
+            "c11a13f408e884b003a59d51011877deee9f33de5b75f4935535eac4c615af84",
+        )
+        vm70_syms = {
+            ln.split("\t")[1]
+            for ln in vm70_path.read_text(encoding="utf-8").splitlines()
+            if len(ln.split("\t")) >= 4
+        }
+        lines70 = vd70_path.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(lines70), 2425)
+        entries70: dict[str, tuple[str, str, str]] = {}
+        order70: list[str] = []
+        for ln in lines70:
+            parts = ln.split("\t")
+            self.assertEqual(len(parts), 5, f"Malformed 5-col 6.18.70 vendor symvers line: {ln!r}")
+            crc, sym, owner, exp_kind, _ns = parts
+            self.assertRegex(crc, r"^0x[0-9a-f]{8}$")
+            self.assertNotEqual(crc, "0x00000000")
+            self.assertNotIn(sym, entries70, f"Duplicate 6.18.70 vendor export: {sym}")
+            self.assertNotIn(sym, vm70_syms, f"6.18.70 vendor export collides with vmlinux: {sym}")
+            entries70[sym] = (crc, owner, exp_kind)
+            order70.append(sym)
+        self.assertEqual(order70, sorted(order70), "6.18.70 vendor-modules.symvers must be sorted")
+        for anchor_sym, anchor_crc in (
+            ("edr_drv_submit_api_sync", "0x39bc4e1a"),
+            ("dw_wdt_pause", "0xd46a9fab"),
+            ("on_hwc_fence_signal", "0xb86b0866"),
+            ("set_vip_prio", "0x32523539"),
+            ("restore_vip_prio", "0x4b5f0b33"),
         ):
+            self.assertIn(anchor_sym, entries70, f"Missing 6.18.70 vendor anchor: {anchor_sym}")
+            self.assertEqual(entries70[anchor_sym][0], anchor_crc, f"6.18.70 anchor CRC drift: {anchor_sym}")
+        for req_sym in req_vendor_syms:
+            self.assertIn(req_sym, entries70, f"Missing required 6.18.70 vendor export: {req_sym}")
+
+        # Historical 6.18.67 vendor symvers must remain preserved intact
+        vm_path = KERNEL_REPO / "symvers/6.18.67-hmos/vmlinux-hmos-lts.symvers"
+        vd_path = KERNEL_REPO / "symvers/6.18.67-hmos/vendor-modules.symvers"
+        self.assertTrue(vd_path.is_file(), f"Missing historical 6.18.67 vendor symvers: {vd_path}")
+
+        vm_syms = {
+            ln.split("\t")[1]
+            for ln in vm_path.read_text(encoding="utf-8").splitlines()
+            if len(ln.split("\t")) >= 4
+        }
+        lines = vd_path.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(lines), 2424)
+
+        entries: dict[str, tuple[str, str, str]] = {}
+        order: list[str] = []
+        for ln in lines:
+            parts = ln.split("\t")
+            self.assertEqual(len(parts), 5, f"Malformed 5-col vendor symvers line: {ln!r}")
+            crc, sym, owner, exp_kind, _ns = parts
+            self.assertRegex(crc, r"^0x[0-9a-f]{8}$")
+            self.assertNotEqual(crc, "0x00000000")
+            self.assertNotIn(sym, entries, f"Duplicate vendor export: {sym}")
+            self.assertNotIn(sym, vm_syms, f"Vendor export collides with vmlinux: {sym}")
+            entries[sym] = (crc, owner, exp_kind)
+            order.append(sym)
+
+        self.assertEqual(order, sorted(order), "vendor-modules.symvers must be deterministically sorted")
+        self.assertIn("edr_drv_submit_api_sync", entries)
+        self.assertEqual(entries["edr_drv_submit_api_sync"][0], "0x39bc4e1a")
+
+        for req_sym in req_vendor_syms:
             self.assertIn(req_sym, entries, f"Missing required 6.18.67 vendor export: {req_sym}")
 
     def test_06_xpm173_0011_full_61867_bidirectional_cascade(self) -> None:
@@ -779,22 +921,22 @@ int main(void) {
         self.assertIn("\n+config DIJUN_XPM\n", xpm_patch_txt)
         self.assertIn("\n+config DIJUN_XPM_TEST\n", xpm_patch_txt)
 
-        src67 = pathlib.Path.home() / "kernel-src/aosp-6.18-lts-61867"
-        if not (src67 / ".git").exists():
-            self.skipTest("Full aosp-6.18-lts-61867 tree not present locally")
-        # Extract files touched across the full 22-patch 6.18.67 manifest
+        src70 = _locate_lts_61870()
+        if src70 is None or not (src70 / ".git").exists():
+            self.skipTest("Full aosp-6.18-lts-61870 tree not present locally")
+        # Extract files touched across the full 25-patch 6.18.70 manifest
         touched = set()
         for rel in entries:
             txt = (KERNEL_REPO / rel).read_text(encoding="utf-8")
             for m in re.finditer(r"^(?:\+\+\+ b/|--- a/)(.+)$", txt, re.M):
                 if m.group(1) != "/dev/null":
                     touched.add(m.group(1))
-        tree = self.work_dir / "full67_0011_chk"
+        tree = self.work_dir / "full70_0011_chk"
         if tree.exists():
             shutil.rmtree(tree)
         tree.mkdir(parents=True)
         for path_rel in sorted(touched):
-            src_f = src67 / path_rel
+            src_f = src70 / path_rel
             if src_f.is_file():
                 dst_f = tree / path_rel
                 dst_f.parent.mkdir(parents=True, exist_ok=True)
@@ -803,9 +945,9 @@ int main(void) {
         _run(["git", "config", "user.name", "Test"], cwd=tree)
         _run(["git", "config", "user.email", "test@example.invalid"], cwd=tree)
         _run(["git", "add", "."], cwd=tree)
-        _run(["git", "commit", "-q", "-m", "base67"], cwd=tree)
+        _run(["git", "commit", "-q", "-m", "base70"], cwd=tree)
 
-        orig_kconfig = (src67 / "mm/Kconfig").read_text(encoding="utf-8")
+        orig_kconfig = (src70 / "mm/Kconfig").read_text(encoding="utf-8")
         ptshare_m = re.search(r"(config PTSHARE\n.*?\n\t  If unsure, say N\.\n)", orig_kconfig, re.S)
         self.assertIsNotNone(ptshare_m, "Upstream 6.18.67 mm/Kconfig missing config PTSHARE")
         expected_ptshare_block = ptshare_m.group(1)
@@ -869,9 +1011,10 @@ int main(void) {
             kv["FRAGMENTS"],
             "configs/6.18/fragments/os4-ultra-v331.config "
             "configs/6.18/fragments/k1-bbml2-docker-podman.config "
-            "configs/6.18/fragments/hmos-opt4-v331.config",
+            "configs/6.18/fragments/hmos-opt4-v331.config "
+            "configs/6.18/fragments/ntsync-module.config",
         )
-        self.assertEqual(kv["VMLINUX_SYMVERS"], "symvers/6.18.67-hmos/vmlinux-hmos-lts.symvers")
+        self.assertEqual(kv["VMLINUX_SYMVERS"], "symvers/6.18.70-hmos/vmlinux-hmos-lts.symvers")
         self.assertEqual(kv["ML"], "0x52fccfcc")
 
 

@@ -176,6 +176,8 @@ static bool g_ced_hook_registered;
 static bool g_dec_misc_registered;
 static struct ctl_table_header *g_dec_sysctl_hdr;
 static struct ctl_table_header *g_hguard_sysctl_hdr;
+static struct kobject *g_hungtask_kobj;
+static bool g_hungtask_userlist_created;
 static struct proc_dir_entry *g_cp_dir;
 static struct proc_dir_entry *g_sg_proc_ent;
 
@@ -1045,7 +1047,7 @@ static struct miscdevice g_dec_misc = {
 	.minor = MISC_DYNAMIC_MINOR,
 	.name  = "dec",
 	.fops  = &g_dec_fops,
-	.mode  = 0660,
+	.mode  = 0666,
 };
 
 /* -------------------------------------------------------------------------
@@ -2334,6 +2336,7 @@ static int dijun_sysctl_hguard_user_list(const struct ctl_table *ctl, int write,
 		return -EINVAL;
 
 	if (write) {
+		char clean[DIJUN_HGUARD_USER_LIST_MAX];
 		size_t wlen = *lenp;
 		loff_t next_pos = 0;
 		int prc;
@@ -2341,17 +2344,11 @@ static int dijun_sysctl_hguard_user_list(const struct ctl_table *ctl, int write,
 		prc = dijun_secdlp_check_ppos(ppos, wlen, &next_pos);
 		if (prc != 0)
 			return prc;
-		if (wlen >= DIJUN_HGUARD_USER_LIST_MAX)
-			return -EINVAL;
-		if (wlen > 0U && memchr(buffer, '\0', wlen) != NULL)
-			return -EINVAL;
+		prc = dijun_hguard_validate_userlist(buffer, wlen, clean, sizeof(clean));
+		if (prc != 0)
+			return prc;
 		spin_lock(&g_hguard_lock);
-		memcpy(g_hguard_user_list, buffer, wlen);
-		while (wlen > 0U &&
-		       (g_hguard_user_list[wlen - 1U] == '\n' ||
-			g_hguard_user_list[wlen - 1U] == '\r'))
-			wlen--;
-		g_hguard_user_list[wlen] = '\0';
+		memcpy(g_hguard_user_list, clean, strlen(clean) + 1U);
 		spin_unlock(&g_hguard_lock);
 		*ppos = next_pos;
 		return 0;
@@ -2381,6 +2378,56 @@ static const struct ctl_table g_dec_sysctl_table[] = {
 		.proc_handler = dijun_sysctl_dec_mode,
 	},
 };
+
+static ssize_t dijun_hungtask_userlist_show(struct kobject *kobj,
+					    struct kobj_attribute *attr,
+					    char *buf)
+{
+	char snap[DIJUN_HGUARD_USER_LIST_MAX];
+
+	(void)kobj;
+	(void)attr;
+	spin_lock(&g_hguard_lock);
+	strscpy(snap, g_hguard_user_list, sizeof(snap));
+	spin_unlock(&g_hguard_lock);
+	return sysfs_emit(buf, "%s\n", snap);
+}
+
+static ssize_t dijun_hungtask_userlist_store(struct kobject *kobj,
+					     struct kobj_attribute *attr,
+					     const char *buf,
+					     size_t count)
+{
+	char clean[DIJUN_HGUARD_USER_LIST_MAX];
+	int rc;
+
+	(void)kobj;
+	(void)attr;
+	rc = dijun_hguard_validate_userlist(buf, count, clean, sizeof(clean));
+	if (rc != 0)
+		return rc;
+	spin_lock(&g_hguard_lock);
+	memcpy(g_hguard_user_list, clean, strlen(clean) + 1U);
+	spin_unlock(&g_hguard_lock);
+	return (ssize_t)count;
+}
+
+static struct kobj_attribute g_hungtask_userlist_attr =
+	__ATTR(userlist, 0660, dijun_hungtask_userlist_show,
+	       dijun_hungtask_userlist_store);
+
+static void dijun_hungtask_sysfs_cleanup(void)
+{
+	if (g_hungtask_kobj) {
+		if (g_hungtask_userlist_created) {
+			sysfs_remove_file_ns(g_hungtask_kobj,
+					     &g_hungtask_userlist_attr.attr, NULL);
+			g_hungtask_userlist_created = false;
+		}
+		kobject_put(g_hungtask_kobj);
+		g_hungtask_kobj = NULL;
+	}
+}
 
 static const struct ctl_table g_hguard_sysctl_table[] = {
 	{
@@ -2505,6 +2552,16 @@ static int __init dijun_hmos_sec_dlp_init(void)
 		goto err_unreg_dec_sysctl;
 	}
 
+	g_hungtask_kobj = kobject_create_and_add("hungtask", kernel_kobj);
+	if (!g_hungtask_kobj) {
+		rc = -ENOMEM;
+		goto err_unreg_hguard_sysctl;
+	}
+	rc = sysfs_create_file_ns(g_hungtask_kobj, &g_hungtask_userlist_attr.attr, NULL);
+	if (rc != 0)
+		goto err_unreg_hguard_sysctl;
+	g_hungtask_userlist_created = true;
+
 	g_dec_misc.minor = MISC_DYNAMIC_MINOR;
 	rc = misc_register(&g_dec_misc);
 	if (rc != 0)
@@ -2532,6 +2589,7 @@ static int __init dijun_hmos_sec_dlp_init(void)
 	return 0;
 
 err_unreg_hguard_sysctl:
+	dijun_hungtask_sysfs_cleanup();
 	unregister_sysctl_table(g_hguard_sysctl_hdr);
 	g_hguard_sysctl_hdr = NULL;
 err_unreg_dec_sysctl:
@@ -2557,6 +2615,7 @@ static void __exit dijun_hmos_sec_dlp_exit(void)
 		unregister_sysctl_table(g_hguard_sysctl_hdr);
 		g_hguard_sysctl_hdr = NULL;
 	}
+	dijun_hungtask_sysfs_cleanup();
 	if (g_dec_sysctl_hdr) {
 		unregister_sysctl_table(g_dec_sysctl_hdr);
 		g_dec_sysctl_hdr = NULL;

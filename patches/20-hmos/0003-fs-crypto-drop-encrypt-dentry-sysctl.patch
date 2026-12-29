@@ -1,3 +1,15 @@
+From: Hi-Jiajun <Hi-Jiajun@users.noreply.github.com>
+Date: Tue, 01 Dec 2026 00:34:23 +0800
+Subject: [PATCH] fs/crypto: add /proc/sys/vm/drop_encrypt_dentry sysctl
+
+SPDX-License-Identifier: GPL-2.0-only
+
+Register /proc/sys/vm/drop_encrypt_dentry to shrink fscrypt dentries
+and invalidate locked-inode page cache without changing kernel structs.
+
+Signed-off-by: Hi-Jiajun <Hi-Jiajun@users.noreply.github.com>
+---
+
 diff --git a/fs/crypto/Makefile b/fs/crypto/Makefile
 index 652c7180e..64dc53d52 100644
 --- a/fs/crypto/Makefile

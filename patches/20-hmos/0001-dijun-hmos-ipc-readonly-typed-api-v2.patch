@@ -1,3 +1,16 @@
+From: Hi-Jiajun <Hi-Jiajun@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 18:31:06 +0800
+Subject: [PATCH] drivers/android: add read-only typed dijun_hmos_ipc_api_v2 table
+
+SPDX-License-Identifier: GPL-2.0-only
+
+Export dijun_hmos_ipc_api_v2 under CONFIG_DIJUN_HMOS_IPC_API (default n)
+so external HarmonyOS IPC modules call typed CFI-validated kernel hooks
+without altering core Binder or security structures.
+
+Signed-off-by: Hi-Jiajun <Hi-Jiajun@users.noreply.github.com>
+---
+
 diff --git a/drivers/android/Kconfig b/drivers/android/Kconfig
 index 02e99b6..0af7296 100644
 --- a/drivers/android/Kconfig
