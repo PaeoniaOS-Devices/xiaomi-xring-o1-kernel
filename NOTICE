@@ -74,8 +74,8 @@ PaeoniaOS-Devices/xiaomi-xring-o1-kernel - License & Attribution Notice
      `hmos-xpm-61867.config`, `os4-ultra-v331.config`)
    - `kmod/Makefile` (1 file; `kmod/Kbuild` and all `.c`/`.h`/`Kconfig` remain
      `GPL-2.0` / `GPL-2.0-only` / `GPL-2.0 WITH Linux-syscall-note`)
-   - `scripts/*.sh` (11 files: `audit-public-ready.sh`, `build-extmod.sh`,
-     `build-kernel.sh`, `demo-patch.sh`, `dijun_opt4_v331_tune_ae.sh`,
+   - `scripts/*.sh` (10 files: `audit-public-ready.sh`, `build-extmod.sh`,
+     `build-kernel.sh`, `dijun_opt4_v331_tune_ae.sh`,
      `hotload_os4_15mods_4groups.sh`, `lib-baseline.sh`, `pack-boot.sh`,
      `pack-vendor_boot.sh`, `resolve-build-timestamp.sh`, `verify.sh`)
    - `tools/` (2 files: `build-dtbo-hmos.py`, `patch-module-crc.py`)

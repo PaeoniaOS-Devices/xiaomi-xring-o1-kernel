@@ -4,7 +4,7 @@
 #
 # 支持三级级联分支对应的三档 Profile：
 #   - stock-abi : 纯净 OS4.0.5.0 KMI 基线（main 分支可用）
-#   - os4-ultra : 通用澎湃 OS4 / AOSP 17 极限硅片加速内核（main 分支可用）
+#   - os4-ultra : 通用澎湃 OS4 / AOSP 17 极限硅片加速内核（需检出 main 或 main）
 #   - hmos-opt4 : HarmonyOS NEXT 专属增强内核（需检出 main 或 6.18-lts-hmos 基线）
 #
 # 用法：

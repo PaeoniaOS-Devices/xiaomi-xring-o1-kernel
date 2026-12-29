@@ -46,9 +46,10 @@
 
 ## 快速构建
 
-基础设备树不在本仓重复存放，构建前直接拉取上游 [`Hi-Jiajun/xiaomi-dijun-devicetree`](https://github.com/Hi-Jiajun/xiaomi-dijun-devicetree)：
+前置依赖：请先安装 `device-tree-compiler`（`dtc`），并将上游基础设备树 [`Hi-Jiajun/xiaomi-dijun-devicetree`](https://github.com/Hi-Jiajun/xiaomi-dijun-devicetree)（至 `.devicetree`）与 [`PaeoniaOS/gki-sdk`](https://github.com/PaeoniaOS/gki-sdk)（至 `.gki-sdk`）克隆到当前仓库根目录后再执行 `make dtboimg-hmos` 与 `make verify`。
 
 ```bash
+# Ubuntu / Debian: sudo apt-get install -y device-tree-compiler
 git clone https://github.com/Hi-Jiajun/xiaomi-dijun-devicetree.git .devicetree
 git clone https://github.com/PaeoniaOS/gki-sdk.git .gki-sdk
 
@@ -56,6 +57,14 @@ make overlays
 make dtboimg-hmos
 make verify
 ```
+
+## 参考资料与致谢
+
+- [Linux Kernel](https://www.kernel.org/) 与 [Linux Stable Git](https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git)（`GPL-2.0-only`）。
+- [AOSP `kernel/common`](https://android.googlesource.com/kernel/common/)（`GPL-2.0-only`）与 [Android GKI 架构文档](https://source.android.com/docs/core/architecture/kernel/generic-kernel-image)。
+- [Device Tree Specification](https://www.devicetree.org/)（`Apache-2.0`）。
+- [MiCode `Xiaomi_Kernel_OpenSource`](https://github.com/MiCode/Xiaomi_Kernel_OpenSource)（`GPL-2.0-only`）：厂商开源内核参考。
+- [OpenHarmony](https://www.openharmony.cn/)（`Apache-2.0`）与 [SPDX License List](https://spdx.org/licenses/)。
 
 ## 相关仓库
 
