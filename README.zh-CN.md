@@ -15,7 +15,7 @@
 </div>
 
 > [!NOTE]
-> PaeoniaOS 并非独立操作系统，只为在非原生硬件上移植 HarmonyOS 与 OpenHarmony 提供开源适配代码与工具。仓库不托管固件或预编译镜像，完整说明见 [`LEGAL.zh-CN.md`](https://github.com/PaeoniaOS/.github/blob/main/LEGAL.zh-CN.md)。
+> PaeoniaOS 并非独立操作系统，仅为 HarmonyOS 与 OpenHarmony 非原生硬件移植提供开源适配代码，不托管固件（[`LEGAL.zh-CN.md`](https://github.com/PaeoniaOS/.github/blob/main/LEGAL.zh-CN.md)）。
 
 <p align="center">
   <picture>
@@ -48,6 +48,8 @@
 
 前置依赖：请先安装 `device-tree-compiler`（`dtc`），并将上游基础设备树 [`Hi-Jiajun/xiaomi-dijun-devicetree`](https://github.com/Hi-Jiajun/xiaomi-dijun-devicetree)（至 `.devicetree`）与 [`PaeoniaOS/gki-sdk`](https://github.com/PaeoniaOS/gki-sdk)（至 `.gki-sdk`）克隆到当前仓库根目录后再执行 `make dtboimg-hmos` 与 `make verify`。
 
+CI 范围：自动校验脚本语法、结合上游 `.devicetree`/`.gki-sdk` 的叠加层与 DTBO 合并及公开卫生门禁；完整内核与 `.ko` 编译需本地 Linux 6.18 源码树。
+
 ```bash
 # Ubuntu / Debian: sudo apt-get install -y device-tree-compiler
 git clone https://github.com/Hi-Jiajun/xiaomi-dijun-devicetree.git .devicetree
@@ -77,4 +79,4 @@ make verify
 ## 许可
 
 - `GPL-2.0-only`（[`LICENSE`](LICENSE)、[`COPYING`](COPYING)、[`LICENSES/preferred/GPL-2.0`](LICENSES/preferred/GPL-2.0)、[`LICENSES/exceptions/Linux-syscall-note`](LICENSES/exceptions/Linux-syscall-note)、[`NOTICE`](NOTICE)；辅助脚本见 [`LICENSE-MIT`](LICENSE-MIT)）。
-- 仅收录开源代码与配置，不含闭源二进制；提交请附带 `git commit -s`（DCO 1.1）。非官方社区项目，详见 [`LEGAL.zh-CN.md`](https://github.com/PaeoniaOS/.github/blob/main/LEGAL.zh-CN.md) 与 [`CONTRIBUTING.zh-CN.md`](https://github.com/PaeoniaOS/.github/blob/main/CONTRIBUTING.zh-CN.md)。
+合规与 DCO 1.1：[`LEGAL.zh-CN.md`](https://github.com/PaeoniaOS/.github/blob/main/LEGAL.zh-CN.md) | [`CONTRIBUTING.zh-CN.md`](https://github.com/PaeoniaOS/.github/blob/main/CONTRIBUTING.zh-CN.md)。
