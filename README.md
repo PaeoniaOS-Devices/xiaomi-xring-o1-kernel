@@ -46,9 +46,10 @@ Linux 6.18 kernel patch stacks, incremental DTBO overlays, and out-of-tree modul
 
 ## Quick Start
 
-Base DeviceTree files stay upstream in [`Hi-Jiajun/xiaomi-dijun-devicetree`](https://github.com/Hi-Jiajun/xiaomi-dijun-devicetree) instead of being copied here.
+Prerequisites: install `device-tree-compiler` (`dtc`) and clone both upstream [`Hi-Jiajun/xiaomi-dijun-devicetree`](https://github.com/Hi-Jiajun/xiaomi-dijun-devicetree) (into `.devicetree`) and [`PaeoniaOS/gki-sdk`](https://github.com/PaeoniaOS/gki-sdk) (into `.gki-sdk`) before running `make dtboimg-hmos` or `make verify`.
 
 ```bash
+# Ubuntu / Debian: sudo apt-get install -y device-tree-compiler
 git clone https://github.com/Hi-Jiajun/xiaomi-dijun-devicetree.git .devicetree
 git clone https://github.com/PaeoniaOS/gki-sdk.git .gki-sdk
 
@@ -56,6 +57,14 @@ make overlays
 make dtboimg-hmos
 make verify
 ```
+
+## References & Credits
+
+- [Linux Kernel](https://www.kernel.org/) and [Linux Stable Git](https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git) (`GPL-2.0-only`).
+- [AOSP `kernel/common`](https://android.googlesource.com/kernel/common/) (`GPL-2.0-only`) and [Android GKI Architecture](https://source.android.com/docs/core/architecture/kernel/generic-kernel-image).
+- [Device Tree Specification](https://www.devicetree.org/) (`Apache-2.0`).
+- [MiCode `Xiaomi_Kernel_OpenSource`](https://github.com/MiCode/Xiaomi_Kernel_OpenSource) (`GPL-2.0-only`) — vendor kernel source reference.
+- [OpenHarmony](https://www.openharmony.cn/) (`Apache-2.0`) and [SPDX License List](https://spdx.org/licenses/).
 
 ## Related
 

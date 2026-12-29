@@ -136,7 +136,7 @@ resolve_gki_sdk_tools() {
 GKI_SDK_TOOLS="$(resolve_gki_sdk_tools)"
 export GKI_SDK_TOOLS
 if [ -z "${GKI_SDK_TOOLS}" ] || [ ! -f "${GKI_SDK_TOOLS}/dtbo-extract.py" ]; then
-    echo "ERROR: PaeoniaOS/gki-sdk not found. Clone https://github.com/PaeoniaOS/gki-sdk into .gki-sdk or set GKI_SDK_TOOLS=/path/to/gki_porting_sdk/tools" >&2
+    echo "ERROR: PaeoniaOS/gki-sdk not found. Clone https://github.com/PaeoniaOS/gki-sdk into .gki-sdk or set GKI_SDK_TOOLS=<gki-sdk>/gki_porting_sdk/tools" >&2
     exit 1
 fi
 
