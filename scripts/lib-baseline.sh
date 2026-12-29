@@ -41,6 +41,7 @@ dijun_reset_baseline_vars() {
     BL_CONFIG_MODVERSIONS=""
     BL_VERMAGIC=""
     BL_REQUIRED_KCONFIGS=""
+    BL_KERNEL_REQUIRED_KCONFIGS=""
     BL_PATCH_DIR_LIST=""
     BL_PATCH_MANIFEST=""
     BL_DEVICE_VERIFIED=""
@@ -165,7 +166,7 @@ dijun_load_baseline_env() {
             return 2
         fi
         case "$key" in
-            CONFIG|FRAGMENT|FRAGMENTS|WHITELIST|VMLINUX_SYMVERS|VENDOR_SYMVERS|PATCH_DIR_LIST|PATCH_MANIFEST|REQUIRED_KCONFIGS)
+            CONFIG|FRAGMENT|FRAGMENTS|WHITELIST|VMLINUX_SYMVERS|VENDOR_SYMVERS|PATCH_DIR_LIST|PATCH_MANIFEST|REQUIRED_KCONFIGS|KERNEL_REQUIRED_KCONFIGS)
                 if [[ "$val" == *'*'* ]] || [[ "$val" == *'?'* ]] || [[ "$val" == *'['* ]] || [[ "$val" == *'../'* ]] || [[ "$val" == *'/..'* ]]; then
                     echo "错误: 基线文件字段包含非法通配符或路径穿越 ($env_file: $key=$val)" >&2
                     return 2
@@ -213,6 +214,7 @@ dijun_load_baseline_env() {
             CONFIG_MODVERSIONS)         BL_CONFIG_MODVERSIONS="$val" ;;
             VERMAGIC)                   BL_VERMAGIC="$val" ;;
             REQUIRED_KCONFIGS)          BL_REQUIRED_KCONFIGS="$val" ;;
+            KERNEL_REQUIRED_KCONFIGS)   BL_KERNEL_REQUIRED_KCONFIGS="$val" ;;
             PATCH_DIR_LIST)             BL_PATCH_DIR_LIST="$val" ;;
             PATCH_MANIFEST)             BL_PATCH_MANIFEST="$val" ;;
             DEVICE_VERIFIED)            BL_DEVICE_VERIFIED="$val" ;;

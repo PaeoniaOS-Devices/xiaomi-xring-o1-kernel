@@ -1,3 +1,15 @@
+From: Hi-Jiajun <Hi-Jiajun@users.noreply.github.com>
+Date: Tue, 01 Dec 2026 00:34:23 +0800
+Subject: [PATCH] selinux: append 15 HarmonyOS native security object classes
+
+SPDX-License-Identifier: GPL-2.0-only
+
+Append 15 HarmonyOS NEXT security classes to secclass_map[] so existing
+upstream SECCLASS_* indices and SELinux symbol CRCs remain unchanged.
+
+Signed-off-by: Hi-Jiajun <Hi-Jiajun@users.noreply.github.com>
+---
+
 diff --git a/security/selinux/include/classmap.h b/security/selinux/include/classmap.h
 index 3ec851427..73e59bb46 100644
 --- a/security/selinux/include/classmap.h

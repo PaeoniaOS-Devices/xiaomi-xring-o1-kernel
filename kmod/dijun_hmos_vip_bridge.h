@@ -34,8 +34,31 @@ typedef int32_t s32;
 #endif
 
 #define DIJUN_QOS_CTRL_MAGIC        0xccU
+#define DIJUN_QOS71_CTRL_MAGIC      0x71U /* 'q' (.130 dev_qos_sched) */
 #define DIJUN_RTG_CTRL_MAGIC        0xabU
 #define DIJUN_AUTH_CTRL_MAGIC       0xcdU
+#define DIJUN_SCHED_FUS_MAGIC       0xa5U
+#define DIJUN_HISI_PERF_MAGIC       0x78U /* 'x' */
+#define DIJUN_HISI_PERF_NR_RELATED_TID  0x05U
+#define DIJUN_HISI_PERF_NR_SET_TASK_DDL 0x0bU
+#define DIJUN_HISI_PERF_NR_GET_DEV_CAP  0x18U
+#define DIJUN_HISI_PERF_NR_RT_EXT_PRIO  0x19U
+#define DIJUN_HISI_PERF_NR_MIN_UTIL     0x1cU
+#define DIJUN_HISI_PERF_NR_MAX_UTIL     0x23U
+#define DIJUN_HISI_PERF_NR_NO_SMT       0x29U
+#define DIJUN_HISI_PERF_NR_GET_TASK_PID 0x30U
+#define DIJUN_HISI_PERF_NR_SET_FLO_CFG  0x33U
+#define DIJUN_HISI_PERF_NR_SET_DDR_SCN  0x34U
+#define DIJUN_HISI_PERF_NR_SET_MARCH    0x35U
+#define DIJUN_HISI_PERF_NR_CLUSTER_FREQ 0x39U
+#define DIJUN_HISI_PERF_NR_GET_TID_AMU  0x3aU
+#define DIJUN_HISI_PERF_NR_HIDE_RT      0x3eU
+#define DIJUN_HISI_PERF_NR_PROC_MAX_UTIL 0x3fU
+#define DIJUN_HISI_PERF_UTIL_MAX        1024U
+#define DIJUN_HISI_PERF_RELATED_MAX     512U
+#define DIJUN_HISI_PERF_PROC_MAX_THREADS 512U
+#define DIJUN_HISI_PERF_CLUSTER_SLOTS   8U
+#define DIJUN_HISI_PERF_DEV_CAP_VAL     0x7ULL
 
 #define DIJUN_QOS_LEVEL_MIN         0U
 #define DIJUN_QOS_LEVEL_MAX         6U
@@ -234,11 +257,109 @@ struct dijun_rtg_frame_data {
 	u64 timestamp_ns;
 };
 
+/* Exact 8-byte payload used by .130 librtg_interface.z.so SetTaskMinUtil (0x4008781c) */
+struct dijun_hisi_perf_task_min_util {
+	s32 pid;
+	u32 util;
+};
+
+/*
+ * Byte-verified 1.13.0 /dev/hisi_perf_ctrl payloads (sysmgr.elf @ 0x2f2dac, 0x86f4a8..0x871814).
+ * Note: opaque external subcalls (0x01/0x04/0x11/0x12/0x14/0x15/0x22/0x24/0x25/0x36/0x37/0x38)
+ * and HW-owned knobs (0x0c/0x0e/0x1b/0x28) are intentionally NOT fabricated and return -EOPNOTSUPP.
+ */
+struct dijun_hisi_perf_related_tid {
+	s32 pid;
+	u32 num;
+	s32 tids[DIJUN_HISI_PERF_RELATED_MAX];
+};
+
+struct dijun_hisi_perf_task_ddl {
+	s32 pid;
+	u32 ddl_level;
+	u32 reserved;
+};
+
+struct dijun_hisi_perf_task_val {
+	s32 pid;
+	u32 val;
+};
+
+struct dijun_hisi_perf_task_pid {
+	s32 tid;
+	s32 tgid;
+};
+
+struct dijun_hisi_perf_cluster_freq {
+	u32 cluster;
+	u32 freq;
+};
+
+/* Byte-verified 1.13.0 /dev/qos_sched_ctrl magic 0x71 ('q') payloads (sysmgr.elf @ 0x7a5864) */
+struct dijun_qos71_thread_stat {
+	s32 tid;
+	s32 qos;
+};
+
+struct dijun_qos71_uclamp_req {
+	s32 tid;
+	u32 util;
+};
+
+struct dijun_qos71_rt_policy {
+	s32 tid;
+	u32 policy;
+	u32 prio;
+};
+
+struct dijun_qos71_load_trans {
+	s32 tid;
+	u32 param;
+};
+
+/* Byte-verified 1.13.0 sched_fus_grp (magic 0xa5) contract structs (sysmgr.elf @ 0x7a65e0) */
+struct dijun_sched_fus_join {
+	s32 grp_id;
+	s32 tid_or_arg;
+	u32 op;
+};
+
+struct dijun_sched_fus_cfg {
+	u32 grp_id;
+	u32 cmd;
+	u32 data[4];
+};
+
 /* Canonical ioctl command macros */
 #define DIJUN_QOS_CTRL_BASIC_OP         _IOWR(DIJUN_QOS_CTRL_MAGIC, 1, struct dijun_qos_ctrl_data)
 #define DIJUN_QOS_CTRL_BASIC_OP_28      _IOWR(DIJUN_QOS_CTRL_MAGIC, 1, struct dijun_qos_ctrl_data_28)
 #define DIJUN_QOS_CTRL_POLICY_OP        _IOWR(DIJUN_QOS_CTRL_MAGIC, 2, struct dijun_qos_policy_datas)
 #define DIJUN_AUTH_CTRL_BASIC_OP        _IOWR(DIJUN_AUTH_CTRL_MAGIC, 1, struct dijun_auth_ctrl_data)
+
+#define DIJUN_QOS71_CMD_SET_THREAD_QOS  _IOWR(DIJUN_QOS71_CTRL_MAGIC, 0x02, struct dijun_qos71_thread_stat)
+#define DIJUN_QOS71_CMD_SET_PROC_QOS    _IOWR(DIJUN_QOS71_CTRL_MAGIC, 0x04, struct dijun_qos71_thread_stat)
+#define DIJUN_QOS71_CMD_LOAD_TRANS      _IOW(DIJUN_QOS71_CTRL_MAGIC, 0x2d, struct dijun_qos71_load_trans)
+#define DIJUN_QOS71_CMD_MIN_UCLAMP      _IOW(DIJUN_QOS71_CTRL_MAGIC, 0x65, struct dijun_qos71_uclamp_req)
+#define DIJUN_QOS71_CMD_MAX_UCLAMP      _IOW(DIJUN_QOS71_CTRL_MAGIC, 0x66, struct dijun_qos71_uclamp_req)
+#define DIJUN_QOS71_CMD_SET_RT_POLICY   _IOW(DIJUN_QOS71_CTRL_MAGIC, 0x67, struct dijun_qos71_rt_policy)
+#define DIJUN_QOS71_CMD_SET_RT_POL_SMGR 0x40087167U
+
+#define DIJUN_SCHED_FUS_CMD_CREATE      0x0000a500U
+#define DIJUN_SCHED_FUS_CMD_DELETE      _IOWR(DIJUN_SCHED_FUS_MAGIC, 0x01, u32)
+#define DIJUN_SCHED_FUS_CMD_JOIN        _IOWR(DIJUN_SCHED_FUS_MAGIC, 0x02, struct dijun_sched_fus_join)
+#define DIJUN_SCHED_FUS_CMD_SET_CONFIG  _IOWR(DIJUN_SCHED_FUS_MAGIC, 0x03, struct dijun_sched_fus_cfg)
+
+#define DIJUN_HISI_PERF_CMD_RELATED_TID  _IOWR(DIJUN_HISI_PERF_MAGIC, DIJUN_HISI_PERF_NR_RELATED_TID, struct dijun_hisi_perf_related_tid)
+#define DIJUN_HISI_PERF_CMD_SET_TASK_DDL _IOW(DIJUN_HISI_PERF_MAGIC, DIJUN_HISI_PERF_NR_SET_TASK_DDL, struct dijun_hisi_perf_task_ddl)
+#define DIJUN_HISI_PERF_CMD_GET_DEV_CAP  _IOR(DIJUN_HISI_PERF_MAGIC, DIJUN_HISI_PERF_NR_GET_DEV_CAP, u64)
+#define DIJUN_HISI_PERF_CMD_RT_EXT_PRIO  _IOW(DIJUN_HISI_PERF_MAGIC, DIJUN_HISI_PERF_NR_RT_EXT_PRIO, struct dijun_hisi_perf_task_val)
+#define DIJUN_HISI_PERF_CMD_MIN_UTIL     _IOW(DIJUN_HISI_PERF_MAGIC, DIJUN_HISI_PERF_NR_MIN_UTIL, struct dijun_hisi_perf_task_min_util)
+#define DIJUN_HISI_PERF_CMD_MAX_UTIL     _IOW(DIJUN_HISI_PERF_MAGIC, DIJUN_HISI_PERF_NR_MAX_UTIL, struct dijun_hisi_perf_task_min_util)
+#define DIJUN_HISI_PERF_CMD_NO_SMT       _IOW(DIJUN_HISI_PERF_MAGIC, DIJUN_HISI_PERF_NR_NO_SMT, struct dijun_hisi_perf_task_val)
+#define DIJUN_HISI_PERF_CMD_GET_TASK_PID _IOWR(DIJUN_HISI_PERF_MAGIC, DIJUN_HISI_PERF_NR_GET_TASK_PID, struct dijun_hisi_perf_task_pid)
+#define DIJUN_HISI_PERF_CMD_CLUSTER_FREQ _IOW(DIJUN_HISI_PERF_MAGIC, DIJUN_HISI_PERF_NR_CLUSTER_FREQ, struct dijun_hisi_perf_cluster_freq)
+#define DIJUN_HISI_PERF_CMD_HIDE_RT      _IOW(DIJUN_HISI_PERF_MAGIC, DIJUN_HISI_PERF_NR_HIDE_RT, struct dijun_hisi_perf_task_val)
+#define DIJUN_HISI_PERF_CMD_PROC_MAX_UTIL _IOW(DIJUN_HISI_PERF_MAGIC, DIJUN_HISI_PERF_NR_PROC_MAX_UTIL, struct dijun_hisi_perf_task_min_util)
 
 /* Donor .115 & OpenHarmony 64-bit RTG ioctl encodings */
 #define DIJUN_RTG_CMD_SET_ENABLE        _IOWR(DIJUN_RTG_CTRL_MAGIC, DIJUN_RTG_NR_SET_ENABLE, struct dijun_rtg_enable_data)
@@ -276,6 +397,59 @@ typedef char dijun_assert_rtg_str32_12b[(sizeof(struct dijun_rtg_str_data32) == 
 typedef char dijun_assert_rtg_state_8b[(sizeof(struct dijun_rtg_proc_state_data) == 8) ? 1 : -1];
 typedef char dijun_assert_rtg_grp_40b[(sizeof(struct dijun_rtg_grp_data) == 40) ? 1 : -1];
 typedef char dijun_assert_rtg_info_68b[(sizeof(struct dijun_rtg_info_data) == 68) ? 1 : -1];
+typedef char dijun_assert_hisi_perf_min_util_8b[(sizeof(struct dijun_hisi_perf_task_min_util) == 8) ? 1 : -1];
+_Static_assert(sizeof(struct dijun_hisi_perf_related_tid) == 0x808U, "related_tid must be 2056B");
+_Static_assert(sizeof(struct dijun_hisi_perf_task_ddl) == 0x0cU, "task_ddl must be 12B");
+_Static_assert(sizeof(struct dijun_hisi_perf_task_val) == 0x08U, "task_val must be 8B");
+_Static_assert(sizeof(struct dijun_hisi_perf_task_pid) == 0x08U, "task_pid must be 8B");
+_Static_assert(sizeof(struct dijun_hisi_perf_cluster_freq) == 0x08U, "cluster_freq must be 8B");
+_Static_assert(sizeof(struct dijun_qos71_thread_stat) == 0x08U, "qos71 thread_stat must be 8B");
+_Static_assert(sizeof(struct dijun_qos71_uclamp_req) == 0x08U, "qos71 uclamp_req must be 8B");
+_Static_assert(sizeof(struct dijun_qos71_rt_policy) == 0x0cU, "qos71 rt_policy must be 12B");
+_Static_assert(sizeof(struct dijun_qos71_load_trans) == 0x08U, "qos71 load_trans must be 8B");
+_Static_assert(sizeof(struct dijun_sched_fus_join) == 0x0cU, "sched_fus join must be 12B");
+_Static_assert(sizeof(struct dijun_sched_fus_cfg) == 0x18U, "sched_fus cfg must be 24B");
+_Static_assert(DIJUN_HISI_PERF_CMD_RELATED_TID == 0xc8087805U, "0xc8087805");
+_Static_assert(DIJUN_HISI_PERF_CMD_SET_TASK_DDL == 0x400c780bU, "0x400c780b");
+_Static_assert(DIJUN_HISI_PERF_CMD_GET_DEV_CAP == 0x80087818U, "0x80087818");
+_Static_assert(DIJUN_HISI_PERF_CMD_RT_EXT_PRIO == 0x40087819U, "0x40087819");
+_Static_assert(DIJUN_HISI_PERF_CMD_MIN_UTIL == 0x4008781cU, "0x4008781c");
+_Static_assert(DIJUN_HISI_PERF_CMD_MAX_UTIL == 0x40087823U, "0x40087823");
+_Static_assert(DIJUN_HISI_PERF_CMD_NO_SMT == 0x40087829U, "0x40087829");
+_Static_assert(DIJUN_HISI_PERF_CMD_GET_TASK_PID == 0xc0087830U, "0xc0087830");
+_Static_assert(DIJUN_HISI_PERF_CMD_CLUSTER_FREQ == 0x40087839U, "0x40087839");
+_Static_assert(DIJUN_HISI_PERF_CMD_HIDE_RT == 0x4008783eU, "0x4008783e");
+_Static_assert(DIJUN_HISI_PERF_CMD_PROC_MAX_UTIL == 0x4008783fU, "0x4008783f");
+_Static_assert(DIJUN_QOS71_CMD_SET_THREAD_QOS == 0xc0087102U, "0xc0087102");
+_Static_assert(DIJUN_QOS71_CMD_SET_PROC_QOS == 0xc0087104U, "0xc0087104");
+_Static_assert(DIJUN_QOS71_CMD_LOAD_TRANS == 0x4008712dU, "0x4008712d");
+_Static_assert(DIJUN_QOS71_CMD_MIN_UCLAMP == 0x40087165U, "0x40087165");
+_Static_assert(DIJUN_QOS71_CMD_MAX_UCLAMP == 0x40087166U, "0x40087166");
+_Static_assert(DIJUN_QOS71_CMD_SET_RT_POLICY == 0x400c7167U, "0x400c7167");
+_Static_assert(DIJUN_SCHED_FUS_CMD_DELETE == 0xc004a501U, "0xc004a501");
+_Static_assert(DIJUN_SCHED_FUS_CMD_JOIN == 0xc00ca502U, "0xc00ca502");
+_Static_assert(DIJUN_SCHED_FUS_CMD_SET_CONFIG == 0xc018a503U, "0xc018a503");
+
+/* WALT RTG dynamic group bounds (walt.c: DEFAULT_CGROUP_COLOC_ID=1 reserved, MAX=20 -> 2..19) */
+#define DIJUN_WALT_RTG_ID_MIN       2
+#define DIJUN_WALT_RTG_ID_MAX       19
+#define DIJUN_WALT_RTG_SLOTS        18U
+
+static inline unsigned int dijun_map_rtg_to_walt_gid(int rtg_grp_id)
+{
+	if (rtg_grp_id <= 0)
+		return 0U;
+	if (rtg_grp_id < DIJUN_WALT_RTG_ID_MIN)
+		return (unsigned int)DIJUN_WALT_RTG_ID_MIN;
+	return (unsigned int)(DIJUN_WALT_RTG_ID_MIN +
+			      ((rtg_grp_id - DIJUN_WALT_RTG_ID_MIN) % (int)DIJUN_WALT_RTG_SLOTS));
+}
+
+static inline bool dijun_hisi_perf_allowed_when_disabled(unsigned int util)
+{
+	/* Always permit util==0 reset so tasks never remain clamped after disabling bridge. */
+	return util == 0U;
+}
 
 struct dijun_vip_sched_req {
 	int vip_prio;
@@ -283,6 +457,7 @@ struct dijun_vip_sched_req {
 	int uclamp_min;
 	int uclamp_max;
 	int rt_prio;
+	unsigned int walt_group_id;
 	bool reset_default;
 };
 
@@ -299,6 +474,7 @@ struct dijun_vip_slot {
 	int uclamp_max;
 	int rt_prio;
 	int rtg_group;
+	unsigned int walt_group_id;
 	bool active;
 };
 
@@ -340,12 +516,17 @@ struct dijun_vip_caller_ctx {
 
 struct dijun_vip_bridge_ops {
 	int (*apply_sched)(int tid, const struct dijun_vip_sched_req *req, void *ctx);
+	int (*set_task_min_util)(int tid, unsigned int util, void *ctx);
+	int (*set_walt_group)(int tid, unsigned int group_id, void *ctx);
 	int (*signal_hwc_fence)(u64 ts_ns, int fence_type, void *ctx);
 	bool (*query_task)(int tid, int *out_tgid, u32 *out_uid, u64 *out_start_time, void *ctx);
 	void (*release_slot_ref)(unsigned int slot_idx, void *ctx);
 	void (*bind_slot_ref)(unsigned int slot_idx, int tid, u64 start_time, void *ctx);
 	u64 (*now_ns)(void *ctx);
 	void *ctx;
+	int (*set_task_max_util)(int tid, unsigned int util, void *ctx);
+	int (*set_process_max_util)(int pid, unsigned int util, void *ctx);
+	int (*set_task_rt_policy)(int tid, u32 policy, u32 prio, void *ctx);
 };
 
 struct dijun_vip_bridge_state {
@@ -387,6 +568,21 @@ struct dijun_vip_bridge_state {
 	u64 reaped_exited_tasks;
 	u64 owner_close_reclaims;
 	u64 rtg_grp_reaped_orphans;
+	u64 walt_rtg_bind_calls;
+	u64 walt_rtg_detach_calls;
+	u64 walt_rtg_fallback_calls;
+	u64 hisi_perf_min_util_ok;
+	u64 hisi_perf_unsupported;
+	u64 hisi_perf_max_util_ok;
+	u64 hisi_perf_proc_max_util_ok;
+	u64 hisi_perf_ddl_ok;
+	u64 hisi_perf_rt_ext_ok;
+	u64 hisi_perf_cluster_freq_recorded;
+	u32 last_cluster_freq_req[DIJUN_HISI_PERF_CLUSTER_SLOTS];
+	u64 hisi_perf_stub_ok;
+	u64 hisi_perf_query_ok;
+	u64 qos71_cmd_ok;
+	u64 qos71_rt_policy_ok;
 };
 
 static inline bool dijun_vip_is_privileged(const struct dijun_vip_caller_ctx *caller)
@@ -605,8 +801,14 @@ static inline int dijun_vip_find_slot_idx(
 
 			memset(&rst, 0, sizeof(rst));
 			rst.uclamp_max = 1024;
+			rst.walt_group_id = 0U;
 			rst.reset_default = true;
 			(void)ops->apply_sched(st->slots[0].tid, &rst, ops->ctx);
+		}
+		if (ops && ops->set_walt_group && st->slots[0].tid > 0 &&
+		    st->slots[0].walt_group_id != 0U) {
+			if (ops->set_walt_group(st->slots[0].tid, 0U, ops->ctx) == 0)
+				st->walt_rtg_detach_calls++;
 		}
 		if (st->slots[0].rtg_group > 0) {
 			struct dijun_rtg_group_entry *og =
@@ -638,7 +840,7 @@ static inline void dijun_vip_compute_effective_req(
 	memset(req, 0, sizeof(*req));
 	req->uclamp_max = 1024;
 
-	if (!slot || (!slot->in_qos && slot->rtg_group <= 0)) {
+	if (!slot || (!slot->in_qos && (!st->rtg_enabled || slot->rtg_group <= 0))) {
 		req->reset_default = true;
 		return;
 	}
@@ -680,6 +882,8 @@ static inline void dijun_vip_compute_effective_req(
 
 	if (st->rtg_enabled && slot->rtg_group > 0) {
 		const struct dijun_rtg_group_entry *grp = NULL;
+
+		req->walt_group_id = dijun_map_rtg_to_walt_gid(slot->rtg_group);
 
 		for (i = 0U; i < DIJUN_RTG_GROUP_CAP; i++) {
 			if (st->rtg_groups[i].active &&
@@ -826,11 +1030,42 @@ static inline int dijun_vip_push_slot_sched(
 	const struct dijun_vip_bridge_ops *ops)
 {
 	struct dijun_vip_sched_req req;
+	unsigned int prev_walt_gid = slot->walt_group_id;
+	unsigned int target_gid;
+	bool walt_changed = false;
+	bool walt_fallback = false;
 	int rc;
 
 	dijun_vip_compute_effective_req(st, slot, &req);
+	target_gid = req.reset_default ? 0U : req.walt_group_id;
+
+	if (ops && ops->set_walt_group && target_gid != prev_walt_gid) {
+		int wrc = ops->set_walt_group(slot->tid, target_gid, ops->ctx);
+
+		if (wrc == 0) {
+			walt_changed = true;
+		} else if (wrc == -ENOSYS || wrc == -ENOENT) {
+			walt_fallback = true;
+		} else {
+			/* Propagate real WALT failure without mutating slot or applying partial state */
+			return wrc;
+		}
+	}
 
 	if (!ops || !ops->apply_sched) {
+		if (walt_changed) {
+			slot->walt_group_id = target_gid;
+			if (target_gid > 0U)
+				st->walt_rtg_bind_calls++;
+			else
+				st->walt_rtg_detach_calls++;
+		} else if (walt_fallback) {
+			if (target_gid == 0U)
+				slot->walt_group_id = 0U;
+			st->walt_rtg_fallback_calls++;
+		} else if (!ops || !ops->set_walt_group) {
+			slot->walt_group_id = target_gid;
+		}
 		slot->vip_prio = req.reset_default ? 0 : req.vip_prio;
 		slot->nice = req.reset_default ? 0 : req.nice;
 		slot->uclamp_min = req.reset_default ? 0 : req.uclamp_min;
@@ -841,6 +1076,28 @@ static inline int dijun_vip_push_slot_sched(
 	}
 
 	rc = ops->apply_sched(slot->tid, &req, ops->ctx);
+	if (rc < 0 && rc != -ENOSYS && rc != -ENOENT) {
+		if (walt_changed && ops && ops->set_walt_group) {
+			/* Roll back WALT colocation so kernel state matches unchanged slot */
+			if (ops->set_walt_group(slot->tid, prev_walt_gid, ops->ctx) != 0)
+				slot->walt_group_id = target_gid;
+		}
+		return dijun_vip_account_apply_rc(st, slot, &req, rc);
+	}
+
+	if (walt_changed) {
+		slot->walt_group_id = target_gid;
+		if (target_gid > 0U)
+			st->walt_rtg_bind_calls++;
+		else
+			st->walt_rtg_detach_calls++;
+	} else if (walt_fallback) {
+		if (target_gid == 0U)
+			slot->walt_group_id = 0U;
+		st->walt_rtg_fallback_calls++;
+	} else if (!ops->set_walt_group) {
+		slot->walt_group_id = target_gid;
+	}
 	return dijun_vip_account_apply_rc(st, slot, &req, rc);
 }
 
@@ -974,9 +1231,13 @@ static inline void dijun_vip_bridge_reset_all(
 		(void)dijun_vip_push_slot_sched(st, &st->slots[i], ops);
 		dijun_vip_free_slot_idx(st, i, ops);
 	}
+	st->active_count = 0U;
 	for (i = 0U; i < DIJUN_RTG_GROUP_CAP; i++)
 		memset(&st->rtg_groups[i], 0, sizeof(st->rtg_groups[i]));
 	st->active_rtg_groups = 0U;
+	for (i = 0U; i < DIJUN_AUTH_TRACK_CAP; i++)
+		memset(&st->auth_entries[i], 0, sizeof(st->auth_entries[i]));
+	st->active_auth_entries = 0U;
 }
 
 static inline int dijun_vip_bridge_handle_qos_basic(
@@ -2486,6 +2747,265 @@ static inline int dijun_vip_bridge_list_rtg_threads(
 	inout_gd->tid_num = (int)n;
 	st->rtg_cmd_ok++;
 	return 0;
+}
+
+static inline int dijun_vip_bridge_handle_hisi_perf_min_util_ex(
+	struct dijun_vip_bridge_state *st,
+	const struct dijun_hisi_perf_task_min_util *mu,
+	const struct dijun_vip_caller_ctx *caller,
+	const struct dijun_vip_bridge_ops *ops,
+	bool has_write)
+{
+	int target_tgid = 0;
+	u32 target_uid = 0U;
+	u64 target_start = 0ULL;
+	int rc;
+
+	if (!st || !mu || !caller)
+		return -EINVAL;
+	if (!has_write) {
+		st->qos_perm_denied++;
+		return -EPERM;
+	}
+	if (mu->pid <= 0 || mu->util > DIJUN_HISI_PERF_UTIL_MAX) {
+		st->qos_invalid++;
+		return -EINVAL;
+	}
+	if (ops && ops->query_task) {
+		if (!ops->query_task(mu->pid, &target_tgid, &target_uid, &target_start, ops->ctx))
+			return -ESRCH;
+	} else if (mu->pid == caller->tid || mu->pid == caller->tgid) {
+		target_tgid = caller->tgid;
+		target_uid = caller->uid;
+	} else if (!dijun_vip_is_privileged(caller)) {
+		/* Fail closed when task ownership cannot be verified for a cross-PID request */
+		st->qos_perm_denied++;
+		return -EPERM;
+	}
+	if (!dijun_vip_is_privileged(caller) &&
+	    target_uid != caller->uid &&
+	    target_tgid != caller->tgid) {
+		st->qos_perm_denied++;
+		return -EPERM;
+	}
+	if (!ops || !ops->set_task_min_util) {
+		st->hisi_perf_unsupported++;
+		return -ENOSYS;
+	}
+	rc = ops->set_task_min_util(mu->pid, mu->util, ops->ctx);
+	if (rc == 0)
+		st->hisi_perf_min_util_ok++;
+	return rc;
+}
+
+static inline int dijun_vip_bridge_handle_hisi_perf_min_util(
+	struct dijun_vip_bridge_state *st,
+	const struct dijun_hisi_perf_task_min_util *mu,
+	const struct dijun_vip_caller_ctx *caller,
+	const struct dijun_vip_bridge_ops *ops)
+{
+	return dijun_vip_bridge_handle_hisi_perf_min_util_ex(st, mu, caller, ops, true);
+}
+
+/* Exact sysmgr.elf @ 0x248c68 bitmask 0xe03f for (qos + 6) < 16 -> -6..-1, 7..9 */
+static inline bool dijun_qos71_valid_thread_qos(s32 qos)
+{
+	u32 shifted = (u32)(qos + 6);
+
+	if (shifted >= 16U)
+		return false;
+	return ((0xe03fU >> shifted) & 1U) != 0U;
+}
+
+static inline unsigned int dijun_qos71_map_to_level(s32 qos)
+{
+	if (qos <= 0)
+		return 0U;
+	if (qos == 7)
+		return 4U;
+	if (qos == 8)
+		return 5U;
+	return 6U;
+}
+
+/* Exact sysmgr.elf @ 0x86f824..0x86f838: ddl_level == 0 resets; 3..6 maps priority */
+static inline int dijun_hisi_perf_map_ddl_level(u32 ddl_level, int *out_vip, int *out_umin)
+{
+	if (ddl_level == 0U) {
+		if (out_vip)
+			*out_vip = 0;
+		if (out_umin)
+			*out_umin = 0;
+		return 0;
+	}
+	if (ddl_level < 3U || ddl_level > 6U)
+		return -EINVAL;
+	if (out_vip)
+		*out_vip = dijun_qos_level_to_vip_prio(ddl_level);
+	if (out_umin)
+		*out_umin = (int)((ddl_level - 2U) * 128U);
+	return 0;
+}
+
+static inline int dijun_vip_bridge_handle_hisi_perf_max_util_ex(
+	struct dijun_vip_bridge_state *st,
+	const struct dijun_hisi_perf_task_min_util *mu,
+	bool is_process,
+	const struct dijun_vip_caller_ctx *caller,
+	const struct dijun_vip_bridge_ops *ops,
+	bool has_write)
+{
+	int target_tgid = 0;
+	u32 target_uid = 0U;
+	u64 target_start = 0ULL;
+	int rc;
+
+	if (!st || !mu || !caller)
+		return -EINVAL;
+	if (!has_write) {
+		st->qos_perm_denied++;
+		return -EPERM;
+	}
+	if (mu->pid <= 0 || mu->util > DIJUN_HISI_PERF_UTIL_MAX) {
+		st->qos_invalid++;
+		return -EINVAL;
+	}
+	if (ops && ops->query_task) {
+		if (!ops->query_task(mu->pid, &target_tgid, &target_uid, &target_start, ops->ctx))
+			return -ESRCH;
+	} else if (mu->pid == caller->tid || mu->pid == caller->tgid) {
+		target_tgid = caller->tgid;
+		target_uid = caller->uid;
+	} else if (!dijun_vip_is_privileged(caller)) {
+		st->qos_perm_denied++;
+		return -EPERM;
+	}
+	if (!dijun_vip_is_privileged(caller) &&
+	    target_uid != caller->uid &&
+	    target_tgid != caller->tgid) {
+		st->qos_perm_denied++;
+		return -EPERM;
+	}
+	if (is_process) {
+		if (!ops || !ops->set_process_max_util) {
+			st->hisi_perf_unsupported++;
+			return -ENOSYS;
+		}
+		rc = ops->set_process_max_util(mu->pid, mu->util, ops->ctx);
+		if (rc == 0)
+			st->hisi_perf_proc_max_util_ok++;
+		return rc;
+	}
+	if (!ops || !ops->set_task_max_util) {
+		st->hisi_perf_unsupported++;
+		return -ENOSYS;
+	}
+	rc = ops->set_task_max_util(mu->pid, mu->util, ops->ctx);
+	if (rc == 0)
+		st->hisi_perf_max_util_ok++;
+	return rc;
+}
+
+static inline int dijun_vip_bridge_handle_hisi_perf_cluster_freq(
+	struct dijun_vip_bridge_state *st,
+	const struct dijun_hisi_perf_cluster_freq *cf,
+	const struct dijun_vip_caller_ctx *caller,
+	bool has_write)
+{
+	if (!st || !cf || !caller)
+		return -EINVAL;
+	if (!has_write || !dijun_vip_is_privileged(caller)) {
+		st->qos_perm_denied++;
+		return -EPERM;
+	}
+	if (cf->cluster >= DIJUN_HISI_PERF_CLUSTER_SLOTS) {
+		st->qos_invalid++;
+		return -EINVAL;
+	}
+	/* PLAN-ANCHORS.md: never write CPU/DDR freq HW owned by perf_daemon/thermd. */
+	st->last_cluster_freq_req[cf->cluster] = cf->freq;
+	st->hisi_perf_cluster_freq_recorded++;
+	return 0;
+}
+
+/*
+ * Validate qos71 cmd 0x67 payload size against _IOC_SIZE(cmd):
+ *   - 0x400c7167 (.130 libtag_sched_plugin.z.so): _IOC_SIZE == 12 == sizeof(dijun_qos71_rt_policy)
+ *   - 0x40087167 (sysmgr.elf @ 0x7a5864 table): _IOC_SIZE == 8 (encoded with pointer size,
+ *     while handler reads 12B); no 8B struct layout exists, so honestly return -EOPNOTSUPP
+ *     and never copy more than _IOC_SIZE(cmd) bytes from userspace.
+ */
+static inline int dijun_qos71_rt_policy_cmd_validate(unsigned int cmd,
+						     size_t *out_copy_len)
+{
+	if (out_copy_len)
+		*out_copy_len = 0U;
+	if (cmd == DIJUN_QOS71_CMD_SET_RT_POLICY) {
+		if (_IOC_SIZE(cmd) != sizeof(struct dijun_qos71_rt_policy))
+			return -EINVAL;
+		if (out_copy_len)
+			*out_copy_len = sizeof(struct dijun_qos71_rt_policy);
+		return 0;
+	}
+	if (cmd == DIJUN_QOS71_CMD_SET_RT_POL_SMGR)
+		return -EOPNOTSUPP;
+	return -ENOTTY;
+}
+
+/*
+ * Hardware-owned /dev/hisi_perf_ctrl commands (FLO/DDR/MARCH/PMU-AMU) must
+ * honestly return -EOPNOTSUPP instead of returning 0 with uninitialized output
+ * or unprivileged no-ops.
+ */
+static inline bool dijun_hisi_perf_nr_is_unsupported(unsigned int nr)
+{
+	switch (nr) {
+	case DIJUN_HISI_PERF_NR_SET_FLO_CFG:
+	case DIJUN_HISI_PERF_NR_SET_DDR_SCN:
+	case DIJUN_HISI_PERF_NR_SET_MARCH:
+	case DIJUN_HISI_PERF_NR_GET_TID_AMU:
+		return true;
+	default:
+		return false;
+	}
+}
+
+static inline int dijun_vip_bridge_handle_qos71_rt_policy(
+	struct dijun_vip_bridge_state *st,
+	const struct dijun_qos71_rt_policy *rp,
+	const struct dijun_vip_caller_ctx *caller,
+	const struct dijun_vip_bridge_ops *ops)
+{
+	int target_tgid = 0;
+	u32 target_uid = 0U;
+	u64 target_start = 0ULL;
+	int rc;
+
+	if (!st || !rp || !caller)
+		return -EINVAL;
+	/* Exact sysmgr.elf @ 0x7a5a04..0x7a5a2c bounds: tid >= 1, policy <= 6, 1 <= prio <= 98 */
+	if (rp->tid < 1 || rp->policy > 6U || rp->prio < 1U || rp->prio > 98U) {
+		st->qos_invalid++;
+		return -EINVAL;
+	}
+	if (!dijun_vip_is_privileged(caller)) {
+		st->qos_perm_denied++;
+		return -EPERM;
+	}
+	if (ops && ops->query_task) {
+		if (!ops->query_task(rp->tid, &target_tgid, &target_uid, &target_start, ops->ctx))
+			return -ESRCH;
+	}
+	if (rp->policy > 2U)
+		return -EOPNOTSUPP;
+	if (!ops || !ops->set_task_rt_policy)
+		return -ENOSYS;
+	rc = ops->set_task_rt_policy(rp->tid, rp->policy, 99U - rp->prio, ops->ctx);
+	if (rc == 0) {
+		st->qos71_cmd_ok++;
+		st->qos71_rt_policy_ok++;
+	}
+	return rc;
 }
 
 #endif /* DIJUN_HMOS_VIP_BRIDGE_H */

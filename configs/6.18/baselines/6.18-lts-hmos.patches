@@ -1,4 +1,4 @@
-# Ordered patch manifest for 6.18-lts-hmos (AOSP android17-6.18-lts / 6.18.67-4k / KMI=6).
+# Ordered patch manifest for 6.18-lts-hmos (AOSP android17-6.18-lts / 6.18.70-4k / KMI=6).
 # Explicitly excludes all KMI-5-only shims (00-upstream-lts 76/78, 10-xring-opt/0001,
 # 10-xring-opt/0004..0005, 10-xring-opt/0009, 10-xring-opt/0011 probe_client alias,
 # 10-xring-opt/0012 cgroup-devices KABI shim).
@@ -6,11 +6,11 @@ patches/30-lts-61867/0001-blk-mq-quiesce-joining-queue-976624ef4362-clean-kmi6.p
 patches/30-lts-61867/0002-xring-bbg-and-wakelock-guards-61867-rebase.patch
 patches/10-xring-opt/0003-arm64-armv92a-and-two-pass-thinlto-kabi.patch
 patches/30-lts-61867/0003-crypto-lib-lz4p-ultra-v331-core.patch
-patches/30-lts-61867/0004-zram-lz4p-61867-zcomp-cstrm-dstrm-shared.patch
+patches/30-lts-61870/0004-zram-lz4p-61870-zcomp-cstrm-dstrm-shared.patch
 patches/30-lts-61867/0005-erofs-decompressor-lz4p-and-underflow-guard.patch
 patches/10-xring-opt/0006-bbg-lock-by-stable-sdev-lun.patch
 patches/10-xring-opt/0007-wakelock-blocker-fix-clamp-shrink.patch
-patches/30-lts-61867/0006-arm64-bbml2-errata-safe-allowlist-and-rodata-noalias-61867-rebase.patch
+patches/30-lts-61870/0006-arm64-bbml2-errata-safe-allowlist-and-rodata-noalias-61870-rebase.patch
 patches/10-xring-opt/0010-bluetooth-hci-sync-cache-conn-params-count-for-ubsan.patch
 patches/30-lts-61867/0007-cfg80211-nl80211-ubsan-only-61867-kmi6.patch
 patches/30-lts-61867/0008-dijun-hmos-ipc-readonly-typed-api-v2-61867-rebase.patch
@@ -24,3 +24,6 @@ patches/30-lts-61867/0010-exec-pre-expand-64bit-stack-with-fallback-61867-rebase
 patches/30-lts-61867/0011-dijun-xpm-sealed-verity-window-61867-rebase.patch
 patches/30-lts-61867/0012-ipc-export-init-and-put-ipc-ns-for-rust-binder-kmi6.patch
 patches/30-lts-61867/0013-kbuild-gen-btf-skip-empty-rust-excluded-module-btf-61867.patch
+patches/30-lts-61867/0014-coredump-skip-coredump-wait-when-rlimit-core-zero-file-61867.patch
+patches/30-lts-61867/0015-staging-android-ashmem-allow-set-name-after-mmap-61867.patch
+patches/30-lts-61867/0016-mm-vfs-hmos-code-decrypt-mmap-hook-61867.patch

@@ -1,3 +1,17 @@
+From: Hi-Jiajun <Hi-Jiajun@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 22:55:50 +0800
+Subject: [PATCH] mm/xpm: add sealed per-mm XPM window and fs-verity code-sign support
+
+SPDX-License-Identifier: GPL-2.0-only
+
+Add CONFIG_DIJUN_XPM per-mm sealed XPM windows, production trust-root
+verification, and FS_IOC_ENABLE_CODE_SIGN support. Gate ext4/f2fs
+FS_IOC_ENABLE_CODE_SIGN cases and fsverity_ioctl_enable_code_sign()
+under CONFIG_DIJUN_XPM so disabling it leaves no dead code or ioctl hooks.
+
+Signed-off-by: Hi-Jiajun <Hi-Jiajun@users.noreply.github.com>
+---
+
 diff --git a/crypto/asymmetric_keys/x509_loader.c b/crypto/asymmetric_keys/x509_loader.c
 index a41741326..e20f9737e 100644
 --- a/crypto/asymmetric_keys/x509_loader.c
@@ -46,24 +60,28 @@ diff --git a/fs/ext4/ioctl.c b/fs/ext4/ioctl.c
 index acc28aa57..57c513ff0 100644
 --- a/fs/ext4/ioctl.c
 +++ b/fs/ext4/ioctl.c
-@@ -1890,6 +1890,12 @@ static long __ext4_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+@@ -1890,6 +1890,14 @@ static long __ext4_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
  			return -EOPNOTSUPP;
  		return fsverity_ioctl_enable(filp, (const void __user *)arg);
  
++#ifdef CONFIG_DIJUN_XPM
 +	case FS_IOC_ENABLE_CODE_SIGN:
 +		if (!ext4_has_feature_verity(sb))
 +			return -EOPNOTSUPP;
 +		return fsverity_ioctl_enable_code_sign(filp,
 +						       (const void __user *)arg);
++#endif
 +
  	case FS_IOC_MEASURE_VERITY:
  		if (!ext4_has_feature_verity(sb))
  			return -EOPNOTSUPP;
-@@ -1989,6 +1995,7 @@ long ext4_compat_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+@@ -1989,6 +1997,9 @@ long ext4_compat_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
  	case EXT4_IOC_SHUTDOWN:
  	case FS_IOC_GETFSMAP:
  	case FS_IOC_ENABLE_VERITY:
++#ifdef CONFIG_DIJUN_XPM
 +	case FS_IOC_ENABLE_CODE_SIGN:
++#endif
  	case FS_IOC_MEASURE_VERITY:
  	case FS_IOC_READ_VERITY_METADATA:
  	case EXT4_IOC_CLEAR_ES_CACHE:
@@ -71,10 +89,11 @@ diff --git a/fs/f2fs/file.c b/fs/f2fs/file.c
 index b38bd3175..616d5cd47 100644
 --- a/fs/f2fs/file.c
 +++ b/fs/f2fs/file.c
-@@ -3717,6 +3717,22 @@ static int f2fs_ioc_enable_verity(struct file *filp, unsigned long arg)
+@@ -3717,6 +3717,24 @@ static int f2fs_ioc_enable_verity(struct file *filp, unsigned long arg)
  	return fsverity_ioctl_enable(filp, (const void __user *)arg);
  }
  
++#ifdef CONFIG_DIJUN_XPM
 +static int f2fs_ioc_enable_code_sign(struct file *filp, unsigned long arg)
 +{
 +	struct inode *inode = file_inode(filp);
@@ -90,24 +109,29 @@ index b38bd3175..616d5cd47 100644
 +
 +	return fsverity_ioctl_enable_code_sign(filp, (const void __user *)arg);
 +}
++#endif
 +
  static int f2fs_ioc_measure_verity(struct file *filp, unsigned long arg)
  {
  	if (!f2fs_sb_has_verity(F2FS_I_SB(file_inode(filp))))
-@@ -4729,6 +4745,8 @@ static long __f2fs_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+@@ -4729,6 +4747,10 @@ static long __f2fs_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
  		return f2fs_ioc_resize_fs(filp, arg);
  	case FS_IOC_ENABLE_VERITY:
  		return f2fs_ioc_enable_verity(filp, arg);
++#ifdef CONFIG_DIJUN_XPM
 +	case FS_IOC_ENABLE_CODE_SIGN:
 +		return f2fs_ioc_enable_code_sign(filp, arg);
++#endif
  	case FS_IOC_MEASURE_VERITY:
  		return f2fs_ioc_measure_verity(filp, arg);
  	case FS_IOC_READ_VERITY_METADATA:
-@@ -5552,6 +5570,7 @@ long f2fs_compat_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+@@ -5552,6 +5574,9 @@ long f2fs_compat_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
  	case F2FS_IOC_PRECACHE_EXTENTS:
  	case F2FS_IOC_RESIZE_FS:
  	case FS_IOC_ENABLE_VERITY:
++#ifdef CONFIG_DIJUN_XPM
 +	case FS_IOC_ENABLE_CODE_SIGN:
++#endif
  	case FS_IOC_MEASURE_VERITY:
  	case FS_IOC_READ_VERITY_METADATA:
  	case FS_IOC_GETFSLABEL:
@@ -123,9 +147,10 @@ index 03d91a6ba..0071b1b24 100644
  #include <linux/uaccess.h>
  
  #include <linux/errno.h>
-@@ -3591,20 +3592,15 @@ static const struct file_operations proc_dijun_rtg_ops = {
+@@ -3595,21 +3596,16 @@ static const struct file_operations proc_dijun_rtg_ops = {
  	.release	= proc_dijun_sched_release,
  };
+ #endif /* CONFIG_DIJUN_HMOS_IPC_API */
  
 -/*
 - * Safe zero-range /proc/<pid>/xpm_region contract (C3 anti-bootloop guard):
@@ -183,11 +208,12 @@ index 42dfed1ce..29fb0bea0 100644
  static int enable_verity(struct file *filp,
  			 const struct fsverity_enable_arg *arg)
  {
-@@ -411,3 +418,235 @@ int fsverity_ioctl_enable(struct file *filp, const void __user *uarg)
+@@ -411,3 +418,237 @@ int fsverity_ioctl_enable(struct file *filp, const void __user *uarg)
  	return err;
  }
  EXPORT_SYMBOL_GPL(fsverity_ioctl_enable);
 +
++#ifdef CONFIG_DIJUN_XPM
 +static int enable_code_sign(struct file *filp,
 +			    const struct code_sign_enable_arg *arg)
 +{
@@ -419,6 +445,7 @@ index 42dfed1ce..29fb0bea0 100644
 +	mnt_drop_write_file(filp);
 +	return err;
 +}
++#endif /* CONFIG_DIJUN_XPM */
 diff --git a/fs/verity/fsverity_private.h b/fs/verity/fsverity_private.h
 index 3f08f9da1..59c1ec659 100644
 --- a/fs/verity/fsverity_private.h
@@ -1280,7 +1307,7 @@ new file mode 100644
 index 000000000..5a46da86b
 --- /dev/null
 +++ b/include/linux/dijun_xpm.h
-@@ -0,0 +1,107 @@
+@@ -0,0 +0,107 @@
 +/* SPDX-License-Identifier: GPL-2.0 */
 +#ifndef _LINUX_DIJUN_XPM_H
 +#define _LINUX_DIJUN_XPM_H
@@ -1392,15 +1419,23 @@ diff --git a/include/linux/fsverity.h b/include/linux/fsverity.h
 index a8f9aa75b..147c410c0 100644
 --- a/include/linux/fsverity.h
 +++ b/include/linux/fsverity.h
-@@ -177,6 +177,7 @@ static inline struct fsverity_info *fsverity_get_info(const struct inode *inode)
+@@ -177,6 +177,15 @@ static inline struct fsverity_info *fsverity_get_info(const struct inode *inode)
  /* enable.c */
  
  int fsverity_ioctl_enable(struct file *filp, const void __user *arg);
++#ifdef CONFIG_DIJUN_XPM
 +int fsverity_ioctl_enable_code_sign(struct file *filp, const void __user *arg);
++#else
++static inline int fsverity_ioctl_enable_code_sign(struct file *filp,
++						  const void __user *arg)
++{
++	return -EOPNOTSUPP;
++}
++#endif
  
  /* measure.c */
  
-@@ -222,6 +223,12 @@ static inline int fsverity_ioctl_enable(struct file *filp,
+@@ -222,6 +231,12 @@ static inline int fsverity_ioctl_enable(struct file *filp,
  	return -EOPNOTSUPP;
  }
  
@@ -1498,7 +1533,7 @@ new file mode 100644
 index 000000000..1d5868e0c
 --- /dev/null
 +++ b/mm/dijun_xpm.c
-@@ -0,0 +1,914 @@
+@@ -0,0 +0,914 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Sealed per-mm XPM protection window, production trust-root and owner

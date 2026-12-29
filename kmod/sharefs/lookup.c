@@ -551,23 +551,46 @@ struct dentry *sharefs_override_lookup(struct inode *dir, struct dentry *dentry,
 	int err;
 	struct dentry *ret, *parent;
 	struct path lower_parent_path;
+	struct inode *lower_dir;
 	const struct cred *saved_cred = NULL;
-	__u16 permission;
+	const struct cred *cur_cred;
+	struct cred *override_cred;
 	__u16 next_permission;
+	bool used_lookup_cred = false;
 
 	parent = dget_parent(dentry);
 	sharefs_get_lower_path(parent, &lower_parent_path);
-	
+	lower_dir = lower_parent_path.dentry ? d_inode(lower_parent_path.dentry) : NULL;
+	if (!lower_dir) {
+		ret = ERR_PTR(-ENOENT);
+		goto out_err;
+	}
+
 	next_permission = perm_get_next_level_override(SHAREFS_I(dir)->perm);
 	if (next_permission == SHAREFS_PERM_PACKAGE_OVERRIDE && SHAREFS_SB(dir->i_sb)->sniffer) {
 		printk("sharefs: package override enable\n");
 	}
 
-	saved_cred = sharefs_override_file_fsids(dir, &permission);
-	if (!saved_cred) {
+	/*
+	 * NEW-AA fix: sharefs_override_file_fsids() only copied upper dir->i_uid/
+	 * i_gid without matching the lower directory owner or search capability.
+	 * On override_support_delete mounts (where VFS already checked
+	 * sharefs_override_permission()), unprivileged callers hitting a lower
+	 * directory with mismatched owner/mode failed vfs_path_lookup() with
+	 * -EACCES (-13) and zero SELinux AVC. Align fsuid/fsgid with lower_dir
+	 * and scope CAP_DAC_READ_SEARCH strictly to this read-only lookup path
+	 * (SELinux MAC remains fully enforced by the LSM hook).
+	 */
+	override_cred = prepare_creds();
+	if (!override_cred) {
 		ret = ERR_PTR(-ENOMEM);
 		goto out_err;
 	}
+	override_cred->fsuid = lower_dir->i_uid;
+	override_cred->fsgid = lower_dir->i_gid;
+	cap_raise(override_cred->cap_effective, CAP_DAC_READ_SEARCH);
+	saved_cred = override_creds(override_cred);
+	used_lookup_cred = true;
 
 	/* allocate dentry private data.  We free it in ->d_release */
 	err = new_dentry_private_data(dentry);
@@ -577,7 +600,11 @@ struct dentry *sharefs_override_lookup(struct inode *dir, struct dentry *dentry,
 	}
 	ret = __sharefs_lookup(dentry, flags, &lower_parent_path);
 	if (IS_ERR(ret)) {
-		sharefs_err("sharefs_lookup error!");
+		sharefs_err("sharefs_override_lookup error: %ld (dentry=%pd perm=%u dir_uid=%u lower_uid=%u lower_mode=%04o)",
+			    PTR_ERR(ret), dentry, SHAREFS_I(dir)->perm,
+			    from_kuid(&init_user_ns, dir->i_uid),
+			    from_kuid(&init_user_ns, lower_dir->i_uid),
+			    lower_dir->i_mode);
 		goto out;
 	}
 
@@ -592,7 +619,11 @@ struct dentry *sharefs_override_lookup(struct inode *dir, struct dentry *dentry,
 	fsstack_copy_attr_atime(d_inode(parent),
 				sharefs_lower_inode(d_inode(parent)));
 out:
-	sharefs_revert_fsids(saved_cred);
+	if (used_lookup_cred) {
+		cur_cred = current->cred;
+		revert_creds(saved_cred);
+		put_cred(cur_cred);
+	}
 out_err:
 	sharefs_put_lower_path(parent, &lower_parent_path);
 	dput(parent);

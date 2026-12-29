@@ -326,6 +326,7 @@ if [ -n "$CUSTOM_CMDLINE" ]; then
 fi
 
 dijun_apply_required_kconfigs "$SOURCE" "$OUT/.config" "$BL_REQUIRED_KCONFIGS"
+dijun_apply_required_kconfigs "$SOURCE" "$OUT/.config" "$BL_KERNEL_REQUIRED_KCONFIGS"
 
 if [ "$PAHOLE_EXPLICIT" -eq 1 ]; then
     [ -x "$PAHOLE_BIN" ] || { echo "错误: 指定的 --pahole / PAHOLE 不可执行: $PAHOLE_BIN" >&2; exit 2; }
@@ -415,6 +416,7 @@ if ! grep -q "^CONFIG_HZ=${EXPECT_HZ}\$" "$OUT/.config"; then
     exit 1
 fi
 dijun_verify_required_kconfigs "$OUT/.config" "$BL_REQUIRED_KCONFIGS" "${BL_BASELINE_ID:-$BASELINE}"
+dijun_verify_required_kconfigs "$OUT/.config" "$BL_KERNEL_REQUIRED_KCONFIGS" "${BL_BASELINE_ID:-$BASELINE}"
 dijun_check_config_pahole "$OUT/.config" "${BL_PAHOLE_VERSION_MIN:-124}" "$WANT_BTF" "$WANT_RUST"
 
 echo "== 构建内核与模块 (LOCALVERSION='', expected_uts=$EXPECTED_UTS)"
@@ -427,13 +429,27 @@ if [ "$KREL" != "$EXPECTED_UTS" ]; then
     exit 1
 fi
 
-# 自动对同源 rust_binder.ko 执行 SHA-512 签名（满足 CONFIG_MODULE_SIG_PROTECT=y）
-if [ -r "$OUT/drivers/android/binder/rust_binder.ko" ]; then
-    [ -x "$OUT/scripts/sign-file" ] || make -C "$SOURCE" O="$OUT" ARCH=arm64 LLVM=1 scripts/sign-file
-    [ -f "$OUT/certs/signing_key.x509" ] || "$OUT/certs/extract-cert" "$OUT/certs/signing_key.pem" "$OUT/certs/signing_key.x509"
-    "$OUT/scripts/sign-file" sha512 "$OUT/certs/signing_key.pem" "$OUT/certs/signing_key.x509" "$OUT/drivers/android/binder/rust_binder.ko"
-    python3 -B "${GKI_SDK_TOOLS:-$ROOT/.gki-sdk/gki_porting_sdk/tools}/kcfi-ko-gate.py" --ko "$OUT/drivers/android/binder/rust_binder.ko"
+# 自动对同源产品模块（rust_binder.ko、ntsync.ko）执行 SHA-512 签名与 KCFI 门禁（满足 CONFIG_MODULE_SIG_PROTECT=y）
+if grep -q '^CONFIG_NTSYNC=m$' "$OUT/.config" && [ ! -r "$OUT/drivers/misc/ntsync.ko" ]; then
+    echo "错误: .config 已开启 CONFIG_NTSYNC=m，但缺少构建产物: $OUT/drivers/misc/ntsync.ko" >&2
+    exit 1
 fi
+AUTO_SIGN_MODULES=(
+    "$OUT/drivers/android/binder/rust_binder.ko"
+    "$OUT/drivers/misc/ntsync.ko"
+)
+NEED_SIGN_PREP=1
+for _m in "${AUTO_SIGN_MODULES[@]}"; do
+    if [ -r "$_m" ]; then
+        if [ "$NEED_SIGN_PREP" -eq 1 ]; then
+            [ -x "$OUT/scripts/sign-file" ] || make -C "$SOURCE" O="$OUT" ARCH=arm64 LLVM=1 scripts/sign-file
+            [ -f "$OUT/certs/signing_key.x509" ] || "$OUT/certs/extract-cert" "$OUT/certs/signing_key.pem" "$OUT/certs/signing_key.x509"
+            NEED_SIGN_PREP=0
+        fi
+        "$OUT/scripts/sign-file" sha512 "$OUT/certs/signing_key.pem" "$OUT/certs/signing_key.x509" "$_m"
+        python3 -B "${GKI_SDK_TOOLS:-$ROOT/.gki-sdk/gki_porting_sdk/tools}/kcfi-ko-gate.py" --ko "$_m"
+    fi
+done
 
 if [ ${#SIGN_MODULES[@]} -gt 0 ]; then
     echo "== 签名附加模块"

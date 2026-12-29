@@ -16,9 +16,9 @@
 | `patches/10-xring-opt/0011-cfg80211-aosp-6.18.32-os4-probe-client-crc-and-ubsan-fix.patch` | 退役 KMI-5 OS4 `probe_client` CRC 别名，仅保留 UBSAN 修复拆分至 `30-lts-61867/0007` |
 | `patches/10-xring-opt/0012-cgroup-devices-kabi-zero-drift.patch` | KMI-5 `css_set`/`cgroup` 零漂移垫片；KMI-6 原生通过 `k1-bbml2-docker-podman.config` 开启 `CONFIG_CGROUP_DEVICE=y` |
 
-## 二、22 补丁显式有序清单与 `6.18.67` 全源码树实编边界
+## 二、25 补丁显式有序清单与 `6.18.67` 全源码树实编边界
 
-`configs/6.18/baselines/6.18-lts-hmos.patches` 共登记 **22 个补丁**，均已在完整 `aosp-6.18-lts` (`3a182c7628ca5d85d08438b5772e0033a5a6b35a`) 源码树上通过级联无模糊 `git apply --check` 与 Pass-1 / Pass-2 ThinLTO 实核全编验证：
+`configs/6.18/baselines/6.18-lts-hmos.patches` 共登记 **25 个补丁**，均已在完整 `aosp-6.18-lts` (`3a182c7628ca5d85d08438b5772e0033a5a6b35a`) 源码树上通过级联无模糊 `git apply --check` 与 Pass-1 / Pass-2 ThinLTO 实核全编验证：
 
 | 序号 | 补丁路径 | 目标文件 / 适配要点 | 本地实证状态 |
 | ---: | --- | --- | --- |
@@ -34,13 +34,16 @@
 | 10 | `patches/10-xring-opt/0010-bluetooth-hci-sync-cache-conn-params-count-for-ubsan.patch` | `net/bluetooth/hci_sync.c` | `6.18.67` 全源码树级联应用与实核编译 PASS |
 | 11 | `patches/30-lts-61867/0007-cfg80211-nl80211-ubsan-only-61867-kmi6.patch` | `net/wireless/nl80211.c`（纯 UBSAN 拆分） | `ref_61867` 双向应用 PASS |
 | 12 | `patches/30-lts-61867/0008-dijun-hmos-ipc-readonly-typed-api-v2-61867-rebase.patch` | `drivers/android/{Kconfig,Makefile}`（跨过 `ANDROID_WRAPFD`）等 4 文件 | `ref_61867` 级联双向应用 PASS |
-| 13 | `patches/30-lts-61867/0009-f2fs-flexible-ssr-and-hmfs-ioctl-compat-61867-rebase.patch` | `fs/f2fs/{Kconfig,file.c,hmfs_ioctl_compat.h,segment.c}`（31x11 `_Static_assert`） | `ref_61867` 双向应用 + Clang 正负编译 PASS |
+| 13 | `patches/30-lts-61867/0009-f2fs-flexible-ssr-and-hmfs-ioctl-compat-61867-rebase.patch` | `fs/f2fs/{Kconfig,file.c,hmfs_ioctl_compat.h,segment.c}`（31x13 `_Static_assert`、零 `f2fs_inode_info`/`f2fs_sb_info` KABI 偏移，兼容 `.130` 13 条 `0xf5xx` ioctl 与 6.18.67 原生 `FS_IOC_FSGETXATTR`/project quota） | `6.18.67` 双向应用 + Clang 31x13 正负编译 + 13 条 ioctl 零回归核验 PASS |
 | 14 | `patches/20-hmos/0003-fs-crypto-drop-encrypt-dentry-sysctl.patch` | `fs/crypto/Makefile`, `drop_encrypt_dentry.c` | `6.18.67` 全源码树级联应用与实核编译 PASS |
 | 15 | `patches/20-hmos/0004-selinux-add-hmos-15-native-security-classes.patch` | `security/selinux/include/classmap.h` | `6.18.67` 全源码树级联应用与实核编译 PASS |
 | 16 | `patches/20-hmos/0005-time-support-hmos-clock-poweroff-alarm-12.patch` | `fs/timerfd.c`, `kernel/time/{alarmtimer,posix-timers}.c` | `6.18.67` 全源码树级联应用与实核编译 PASS |
 | 17 | `patches/20-hmos/0006-proc-hmos-sched-qos-rtg-ctrl-hooks.patch` | `fs/proc/base.c`, `include/linux/dijun_proc_sched.h` | `ref_61867` 双向应用 PASS |
 | 18 | `patches/20-hmos/0007-proc-hmos-xpm-region-safe-zero-hook.patch` | `fs/proc/base.c` | `ref_61867` 级联双向应用 PASS |
 | 19 | `patches/30-lts-61867/0010-exec-pre-expand-64bit-stack-with-fallback-61867-rebase.patch` | `fs/exec.c` | `ref_61867` 双向应用 PASS |
-| 20 | `patches/30-lts-61867/0011-dijun-xpm-sealed-verity-window-61867-rebase.patch` | `mm/{mmap,vma,madvise,mprotect,dijun_xpm}.c` 等 11 文件（适配 `CONFIG_PTSHARE` / `__mmap_setup` 并 4 处拦截 `VM_PT_SHARED`） | `6.18.67` 全源码树级联应用与实核编译 PASS |
+| 20 | `patches/30-lts-61867/0011-dijun-xpm-sealed-verity-window-61867-rebase.patch` | `mm/{mmap,vma,madvise,mprotect,dijun_xpm}.c`、`include/linux/dijun_xpm_policy.h` 等 21 文件（适配 `CONFIG_PTSHARE`/`__mmap_setup` 并 4 处拦截 `VM_PT_SHARED`；对齐 `HongMeng 1.13.0` 补齐 `/dev/xpm` Cmd `6` `0x4b487806` 与 Cmd `7` `0x40187807` Fail-Closed 状态机；默认 `CONFIG_DIJUN_XPM=n`，`hmos-xpm-61867.config` 可选） | `6.18.67` 双向应用 + 宿主 `-O2`/ASan/UBSan + XPM 开/关双模 `CONFIG_WERROR=y` 实编 PASS |
 | 21 | `patches/30-lts-61867/0012-ipc-export-init-and-put-ipc-ns-for-rust-binder-kmi6.patch` | `ipc/{msgutil,namespace}.c`（仅导出 `init_ipc_ns`/`put_ipc_ns` 供 `CONFIG_IPC_NS=y` 下的模块化 `rust_binder.ko` 使用，零 KMI-5 结构体垫片） | `6.18.67` 全源码树级联应用与实核编译 PASS |
 | 22 | `patches/30-lts-61867/0013-kbuild-gen-btf-skip-empty-rust-excluded-module-btf-61867.patch` | `scripts/gen-btf.sh`（ThinLTO + `CONFIG_RUST=y` 下 `pahole --lang_exclude=rust` 过滤全部 Rust 模块 CU 后退出 0 未写出 `.BTF.1` 时跳过空模块 BTF，`vmlinux` 与 C 模块保持严格失败关闭） | `6.18.67` 全源码树级联应用与 Pass-2 ThinLTO 实编 PASS |
+| 23 | `patches/30-lts-61867/0014-coredump-skip-coredump-wait-when-rlimit-core-zero-file-61867.patch` | `fs/coredump.c`（`coredump_skip()` 在 `prepare_creds()` 与 `coredump_wait()` 之前拦截 `cprm->limit == 0 && core_pattern[0] != '|' && core_pattern[0] != '@'`，防止 `RLIMIT_CORE=0` 进程因 `SIGABRT` 落入 `TASK_UNINTERRUPTIBLE` 死等，零导出符号与零结构体 ABI 变更） | `6.18.67` 全源码树级联应用 + 宿主 ASan/UBSan 矩阵单测 + Pass-2 ThinLTO 实编 PASS |
+| 24 | `patches/30-lts-61867/0015-staging-android-ashmem-allow-set-name-after-mmap-61867.patch` | `drivers/staging/android/{Kconfig,ashmem.rs}`（新增 `CONFIG_DIJUN_HMOS_ASHMEM_POST_MMAP_SET_NAME`，`hmos-opt4-v331.config` 开启并在 `6.18-lts-hmos.env` 的内核专属键 `KERNEL_REQUIRED_KCONFIGS` 锁定，避免阻断 `build-extmod.sh` 纯 C 与干净树模式；允许 `mmap()` 后在 `self.inner.lock()` 保护下更新 `asma.name` 并于锁外释放旧 `KVec`，保持 backing shmem `d_name` / `memfd` / `SET_SIZE` 与全部导出 ABI 不变，零 KMI-6 漂移） | `6.18.67` 全源码树级联应用 + Rust 双模/8 线程并发 + C11 TSan/ASan/UBSan + Pass-2 ThinLTO (`CONFIG_WERROR=y`, `0` 告警) + KMI-6 `daefdebf...` 零漂移 + `build-extmod.sh` 纯 C 12 `.ko` 5 重门禁 PASS |
+| 25 | `patches/30-lts-61867/0016-mm-vfs-hmos-code-decrypt-mmap-hook-61867.patch` | `fs/open.c`、`mm/vma.c`、`include/linux/hmos_code_decrypt.h`（移植机主 `HiProvision` 透明代码解密钩子并对齐 `HongMeng 1.13.0`：`build_open_how`/`openat2` 放行 `O_HMOS_CODE_DECRYPT 0x40000000`，`__mmap_complete()` 在 `vma_set_page_prot(vma)` 之后以 RCU + `try_module_get` 挂接 `hmos_code_decrypt_maybe_attach_vma(vma)`，与 `0011` XPM 无冲突；仅新增 3 条 `EXPORT_SYMBOL_GPL` 钩子符号，零既有 KMI-6 CRC 漂移；伴生模块 `kmod/dijun_hmos_code_decrypt/` 产 `dijun_hmos_code_decrypt.ko`） | `6.18.67` 25 补丁双向应用 + 宿主 `-O2`/ASan/UBSan + Pass-1/Pass-2 ThinLTO (`CONFIG_WERROR=y`) + KMI-6 零漂移 + `build-extmod.sh` 严格 modpost 全绿 PASS |

@@ -1,0 +1,61 @@
+From: Hi-Jiajun <Hi-Jiajun@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 02:00:00 +0800
+Subject: [PATCH] fs/coredump: skip coredump_wait when RLIMIT_CORE is 0 for file dumps
+
+SPDX-License-Identifier: GPL-2.0-only
+
+In Linux 6.18.67, vfs_coredump() calls coredump_wait() (parking the
+crashing thread in TASK_UNINTERRUPTIBLE|TASK_FREEZABLE until all sibling
+threads exit) before checking whether cprm.limit == 0 for a regular
+COREDUMP_FILE pattern. When a multithreaded service with RLIMIT_CORE=0
+and default core_pattern="core" hits SIGABRT while a sibling thread is
+delayed in kernel space, the crashing thread wedges in state D inside
+coredump_wait() and never reaches exit_files() to release device fds.
+
+Check READ_ONCE(core_pattern[0]) inside coredump_skip() before
+prepare_creds() and coredump_wait(): if cprm->limit == 0 and
+core_pattern[0] is neither '|' (COREDUMP_PIPE) nor '@' (COREDUMP_SOCK /
+COREDUMP_SOCK_REQ), return true so vfs_coredump() exits cleanly with
+zero cred/lock/core_state side effects and hands directly to
+do_group_exit().
+
+Pipe ('|'), socket ('@'), and nonzero RLIMIT_CORE file dumps remain
+100% unchanged, with zero exported symbol or core struct ABI changes
+(KMI-6 Module.symvers zero drift).
+
+Signed-off-by: Hi-Jiajun <Hi-Jiajun@users.noreply.github.com>
+---
+ fs/coredump.c | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/fs/coredump.c b/fs/coredump.c
+index b3cc7c0531ee..c4d1a8f2e910 100644
+--- a/fs/coredump.c
++++ b/fs/coredump.c
+@@ -1077,11 +1077,24 @@ static void coredump_cleanup(struct core_name *cn, struct coredump_params *cprm)
+ static inline bool coredump_skip(const struct coredump_params *cprm,
+ 				 const struct linux_binfmt *binfmt)
+ {
++	char first_char;
++
+ 	if (!binfmt)
+ 		return true;
+ 	if (!binfmt->core_dump)
+ 		return true;
+ 	if (!__get_dumpable(cprm->mm_flags))
+ 		return true;
++
++	/*
++	 * When RLIMIT_CORE is 0 and core_pattern targets a regular core file
++	 * (neither '|' pipe nor '@' socket), coredump_file() would always
++	 * abort with cprm->limit < binfmt->min_coredump. Skip coredump_wait()
++	 * so the crashing thread never parks in TASK_UNINTERRUPTIBLE waiting
++	 * on sibling threads.
++	 */
++	first_char = READ_ONCE(core_pattern[0]);
++	if (cprm->limit == 0 && first_char != '|' && first_char != '@')
++		return true;
+ 	return false;
+ }
+-- 
+2.47.0

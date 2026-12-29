@@ -1,3 +1,15 @@
+From: Hi-Jiajun <Hi-Jiajun@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 16:15:00 +0800
+Subject: [PATCH] time/timerfd: support HarmonyOS CLOCK_POWEROFF_ALARM (12) on rtc0
+
+SPDX-License-Identifier: GPL-2.0-only
+
+Persist CLOCK_POWEROFF_ALARM (12) timerfd writes to rtc0 immediately,
+propagate permanent RTC write errors, and keep SW/HW alarm state coherent.
+
+Signed-off-by: Hi-Jiajun <Hi-Jiajun@users.noreply.github.com>
+---
+
 diff --git a/fs/timerfd.c b/fs/timerfd.c
 index 79122fb..0210931 100644
 --- a/fs/timerfd.c

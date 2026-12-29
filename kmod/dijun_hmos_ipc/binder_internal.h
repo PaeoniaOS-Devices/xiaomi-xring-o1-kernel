@@ -15,6 +15,7 @@
 #include <uapi/linux/android/binderfs.h>
 #include "binder_alloc.h"
 #include "dbitmap.h"
+#include "hmos_binder_ext.h"
 
 struct binder_context {
 	struct binder_node *binder_context_mgr_node;
@@ -490,6 +491,8 @@ struct binder_proc_wrap {
 	struct dbitmap dmap;
 	spinlock_t lock;
 	struct list_head delivered_freeze;
+	s32 hmos_idle_pri;
+	unsigned long hmos_last_reclaim_jiffies;
 };
 
 static inline

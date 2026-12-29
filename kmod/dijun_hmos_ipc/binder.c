@@ -6046,6 +6046,236 @@ static int binder_ioctl_get_extended_error(struct binder_thread *thread,
 	return 0;
 }
 
+/* HMK 1.13.0 / .130 extensions: thread reclaim + /dev/binder_info */
+static DEFINE_SPINLOCK(g_hmos_dead_lock);
+static struct hmos_binder_dead_ring g_hmos_dead_ring;
+static DEFINE_RATELIMIT_STATE(g_hmos_reclaim_rs, HZ / 2, 2);
+static atomic_t g_hmos_reclaim_all = ATOMIC_INIT(0);
+static atomic_t g_hmos_reclaim_uid = ATOMIC_INIT(0);
+static atomic64_t g_hmos_reclaim_req_cnt = ATOMIC64_INIT(0);
+static atomic64_t g_hmos_reclaim_wake_cnt = ATOMIC64_INIT(0);
+static bool g_hmos_binder_info_registered;
+
+static void hmos_binder_record_dead_pid(int pid)
+{
+	unsigned long flags;
+
+	if (pid <= 0)
+		return;
+	spin_lock_irqsave(&g_hmos_dead_lock, flags);
+	hmos_binder_dead_ring_push(&g_hmos_dead_ring, (u32)pid);
+	spin_unlock_irqrestore(&g_hmos_dead_lock, flags);
+}
+
+static void hmos_binder_reclaim_work_fn(struct work_struct *work)
+{
+	struct binder_proc *p;
+	bool reclaim_all;
+	uid_t scope_uid;
+
+	(void)work;
+	reclaim_all = atomic_xchg(&g_hmos_reclaim_all, 0) != 0;
+	scope_uid = (uid_t)atomic_read(&g_hmos_reclaim_uid);
+
+	/* Strict lock order: binder_procs_lock -> proc->inner_lock */
+	mutex_lock(&binder_procs_lock);
+	hlist_for_each_entry(p, &binder_procs, proc_node) {
+		struct binder_proc_wrap *pw = proc_wrapper(p);
+		struct binder_thread *thread;
+		u32 waiting_cnt = 0U;
+		u32 woke_cnt = 0U;
+
+		if (!reclaim_all &&
+		    from_kuid(&init_user_ns, p->cred->euid) != scope_uid)
+			continue;
+
+		binder_inner_proc_lock(p);
+		if (!hmos_binder_proc_reclaim_eligible(p->is_dead, p->is_frozen,
+						       pw->hmos_idle_pri,
+						       p->outstanding_txns)) {
+			binder_inner_proc_unlock(p);
+			continue;
+		}
+		list_for_each_entry(thread, &p->waiting_threads,
+				    waiting_thread_node) {
+			if (hmos_binder_thread_reclaim_eligible(
+				    (thread->looper & BINDER_LOOPER_STATE_WAITING) != 0,
+				    thread->is_dead,
+				    list_empty(&thread->todo),
+				    thread->transaction_stack != NULL))
+				waiting_cnt++;
+		}
+		/* Always keep at least one waiting looper thread alive. */
+		if (waiting_cnt > 1U) {
+			u32 to_wake = waiting_cnt - 1U;
+
+			list_for_each_entry(thread, &p->waiting_threads,
+					    waiting_thread_node) {
+				if (woke_cnt >= to_wake)
+					break;
+				if (!hmos_binder_thread_reclaim_eligible(
+					    (thread->looper & BINDER_LOOPER_STATE_WAITING) != 0,
+					    thread->is_dead,
+					    list_empty(&thread->todo),
+					    thread->transaction_stack != NULL))
+					continue;
+				thread->looper_need_return = true;
+				binder_wakeup_thread_ilocked(p, thread, false);
+				woke_cnt++;
+			}
+			if (woke_cnt > 0U) {
+				pw->hmos_last_reclaim_jiffies = jiffies;
+				atomic64_add(woke_cnt, &g_hmos_reclaim_wake_cnt);
+			}
+		}
+		binder_inner_proc_unlock(p);
+	}
+	mutex_unlock(&binder_procs_lock);
+}
+
+static DECLARE_WORK(g_hmos_reclaim_work, hmos_binder_reclaim_work_fn);
+
+static long hmos_binder_info_get_dead_procs(void __user *uarg)
+{
+	struct hmos_binder_info_dead_hdr hdr;
+	u32 *pids;
+	u32 max_cnt;
+	u32 got;
+	unsigned long flags;
+	long ret = 0;
+
+	if (copy_from_user(&hdr, uarg, sizeof(hdr)))
+		return -EFAULT;
+	if (!hmos_binder_dead_buf_valid(hdr.buf_len))
+		return -EINVAL;
+
+	max_cnt = hdr.buf_len / (u32)sizeof(u32);
+	pids = kcalloc(max_cnt, sizeof(u32), GFP_KERNEL);
+	if (!pids)
+		return -ENOMEM;
+
+	spin_lock_irqsave(&g_hmos_dead_lock, flags);
+	got = hmos_binder_dead_ring_pop_batch(&g_hmos_dead_ring, pids, max_cnt);
+	spin_unlock_irqrestore(&g_hmos_dead_lock, flags);
+
+	hdr.out_len = got * (u32)sizeof(u32);
+	if (copy_to_user(uarg, &hdr, sizeof(hdr))) {
+		ret = -EFAULT;
+		goto out;
+	}
+	if (hdr.out_len > 0U &&
+	    copy_to_user((u8 __user *)uarg + sizeof(hdr), pids, hdr.out_len))
+		ret = -EFAULT;
+out:
+	kfree(pids);
+	return ret;
+}
+
+static long hmos_binder_info_get_ref_procs(void __user *uarg)
+{
+	struct hmos_binder_info_ref_hdr hdr;
+	struct hmos_binder_info_ref_pair *pairs;
+	struct binder_proc *matched[HMOS_BINDER_INFO_MAX_MATCH_PROCS];
+	struct binder_proc *p;
+	u32 match_cnt = 0U;
+	u32 pair_cnt = 0U;
+	u32 max_pairs;
+	u32 i;
+	long ret = 0;
+
+	if (copy_from_user(&hdr, uarg, sizeof(hdr)))
+		return -EFAULT;
+	if (hdr.target_pid == 0U || !hmos_binder_ref_buf_valid(hdr.buf_len))
+		return -EINVAL;
+
+	max_pairs = hdr.buf_len / (u32)sizeof(struct hmos_binder_info_ref_pair);
+	pairs = kcalloc(max_pairs, sizeof(*pairs), GFP_KERNEL);
+	if (!pairs)
+		return -ENOMEM;
+
+	mutex_lock(&binder_procs_lock);
+	hlist_for_each_entry(p, &binder_procs, proc_node) {
+		if ((u32)p->pid != hdr.target_pid)
+			continue;
+		if (match_cnt >= HMOS_BINDER_INFO_MAX_MATCH_PROCS)
+			break;
+		binder_inner_proc_lock(p);
+		p->tmp_ref++;
+		binder_inner_proc_unlock(p);
+		matched[match_cnt++] = p;
+	}
+	mutex_unlock(&binder_procs_lock);
+
+	/* Strict lock order: outer_lock -> node->lock (never nests across procs) */
+	for (i = 0U; i < match_cnt; i++) {
+		struct rb_node *n;
+
+		p = matched[i];
+		binder_proc_lock(p);
+		for (n = rb_first(&p->refs_by_desc); n; n = rb_next(n)) {
+			struct binder_ref *ref = rb_entry(n, struct binder_ref,
+							  rb_node_desc);
+			struct binder_node *node = ref->node;
+			u32 peer_pid = 0U;
+
+			if (!node)
+				continue;
+			binder_node_lock(node);
+			if (node->proc && node->proc->pid > 0)
+				peer_pid = (u32)node->proc->pid;
+			binder_node_unlock(node);
+
+			if (peer_pid != 0U &&
+			    hmos_binder_ref_pairs_add(pairs, &pair_cnt,
+						      max_pairs, peer_pid) != 0)
+				break;
+		}
+		binder_proc_unlock(p);
+		binder_proc_dec_tmpref(p);
+	}
+
+	hdr.out_len = pair_cnt * (u32)sizeof(*pairs);
+	if (copy_to_user(uarg, &hdr, sizeof(hdr))) {
+		ret = -EFAULT;
+		goto out;
+	}
+	if (hdr.out_len > 0U &&
+	    copy_to_user((u8 __user *)uarg + sizeof(hdr), pairs, hdr.out_len))
+		ret = -EFAULT;
+out:
+	kfree(pairs);
+	return ret;
+}
+
+static long hmos_binder_info_ioctl(struct file *filp, unsigned int cmd,
+				   unsigned long arg)
+{
+	void __user *uarg = (void __user *)(uintptr_t)arg;
+
+	(void)filp;
+	switch (cmd) {
+	case HMOS_BINDER_INFO_GET_DEAD_PROCS:
+		return hmos_binder_info_get_dead_procs(uarg);
+	case HMOS_BINDER_INFO_GET_REF_PROCS:
+		return hmos_binder_info_get_ref_procs(uarg);
+	default:
+		return -ENOTTY;
+	}
+}
+
+static const struct file_operations g_hmos_binder_info_fops = {
+	.owner          = THIS_MODULE,
+	.unlocked_ioctl = hmos_binder_info_ioctl,
+	.compat_ioctl   = compat_ptr_ioctl,
+};
+
+static struct miscdevice g_hmos_binder_info_misc = {
+	.minor = MISC_DYNAMIC_MINOR,
+	.name  = "binder_info",
+	.fops  = &g_hmos_binder_info_fops,
+	.mode  = 0600,
+};
+
 static long binder_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 {
 	int ret;
@@ -6254,6 +6484,42 @@ static long binder_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		binder_inner_proc_lock(proc);
 		proc->oneway_spam_detection_enabled = (bool)enable;
 		binder_inner_proc_unlock(proc);
+		break;
+	}
+	case BINDER_SET_IDLE_PRIORITY: {
+		s32 idle_pri;
+
+		_Static_assert(BINDER_SET_IDLE_PRIORITY == HMOS_BINDER_SET_IDLE_PRI_CMD,
+			       "BINDER_SET_IDLE_PRIORITY mismatch");
+		if (copy_from_user(&idle_pri, ubuf, sizeof(idle_pri))) {
+			ret = -EFAULT;
+			goto err;
+		}
+		binder_inner_proc_lock(proc);
+		proc_wrapper(proc)->hmos_idle_pri = idle_pri;
+		binder_inner_proc_unlock(proc);
+		break;
+	}
+	case HMOS_BINDER_THREAD_RECLAIM_CMD: {
+		s32 reclaim_arg = 0;
+
+		if (ubuf && copy_from_user(&reclaim_arg, ubuf, sizeof(reclaim_arg))) {
+			ret = -EFAULT;
+			goto err;
+		}
+		(void)reclaim_arg;
+		if (__ratelimit(&g_hmos_reclaim_rs)) {
+			uid_t caller_uid = from_kuid(&init_user_ns, current_euid());
+
+			if (caller_uid == 0U ||
+			    ace5_api_has_capability_noaudit(current, CAP_SYS_ADMIN) ||
+			    ace5_api_has_capability_noaudit(current, CAP_SYS_NICE))
+				atomic_set(&g_hmos_reclaim_all, 1);
+			else
+				atomic_set(&g_hmos_reclaim_uid, (int)caller_uid);
+			atomic64_inc(&g_hmos_reclaim_req_cnt);
+			schedule_work(&g_hmos_reclaim_work);
+		}
 		break;
 	}
 	case HMOS_BINDER_FEATURE_SET: {
@@ -6584,6 +6850,7 @@ static void binder_deferred_release(struct binder_proc *proc)
 	mutex_lock(&binder_procs_lock);
 	hlist_del(&proc->proc_node);
 	mutex_unlock(&binder_procs_lock);
+	hmos_binder_record_dead_pid(proc->pid);
 
 	mutex_lock(&context->context_mgr_node_lock);
 	if (context->binder_context_mgr_node &&
@@ -7378,9 +7645,23 @@ int __init ace5_binder_init(void)
 	if (ret)
 		goto err_init_binder_device_failed;
 
+	hmos_binder_dead_ring_init(&g_hmos_dead_ring);
+	g_hmos_binder_info_misc.minor = MISC_DYNAMIC_MINOR;
+	ret = misc_register(&g_hmos_binder_info_misc);
+	if (ret) {
+		pr_warn("hmos_binder_info: misc_register failed (%d)\n", ret);
+		ret = 0;
+	} else {
+		g_hmos_binder_info_registered = true;
+	}
+
 	return ret;
 
 err_init_binder_device_failed:
+	if (g_hmos_binder_info_registered) {
+		misc_deregister(&g_hmos_binder_info_misc);
+		g_hmos_binder_info_registered = false;
+	}
 	hlist_for_each_entry_safe(device, tmp, &binder_devices, hlist) {
 		misc_deregister(&device->miscdev);
 		hlist_del(&device->hlist);

@@ -104,6 +104,106 @@ enum dijun_memctrl_node_id {
  */
 #define DIJUN_MEMCG_LIMIT_UNLIMITED     0x7ffffffffffff000ULL /* 9223372036854771712ULL */
 
+/*
+ * HMK 1.13.0 / .130 verified reclaim_mm, memslice, membuf_usage & /dev/dma_reclaim ABI:
+ *   - sysmgr.elf reclaim_mm_eval_{read,write} @ 0x70bd40 / 0x70bf40 (ids 0..5)
+ *   - sysmgr.elf memslice_ioctl table @ 0xefc810 (cmds 0..5)
+ *   - sysmgr.elf procfs_membuf_usage_ioctl @ 0x7a7a58 (24B header)
+ *   - sysmgr.elf procfs_compact_async_initiative_{read,write} @ 0x797c0c / 0x797c04
+ *   - libmemmgrclient.z.so SuperReclaimDMA + libav1_decoder.z.so DmaSwaper + CIL allowx
+ */
+#define DIJUN_RECLAIM_MM_MOD_COUNT      6U
+#define DIJUN_RECLAIM_MM_MAX_PAGES      65536ULL
+
+enum dijun_memslice_cmd_id {
+	DIJUN_MEMSLICE_QUERY_AVAIL_BUFFER     = 0,
+	DIJUN_MEMSLICE_QUERY_STABILITY_ROLLUP = 1,
+	DIJUN_MEMSLICE_QUERY_PROCESS_STAT     = 2,
+	DIJUN_MEMSLICE_QUERY_PROC_PAGECOUNT   = 3,
+	DIJUN_MEMSLICE_QUERY_PAGECOUNT        = 4,
+	DIJUN_MEMSLICE_PROTECT_LRU_RECLAIM    = 5,
+};
+
+struct dijun_membuf_usage_req {
+	u32 pid;
+	u32 reserved;
+	u64 buf_ptr;
+	u64 buf_len;
+};
+
+struct dijun_dma_reclaim_req {
+	s32 pid_or_fd;
+	u32 pad;
+	int64_t param;
+	u32 flags;
+	u32 reserved;
+};
+
+/*
+ * Verified against HMK 1.13.0 libdh-linux.so.6.6.127-oh dma_reclaim_ioctl @ 0x19c1810:
+ *   - Table 1 (0xc0046404..0xc0046409, _IOC_SIZE == 4):
+ *       0x04..0x08 (SWAPOUT..SWAPIN_BY_FD): user pointer whose offset 0 is s32 pid_or_fd;
+ *         this bridge strictly copies ONLY sizeof(s32) == 4 == _IOC_SIZE(cmd) bytes
+ *         (never exceeding _IOC_SIZE(cmd)) and enforces owner/admin authorization.
+ *       0x09 (DEINIT_ESWAP @ 0x19be284): no user pointer copy, clears init flag.
+ *   - Table 2 (0x40046401, 0x40046410..0x40046412):
+ *       Historically encoded with _IOW('d', nr, u32) while HMK kernel handlers
+ *       (0x19be208, 0x19be314, 0x19be358, 0x19be3cc) take direct scalar unsigned long
+ *       arg (zero copy_from_user): 0x10/0x11 enforce arg <= 1, 0x12 enforces arg <= 3.
+ */
+#define DIJUN_DMA_RECLAIM_IOC_MAGIC     'd'
+#define DIJUN_DMA_RECLAIM_IOC_INIT_ESWAP      _IOW(DIJUN_DMA_RECLAIM_IOC_MAGIC, 0x01, u32)
+#define DIJUN_DMA_RECLAIM_IOC_SWAPOUT         _IOWR(DIJUN_DMA_RECLAIM_IOC_MAGIC, 0x04, u32)
+#define DIJUN_DMA_RECLAIM_IOC_SWAPIN          _IOWR(DIJUN_DMA_RECLAIM_IOC_MAGIC, 0x05, u32)
+#define DIJUN_DMA_RECLAIM_IOC_CLEAR           _IOWR(DIJUN_DMA_RECLAIM_IOC_MAGIC, 0x06, u32)
+#define DIJUN_DMA_RECLAIM_IOC_CODEC_SWAPOUT   _IOWR(DIJUN_DMA_RECLAIM_IOC_MAGIC, 0x07, u32)
+#define DIJUN_DMA_RECLAIM_IOC_SWAPIN_BY_FD    _IOWR(DIJUN_DMA_RECLAIM_IOC_MAGIC, 0x08, u32)
+#define DIJUN_DMA_RECLAIM_IOC_DEINIT_ESWAP    _IOWR(DIJUN_DMA_RECLAIM_IOC_MAGIC, 0x09, u32)
+#define DIJUN_DMA_RECLAIM_IOC_INIT_SWITCH     DIJUN_DMA_RECLAIM_IOC_DEINIT_ESWAP
+#define DIJUN_DMA_RECLAIM_IOC_RESUME_BATCH    _IOW(DIJUN_DMA_RECLAIM_IOC_MAGIC, 0x10, u32)
+#define DIJUN_DMA_RECLAIM_IOC_DIFF_RECLAIM    _IOW(DIJUN_DMA_RECLAIM_IOC_MAGIC, 0x11, u32)
+#define DIJUN_DMA_RECLAIM_IOC_CONSISTENCY_LVL _IOW(DIJUN_DMA_RECLAIM_IOC_MAGIC, 0x12, u32)
+
+typedef char dijun_assert_membuf_req_24b[(sizeof(struct dijun_membuf_usage_req) == 24) ? 1 : -1];
+typedef char dijun_assert_dma_req_24b[(sizeof(struct dijun_dma_reclaim_req) == 24) ? 1 : -1];
+typedef char dijun_assert_dma_ioc_01[(DIJUN_DMA_RECLAIM_IOC_INIT_ESWAP == 0x40046401U) ? 1 : -1];
+typedef char dijun_assert_dma_ioc_04[(DIJUN_DMA_RECLAIM_IOC_SWAPOUT == 0xc0046404U) ? 1 : -1];
+typedef char dijun_assert_dma_ioc_05[(DIJUN_DMA_RECLAIM_IOC_SWAPIN == 0xc0046405U) ? 1 : -1];
+typedef char dijun_assert_dma_ioc_06[(DIJUN_DMA_RECLAIM_IOC_CLEAR == 0xc0046406U) ? 1 : -1];
+typedef char dijun_assert_dma_ioc_07[(DIJUN_DMA_RECLAIM_IOC_CODEC_SWAPOUT == 0xc0046407U) ? 1 : -1];
+typedef char dijun_assert_dma_ioc_08[(DIJUN_DMA_RECLAIM_IOC_SWAPIN_BY_FD == 0xc0046408U) ? 1 : -1];
+typedef char dijun_assert_dma_ioc_09[(DIJUN_DMA_RECLAIM_IOC_DEINIT_ESWAP == 0xc0046409U) ? 1 : -1];
+typedef char dijun_assert_dma_ioc_10[(DIJUN_DMA_RECLAIM_IOC_RESUME_BATCH == 0x40046410U) ? 1 : -1];
+typedef char dijun_assert_dma_ioc_11[(DIJUN_DMA_RECLAIM_IOC_DIFF_RECLAIM == 0x40046411U) ? 1 : -1];
+typedef char dijun_assert_dma_ioc_12[(DIJUN_DMA_RECLAIM_IOC_CONSISTENCY_LVL == 0x40046412U) ? 1 : -1];
+
+struct dijun_reclaim_mm_state {
+	u32 last_id; /* 0..5 after write, 6 (idle/format view) after read */
+	s32 last_pid;
+	u64 target_pages;
+	u64 reclaimed_pages;
+	u64 total_us;
+	u64 total_triggers;
+	u64 rate_limited_drops;
+};
+
+struct dijun_dma_reclaim_state {
+	u64 eswap_hint_bytes;
+	u32 init_switch;
+	u32 resume_batch_switch;
+	u32 diff_reclaim_switch;
+	u32 consistency_check_lvl;
+	u64 init_ops;
+	u64 swapout_reqs;
+	u64 swapin_reqs;
+	u64 clear_reqs;
+	u64 codec_swapout_reqs;
+	u64 swapin_fd_reqs;
+	u64 unsupported_ops;
+	u64 pressure_events;
+	u32 last_pressure_level;
+};
+
 enum dijun_workingset_state_id {
 	DIJUN_WS_STATE_IDLE        = 0,
 	DIJUN_WS_STATE_RECORDING   = 1,
@@ -1724,6 +1824,216 @@ static inline size_t dijun_memcg_format_total_info_line(
 	if (n < 0)
 		return 0U;
 	return ((size_t)n >= cap) ? (cap - 1U) : (size_t)n;
+}
+
+static inline void dijun_reclaim_mm_init(struct dijun_reclaim_mm_state *rm)
+{
+	if (!rm)
+		return;
+	memset(rm, 0, sizeof(*rm));
+	rm->last_id = DIJUN_RECLAIM_MM_MOD_COUNT;
+}
+
+static inline const char *dijun_reclaim_mm_mod_name(u32 id)
+{
+	static const char *const names[DIJUN_RECLAIM_MM_MOD_COUNT] = {
+		"slab_reclaim",
+		"file_lru_stat",
+		"anon_lru_stat",
+		"shmem_stat",
+		"dma_buf_stat",
+		"zram_stat",
+	};
+
+	if (id >= DIJUN_RECLAIM_MM_MOD_COUNT)
+		return "unknown";
+	return names[id];
+}
+
+/*
+ * Parses either:
+ *   - "<id> <pages>" (exact sysmgr.elf reclaim_mm_eval_write format, 0 <= id < 6)
+ *   - "pid <pid> <pages>" (targeted bounded policy request, pid > 0)
+ */
+static inline int dijun_reclaim_mm_parse_cmd(
+	const char *buf, u32 *out_id, s32 *out_pid, u64 *out_pages)
+{
+	const char *p = buf;
+	int64_t a = 0;
+	int64_t b = 0;
+
+	if (!buf || !out_id || !out_pid || !out_pages)
+		return -EINVAL;
+	dijun_nmq_skip_ws(&p);
+	if (*p == '\0')
+		return -EINVAL;
+
+	if (strncmp(p, "pid", 3) == 0 && (p[3] == ' ' || p[3] == '\t')) {
+		p += 3;
+		dijun_nmq_skip_ws(&p);
+		if (dijun_nmq_parse_s64_tok(&p, &a) != 0 || a <= 0 || a > 2147483647LL)
+			return -EINVAL;
+		if (*p != ' ' && *p != '\t')
+			return -EINVAL;
+		dijun_nmq_skip_ws(&p);
+		if (dijun_nmq_parse_s64_tok(&p, &b) != 0 ||
+		    b <= 0 || (u64)b > DIJUN_RECLAIM_MM_MAX_PAGES)
+			return -EINVAL;
+		dijun_nmq_skip_ws(&p);
+		if (*p != '\0')
+			return -EINVAL;
+		*out_id = 0U;
+		*out_pid = (s32)a;
+		*out_pages = (u64)b;
+		return 0;
+	}
+
+	if (dijun_nmq_parse_s64_tok(&p, &a) != 0 ||
+	    a < 0 || a >= (int64_t)DIJUN_RECLAIM_MM_MOD_COUNT)
+		return -EINVAL;
+	if (*p != ' ' && *p != '\t')
+		return -EINVAL;
+	dijun_nmq_skip_ws(&p);
+	if (dijun_nmq_parse_s64_tok(&p, &b) != 0 ||
+	    b <= 0 || (u64)b > DIJUN_RECLAIM_MM_MAX_PAGES)
+		return -EINVAL;
+	dijun_nmq_skip_ws(&p);
+	if (*p != '\0')
+		return -EINVAL;
+	*out_id = (u32)a;
+	*out_pid = 0;
+	*out_pages = (u64)b;
+	return 0;
+}
+
+static inline size_t dijun_reclaim_mm_format(
+	const struct dijun_reclaim_mm_state *rm,
+	const struct dijun_mem_ledger_sample *s,
+	char *buf, size_t cap)
+{
+	int n;
+
+	if (!rm || !s || !buf || cap == 0U)
+		return 0U;
+
+	if (rm->last_id < DIJUN_RECLAIM_MM_MOD_COUNT) {
+		u64 per_int = 0ULL;
+		u32 per_frac = 0U;
+
+		if (rm->reclaimed_pages > 0ULL) {
+			u64 rem = rm->total_us % rm->reclaimed_pages;
+
+			per_int = rm->total_us / rm->reclaimed_pages;
+			per_frac = (u32)((rem * 100ULL) / rm->reclaimed_pages);
+		}
+		n = DIJUN_NMQ_SNPRINTF(
+			buf, cap,
+			"Reclaimed module: %s\n"
+			"Target:%-10llu Reclaimed:%-10llu\n"
+			"Total Time Usage(us):%-10llu Per-Page Time(us):%llu.%02u\n",
+			dijun_reclaim_mm_mod_name(rm->last_id),
+			(unsigned long long)rm->target_pages,
+			(unsigned long long)rm->reclaimed_pages,
+			(unsigned long long)rm->total_us,
+			(unsigned long long)per_int,
+			per_frac);
+	} else {
+		u64 q[DIJUN_RECLAIM_MM_MOD_COUNT];
+		size_t pos = 0U;
+		u32 i;
+
+		q[0] = s->slab_reclaim_kb;
+		q[1] = s->file_kb;
+		q[2] = s->anon_kb;
+		q[3] = s->shmem_kb;
+		q[4] = 0ULL;
+		q[5] = s->zram_zspages_kb;
+
+		n = DIJUN_NMQ_SNPRINTF(
+			buf, cap,
+			"Format:\n\techo $id $pages > /proc/sys/vm/reclaim_mm\n"
+			"\tcat /proc/sys/vm/reclaim_mm\n");
+		if (n < 0)
+			return 0U;
+		pos = ((size_t)n >= cap) ? (cap - 1U) : (size_t)n;
+		for (i = 0U; i < DIJUN_RECLAIM_MM_MOD_COUNT && pos + 1U < cap; i++) {
+			n = DIJUN_NMQ_SNPRINTF(
+				buf + pos, cap - pos,
+				"nid=%d, id=%u, name=%-24s, flags=0x%x, ratio=%u, reserved=%lu, skip=%u, query=%llu\n",
+				0, i, dijun_reclaim_mm_mod_name(i),
+				0U, (i == 0U) ? 100U : 0U, 0UL, (i == 0U) ? 0U : 1U,
+				(unsigned long long)q[i]);
+			if (n < 0)
+				break;
+			pos += ((size_t)n >= cap - pos) ? (cap - pos - 1U) : (size_t)n;
+		}
+		return pos;
+	}
+	if (n < 0)
+		return 0U;
+	return ((size_t)n >= cap) ? (cap - 1U) : (size_t)n;
+}
+
+static inline void dijun_dma_reclaim_init(struct dijun_dma_reclaim_state *ds)
+{
+	if (!ds)
+		return;
+	memset(ds, 0, sizeof(*ds));
+}
+
+/* 0 = low, 1 = medium (<15% avail), 2 = critical (<7% avail) */
+static inline u32 dijun_dma_reclaim_pressure_level(u64 mem_total_kb, u64 mem_avail_kb)
+{
+	if (mem_total_kb == 0ULL)
+		return 0U;
+	if (mem_avail_kb * 100ULL < mem_total_kb * 7ULL)
+		return 2U;
+	if (mem_avail_kb * 100ULL < mem_total_kb * 15ULL)
+		return 1U;
+	return 0U;
+}
+
+static inline bool dijun_dma_reclaim_global_allowed(u32 euid, bool has_cap_sys_admin)
+{
+	return (euid == DIJUN_UID_ROOT ||
+		euid == DIJUN_UID_MEMMGR ||
+		has_cap_sys_admin);
+}
+
+static inline bool dijun_dma_reclaim_copy_len_valid(unsigned int cmd, size_t copy_len)
+{
+	return copy_len > 0U && copy_len <= (size_t)_IOC_SIZE(cmd);
+}
+
+static inline bool dijun_dma_reclaim_pid_allowed(u32 caller_euid,
+						 bool has_cap_sys_admin,
+						 s32 caller_tgid,
+						 s32 target_tgid,
+						 u32 target_euid)
+{
+	if (dijun_dma_reclaim_global_allowed(caller_euid, has_cap_sys_admin))
+		return true;
+	if (caller_tgid > 0 && target_tgid == caller_tgid)
+		return true;
+	return target_euid == caller_euid;
+}
+
+static inline int dijun_dma_reclaim_validate_scalar(unsigned int cmd, unsigned long arg)
+{
+	switch (cmd) {
+	case DIJUN_DMA_RECLAIM_IOC_INIT_ESWAP:
+	case DIJUN_DMA_RECLAIM_IOC_DEINIT_ESWAP:
+		return 0;
+	case DIJUN_DMA_RECLAIM_IOC_RESUME_BATCH:
+	case DIJUN_DMA_RECLAIM_IOC_DIFF_RECLAIM:
+		/* Matches libdh-linux.so @ 0x19be314 / 0x19be358: strict 0/1 scalar. */
+		return (arg <= 1UL) ? 0 : -EINVAL;
+	case DIJUN_DMA_RECLAIM_IOC_CONSISTENCY_LVL:
+		/* Matches libdh-linux.so @ 0x19be3cc: strict 0..3 scalar. */
+		return (arg <= 3UL) ? 0 : -EINVAL;
+	default:
+		return -ENOTTY;
+	}
 }
 
 #endif /* DIJUN_HMOS_NET_MEM_QOS_H */

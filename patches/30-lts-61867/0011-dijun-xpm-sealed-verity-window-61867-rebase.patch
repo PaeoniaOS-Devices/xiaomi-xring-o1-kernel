@@ -1,5 +1,25 @@
+From: Hi-Jiajun <Hi-Jiajun@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 00:44:26 +0800
+Subject: [PATCH] mm/xpm: add sealed per-mm XPM window and fs-verity code-sign support (6.18.67 rebase)
+
+SPDX-License-Identifier: GPL-2.0-only
+
+Rebase CONFIG_DIJUN_XPM per-mm sealed XPM windows, production trust-root
+verification, and FS_IOC_ENABLE_CODE_SIGN support onto Linux 6.18.67.
+Gate ext4/f2fs FS_IOC_ENABLE_CODE_SIGN cases, f2fs_ioc_enable_code_sign,
+and fs/verity/enable.c code-sign helpers under CONFIG_DIJUN_XPM, with an
+inline -EOPNOTSUPP stub in include/linux/fsverity.h when disabled.
+
+Align /dev/xpm Cmd 6 (SET_XPM_JITFORT_WHITELIST_CMD, 0x4b487806) and
+Cmd 7 (SET_XPM_SECURITY_POLICY_FROM_CLOUD_CFG / ro_seal, 0x40187807)
+with HongMeng Kernel 1.13.0 and kmod/dijun_hmos_xpm_codesign.h UAPI,
+with strict fail-closed validation and zero KMI drift.
+
+Signed-off-by: Hi-Jiajun <Hi-Jiajun@users.noreply.github.com>
+---
+
 diff --git a/crypto/asymmetric_keys/x509_loader.c b/crypto/asymmetric_keys/x509_loader.c
-index 0d516c77c..5aba6e4ca 100644
+index 0d516c7..5aba6e4 100644
 --- a/crypto/asymmetric_keys/x509_loader.c
 +++ b/crypto/asymmetric_keys/x509_loader.c
 @@ -4,6 +4,12 @@
@@ -43,38 +63,43 @@ index 0d516c77c..5aba6e4ca 100644
  }
  EXPORT_SYMBOL_GPL(x509_load_certificate_list);
 diff --git a/fs/ext4/ioctl.c b/fs/ext4/ioctl.c
-index cc85786be..b9f106d25 100644
+index cc85786..ba9035a 100644
 --- a/fs/ext4/ioctl.c
 +++ b/fs/ext4/ioctl.c
-@@ -1890,6 +1890,12 @@ static long __ext4_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+@@ -1890,6 +1890,14 @@ static long __ext4_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
  			return -EOPNOTSUPP;
  		return fsverity_ioctl_enable(filp, (const void __user *)arg);
  
++#ifdef CONFIG_DIJUN_XPM
 +	case FS_IOC_ENABLE_CODE_SIGN:
 +		if (!ext4_has_feature_verity(sb))
 +			return -EOPNOTSUPP;
 +		return fsverity_ioctl_enable_code_sign(filp,
 +						       (const void __user *)arg);
++#endif
 +
  	case FS_IOC_MEASURE_VERITY:
  		if (!ext4_has_feature_verity(sb))
  			return -EOPNOTSUPP;
-@@ -1989,6 +1995,7 @@ long ext4_compat_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+@@ -1989,6 +1997,9 @@ long ext4_compat_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
  	case EXT4_IOC_SHUTDOWN:
  	case FS_IOC_GETFSMAP:
  	case FS_IOC_ENABLE_VERITY:
++#ifdef CONFIG_DIJUN_XPM
 +	case FS_IOC_ENABLE_CODE_SIGN:
++#endif
  	case FS_IOC_MEASURE_VERITY:
  	case FS_IOC_READ_VERITY_METADATA:
  	case EXT4_IOC_CLEAR_ES_CACHE:
 diff --git a/fs/f2fs/file.c b/fs/f2fs/file.c
-index e30ebf83f..bf4d347eb 100644
+index e30ebf8..61aa2c8 100644
 --- a/fs/f2fs/file.c
 +++ b/fs/f2fs/file.c
-@@ -4082,6 +4082,22 @@ static int f2fs_ioc_enable_verity(struct file *filp, unsigned long arg)
+@@ -4082,6 +4082,24 @@ static int f2fs_ioc_enable_verity(struct file *filp, unsigned long arg)
  	return fsverity_ioctl_enable(filp, (const void __user *)arg);
  }
  
++#ifdef CONFIG_DIJUN_XPM
 +static int f2fs_ioc_enable_code_sign(struct file *filp, unsigned long arg)
 +{
 +	struct inode *inode = file_inode(filp);
@@ -90,29 +115,34 @@ index e30ebf83f..bf4d347eb 100644
 +
 +	return fsverity_ioctl_enable_code_sign(filp, (const void __user *)arg);
 +}
++#endif
 +
  static int f2fs_ioc_measure_verity(struct file *filp, unsigned long arg)
  {
  	if (!f2fs_sb_has_verity(F2FS_I_SB(file_inode(filp))))
-@@ -5463,6 +5479,8 @@ static long __f2fs_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+@@ -5463,6 +5481,10 @@ static long __f2fs_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
  		return f2fs_ioc_resize_fs(filp, arg);
  	case FS_IOC_ENABLE_VERITY:
  		return f2fs_ioc_enable_verity(filp, arg);
++#ifdef CONFIG_DIJUN_XPM
 +	case FS_IOC_ENABLE_CODE_SIGN:
 +		return f2fs_ioc_enable_code_sign(filp, arg);
++#endif
  	case FS_IOC_MEASURE_VERITY:
  		return f2fs_ioc_measure_verity(filp, arg);
  	case FS_IOC_READ_VERITY_METADATA:
-@@ -6302,6 +6320,7 @@ long f2fs_compat_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+@@ -6302,6 +6324,9 @@ long f2fs_compat_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
  	case F2FS_IOC_PRECACHE_EXTENTS:
  	case F2FS_IOC_RESIZE_FS:
  	case FS_IOC_ENABLE_VERITY:
++#ifdef CONFIG_DIJUN_XPM
 +	case FS_IOC_ENABLE_CODE_SIGN:
++#endif
  	case FS_IOC_MEASURE_VERITY:
  	case FS_IOC_READ_VERITY_METADATA:
  	case FS_IOC_GETFSLABEL:
 diff --git a/fs/proc/base.c b/fs/proc/base.c
-index 9da384a0c..9eeaa2b80 100644
+index 2f14fcb..43f546a 100644
 --- a/fs/proc/base.c
 +++ b/fs/proc/base.c
 @@ -48,6 +48,7 @@
@@ -123,9 +153,9 @@ index 9da384a0c..9eeaa2b80 100644
  #include <linux/uaccess.h>
  
  #include <linux/errno.h>
-@@ -3575,20 +3576,15 @@ static const struct file_operations proc_dijun_rtg_ops = {
- 	.release	= proc_dijun_sched_release,
+@@ -3579,20 +3580,15 @@ static const struct file_operations proc_dijun_rtg_ops = {
  };
+ #endif /* CONFIG_DIJUN_HMOS_IPC_API */
  
 -/*
 - * Safe zero-range /proc/<pid>/xpm_region contract (C3 anti-bootloop guard):
@@ -149,7 +179,7 @@ index 9da384a0c..9eeaa2b80 100644
  
  static const struct pid_entry tgid_base_stuff[] = {
 diff --git a/fs/verity/enable.c b/fs/verity/enable.c
-index 82032c87e..846a521c5 100644
+index 82032c8..8cb5c4f 100644
 --- a/fs/verity/enable.c
 +++ b/fs/verity/enable.c
 @@ -65,12 +65,11 @@ static int write_merkle_tree_block(struct file *file, const u8 *buf,
@@ -183,11 +213,12 @@ index 82032c87e..846a521c5 100644
  static int enable_verity(struct file *filp,
  			 const struct fsverity_enable_arg *arg)
  {
-@@ -417,3 +424,239 @@ int fsverity_ioctl_enable(struct file *filp, const void __user *uarg)
+@@ -417,3 +424,241 @@ int fsverity_ioctl_enable(struct file *filp, const void __user *uarg)
  	return err;
  }
  EXPORT_SYMBOL_GPL(fsverity_ioctl_enable);
 +
++#ifdef CONFIG_DIJUN_XPM
 +static int enable_code_sign(struct file *filp,
 +			    const struct code_sign_enable_arg *arg)
 +{
@@ -423,8 +454,9 @@ index 82032c87e..846a521c5 100644
 +	mnt_drop_write_file(filp);
 +	return err;
 +}
++#endif /* CONFIG_DIJUN_XPM */
 diff --git a/fs/verity/fsverity_private.h b/fs/verity/fsverity_private.h
-index 027fe2d9b..b2239c7e8 100644
+index 027fe2d..b2239c7 100644
 --- a/fs/verity/fsverity_private.h
 +++ b/fs/verity/fsverity_private.h
 @@ -90,8 +90,85 @@ struct fsverity_info {
@@ -546,7 +578,7 @@ index 027fe2d9b..b2239c7e8 100644
  {
  	return 0;
 diff --git a/fs/verity/open.c b/fs/verity/open.c
-index 54a83b650..5d24b894f 100644
+index 54a83b6..5d24b89 100644
 --- a/fs/verity/open.c
 +++ b/fs/verity/open.c
 @@ -6,8 +6,10 @@
@@ -904,7 +936,7 @@ index 54a83b650..5d24b894f 100644
 +}
 +#endif
 diff --git a/fs/verity/signature.c b/fs/verity/signature.c
-index 212e873c8..a230009d3 100644
+index 212e873..a230009 100644
 --- a/fs/verity/signature.c
 +++ b/fs/verity/signature.c
 @@ -14,6 +14,7 @@
@@ -1245,7 +1277,7 @@ index 212e873c8..a230009d3 100644
  }
  
 diff --git a/fs/verity/verify.c b/fs/verity/verify.c
-index 4004a1d42..7ac4749dd 100644
+index 4004a1d..7ac4749 100644
 --- a/fs/verity/verify.c
 +++ b/fs/verity/verify.c
 @@ -61,6 +61,17 @@ void fsverity_readahead(struct fsverity_info *vi, pgoff_t index,
@@ -1278,7 +1310,7 @@ index 4004a1d42..7ac4749dd 100644
  	 * the way until we find a hash block that has already been verified, or
 diff --git a/include/linux/dijun_xpm.h b/include/linux/dijun_xpm.h
 new file mode 100644
-index 000000000..5a46da86b
+index 0000000..5a46da8
 --- /dev/null
 +++ b/include/linux/dijun_xpm.h
 @@ -0,0 +1,107 @@
@@ -1389,19 +1421,434 @@ index 000000000..5a46da86b
 +#endif
 +
 +#endif
+diff --git a/include/linux/dijun_xpm_policy.h b/include/linux/dijun_xpm_policy.h
+new file mode 100644
+index 0000000..b373e97
+--- /dev/null
++++ b/include/linux/dijun_xpm_policy.h
+@@ -0,0 +1,401 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Portable UAPI contract, fail-closed validation, and state-machine core for
++ * HarmonyOS NEXT 7.0 (HongMeng 1.13.0) /dev/xpm Cmd 6
++ * (SET_XPM_JITFORT_WHITELIST_CMD, 0x4b487806) and Cmd 7
++ * (SET_XPM_SECURITY_POLICY_FROM_CLOUD_CFG / ro_seal, 0x40187807).
++ *
++ * Shared between in-tree mm/dijun_xpm.c and host ASan/UBSan tests so kernel
++ * and unit-test logic never diverge.
++ */
++#ifndef _LINUX_DIJUN_XPM_POLICY_H
++#define _LINUX_DIJUN_XPM_POLICY_H
++
++#ifdef __KERNEL__
++#include <linux/errno.h>
++#include <linux/ioctl.h>
++#include <linux/limits.h>
++#include <linux/stddef.h>
++#include <linux/string.h>
++#include <linux/types.h>
++#else
++#include <errno.h>
++#include <limits.h>
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <string.h>
++#include <sys/ioctl.h>
++#include <linux/types.h>
++#endif
++
++#define XPM_POLICY_OWNERID_MAX		64U
++#define XPM_JITFORT_WHITELIST_MAX	360U
++#define XPM_RO_SEAL_WHITELIST_MAX	300U
++#define XPM_MAX_ROSEAL_LEN		15U
++
++enum dijun_xpm_cloud_module_id {
++	DIJUN_XPM_MODULE_ID_RO_SEAL = 0,
++	DIJUN_XPM_MODULE_ID_MAX
++};
++
++enum xpm_ro_seal_cmd_id {
++	XPM_RO_SEAL_CMD_ENFORCE = 1,
++	XPM_RO_SEAL_CMD_PERMISSIVE = 2,
++	XPM_RO_SEAL_CMD_SET_WHITELIST = 3,
++	XPM_RO_SEAL_CMD_CLEAR_WHITELIST = 4,
++};
++
++struct xpm_jitfort_whitelist_req {
++	__u64 len;
++	__u64 ownerids[XPM_JITFORT_WHITELIST_MAX];
++};
++
++struct xpm_cloud_cfg_req {
++	__u32 module_id;
++	__u32 cmd_id;
++	__u64 cmd_args;
++	__u32 cmd_args_size;
++};
++
++struct xpm_ro_seal_cmd_req {
++	__u32 cmd_id;
++	__u32 start_api_version;
++	__u64 __reserved1[XPM_MAX_ROSEAL_LEN];
++};
++
++struct xpm_ro_seal_whitelist_req {
++	__u64 len;
++	__u64 ownerids[XPM_RO_SEAL_WHITELIST_MAX];
++};
++
++#define XPM_SET_JITFORT_WHITELIST \
++	_IOW('x', 6, struct xpm_jitfort_whitelist_req)
++#define XPM_SET_CLOUD_POLICY \
++	_IOW('x', 7, struct xpm_cloud_cfg_req)
++
++_Static_assert(sizeof(struct xpm_jitfort_whitelist_req) == 0x0b48U,
++	       "xpm_jitfort_whitelist_req must be 2888 bytes (0x0b48)");
++_Static_assert(offsetof(struct xpm_jitfort_whitelist_req, ownerids) == 0x08U,
++	       "xpm_jitfort_whitelist_req.ownerids must sit at offset 0x08");
++_Static_assert(sizeof(struct xpm_cloud_cfg_req) == 0x18U,
++	       "xpm_cloud_cfg_req must be 24 bytes (0x18)");
++_Static_assert(offsetof(struct xpm_cloud_cfg_req, cmd_args) == 0x08U,
++	       "xpm_cloud_cfg_req.cmd_args must sit at offset 0x08");
++_Static_assert(offsetof(struct xpm_cloud_cfg_req, cmd_args_size) == 0x10U,
++	       "xpm_cloud_cfg_req.cmd_args_size must sit at offset 0x10");
++_Static_assert(sizeof(struct xpm_ro_seal_cmd_req) == 0x80U,
++	       "xpm_ro_seal_cmd_req must be 128 bytes (0x80)");
++_Static_assert(offsetof(struct xpm_ro_seal_cmd_req, start_api_version) == 0x04U,
++	       "xpm_ro_seal_cmd_req.start_api_version must sit at offset 0x04");
++_Static_assert(offsetof(struct xpm_ro_seal_cmd_req, __reserved1) == 0x08U,
++	       "xpm_ro_seal_cmd_req.__reserved1 must sit at offset 0x08");
++_Static_assert(sizeof(struct xpm_ro_seal_whitelist_req) == 0x0968U,
++	       "xpm_ro_seal_whitelist_req must be 2408 bytes (0x0968)");
++_Static_assert(offsetof(struct xpm_ro_seal_whitelist_req, ownerids) == 0x08U,
++	       "xpm_ro_seal_whitelist_req.ownerids must sit at offset 0x08");
++_Static_assert(XPM_SET_JITFORT_WHITELIST == 0x4b487806UL,
++	       "XPM_SET_JITFORT_WHITELIST must equal 0x4b487806");
++_Static_assert(XPM_SET_CLOUD_POLICY == 0x40187807UL,
++	       "XPM_SET_CLOUD_POLICY must equal 0x40187807");
++
++struct xpm_jitfort_wl_state {
++	bool initialized;
++	__u32 count;
++	__u64 ownerids[XPM_JITFORT_WHITELIST_MAX];
++};
++
++struct xpm_ro_seal_state {
++	bool configured;
++	bool enforced;
++	__u32 start_api_version;
++	bool wl_initialized;
++	__u32 wl_count;
++	__u64 wl_ownerids[XPM_RO_SEAL_WHITELIST_MAX];
++};
++
++static inline int xpm_parse_ownerid_u64(const char *s, size_t max_len,
++					__u64 *out)
++{
++	__u64 acc = 0;
++	size_t i = 0;
++
++	if (!s || !out || max_len == 0)
++		return -EINVAL;
++	if (s[0] == '\0')
++		return -EINVAL;
++	for (i = 0; i < max_len && s[i] != '\0'; i++) {
++		unsigned char c = (unsigned char)s[i];
++		__u64 digit;
++
++		if (c < '0' || c > '9')
++			return -EINVAL;
++		digit = (__u64)(c - '0');
++		if (acc > ((~(__u64)0ULL) - digit) / 10ULL)
++			return -ERANGE;
++		acc = acc * 10ULL + digit;
++	}
++	if (i == max_len)
++		return -EINVAL;
++	*out = acc;
++	return 0;
++}
++
++/*
++ * O(1)-stack in-place binary-insertion sort and deduplication.
++ * Because out_cnt <= i holds for every iteration, shifting arr[lo..out_cnt-1]
++ * up by one slot never overwrites unread elements arr[i+1..len-1].
++ */
++static inline __u32 xpm_sort_dedup_u64_inplace(__u64 *arr, __u32 len)
++{
++	__u32 out_cnt = 0;
++	__u32 i;
++
++	for (i = 0; i < len; i++) {
++		__u64 val = arr[i];
++		__u32 lo = 0;
++		__u32 hi = out_cnt;
++		__u32 j;
++
++		while (lo < hi) {
++			__u32 mid = lo + ((hi - lo) >> 1);
++
++			if (arr[mid] < val)
++				lo = mid + 1U;
++			else
++				hi = mid;
++		}
++		if (lo < out_cnt && arr[lo] == val)
++			continue;
++		for (j = out_cnt; j > lo; j--)
++			arr[j] = arr[j - 1U];
++		arr[lo] = val;
++		out_cnt++;
++	}
++	return out_cnt;
++}
++
++static inline bool xpm_ownerid_bsearch(const __u64 *arr, __u32 count, __u64 key)
++{
++	__u32 lo = 0;
++	__u32 hi = count;
++
++	while (lo < hi) {
++		__u32 mid = lo + ((hi - lo) >> 1);
++
++		if (arr[mid] == key)
++			return true;
++		if (arr[mid] < key)
++			lo = mid + 1U;
++		else
++			hi = mid;
++	}
++	return false;
++}
++
++static inline int
++xpm_jitfort_wl_apply(struct xpm_jitfort_wl_state *st,
++		     struct xpm_jitfort_whitelist_req *req)
++{
++	__u32 count;
++
++	if (!st || !req)
++		return -EINVAL;
++	if (req->len > XPM_JITFORT_WHITELIST_MAX)
++		return -EINVAL;
++
++	count = xpm_sort_dedup_u64_inplace(req->ownerids, (__u32)req->len);
++	if (st->initialized) {
++		if (st->count == count &&
++		    (count == 0 ||
++		     memcmp(st->ownerids, req->ownerids,
++			    (size_t)count * sizeof(__u64)) == 0))
++			return 0;
++		return -EEXIST;
++	}
++
++	memset(st->ownerids, 0, sizeof(st->ownerids));
++	if (count > 0)
++		memcpy(st->ownerids, req->ownerids,
++		       (size_t)count * sizeof(__u64));
++	st->count = count;
++	st->initialized = true;
++	return 0;
++}
++
++static inline bool
++xpm_jitfort_owner_allowed(const struct xpm_jitfort_wl_state *st,
++			  __u32 id_type,
++			  const char owner[XPM_POLICY_OWNERID_MAX],
++			  bool owner_locked)
++{
++	__u64 owner_num = 0;
++
++	if (!st || !st->initialized)
++		return true;
++	if (!owner_locked)
++		return true;
++
++	/*
++	 * Align with HongMeng 1.13.0 jitfort_enable / xpm_check_jitfort_executable:
++	 * system/compat/shared/nweb/temp-allow-130 types are exempt; app/debug/
++	 * extend/app-temp-allow/enterprise-resign processes require whitelist match
++	 * once the dsmm jitfort whitelist has been initialized.
++	 */
++	switch (id_type) {
++	case 1U:  /* XPM_OWNERID_SYSTEM */
++	case 4U:  /* XPM_OWNERID_COMPAT */
++	case 6U:  /* XPM_OWNERID_NWEB */
++	case 7U:  /* XPM_OWNERID_SHARED */
++	case 9U:  /* XPM_OWNERID_NWEB_130 */
++	case 10U: /* XPM_OWNERID_APP_TEMP_ALLOW_130 */
++		return true;
++	case 2U:  /* XPM_OWNERID_APP */
++	case 3U:  /* XPM_OWNERID_DEBUG */
++	case 5U:  /* XPM_OWNERID_EXTEND */
++	case 8U:  /* XPM_OWNERID_APP_TEMP_ALLOW */
++	case 11U: /* XPM_OWNERID_ENTERPRISE_RESIGN */
++		if (xpm_parse_ownerid_u64(owner, XPM_POLICY_OWNERID_MAX,
++					  &owner_num) != 0)
++			return false;
++		return xpm_ownerid_bsearch(st->ownerids, st->count, owner_num);
++	default:
++		return false;
++	}
++}
++
++static inline int
++xpm_validate_cloud_cfg_hdr(const struct xpm_cloud_cfg_req *cfg)
++{
++	if (!cfg)
++		return -EINVAL;
++	if (cfg->module_id >= DIJUN_XPM_MODULE_ID_MAX)
++		return -EINVAL;
++	if (cfg->cmd_args_size != sizeof(struct xpm_ro_seal_cmd_req))
++		return -EINVAL;
++	if (cfg->cmd_args == 0ULL)
++		return -EFAULT;
++	return 0;
++}
++
++static inline int
++xpm_validate_ro_seal_cmd(const struct xpm_cloud_cfg_req *cfg,
++			 const struct xpm_ro_seal_cmd_req *ro)
++{
++	__u32 start_res = 0;
++	__u32 i;
++	int rc;
++
++	if (!cfg || !ro)
++		return -EINVAL;
++	rc = xpm_validate_cloud_cfg_hdr(cfg);
++	if (rc != 0)
++		return rc;
++	if (cfg->cmd_id != 0U && cfg->cmd_id != ro->cmd_id)
++		return -EINVAL;
++
++	switch (ro->cmd_id) {
++	case XPM_RO_SEAL_CMD_ENFORCE:
++	case XPM_RO_SEAL_CMD_PERMISSIVE:
++	case XPM_RO_SEAL_CMD_CLEAR_WHITELIST:
++		start_res = 0U;
++		break;
++	case XPM_RO_SEAL_CMD_SET_WHITELIST:
++		if (ro->__reserved1[0] == 0ULL)
++			return -EINVAL;
++		start_res = 1U;
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	for (i = start_res; i < XPM_MAX_ROSEAL_LEN; i++) {
++		if (ro->__reserved1[i] != 0ULL)
++			return -EINVAL;
++	}
++	return 0;
++}
++
++static inline int
++xpm_ro_seal_apply_cmd(struct xpm_ro_seal_state *st,
++		      const struct xpm_cloud_cfg_req *cfg,
++		      const struct xpm_ro_seal_cmd_req *ro,
++		      struct xpm_ro_seal_whitelist_req *wl_opt)
++{
++	int rc;
++
++	if (!st)
++		return -EINVAL;
++	rc = xpm_validate_ro_seal_cmd(cfg, ro);
++	if (rc != 0)
++		return rc;
++
++	switch (ro->cmd_id) {
++	case XPM_RO_SEAL_CMD_ENFORCE:
++		st->enforced = true;
++		st->start_api_version = ro->start_api_version;
++		st->configured = true;
++		return 0;
++	case XPM_RO_SEAL_CMD_PERMISSIVE:
++		st->enforced = false;
++		st->start_api_version = 0U;
++		st->configured = true;
++		return 0;
++	case XPM_RO_SEAL_CMD_SET_WHITELIST: {
++		__u32 count;
++
++		if (!wl_opt)
++			return -EFAULT;
++		if (wl_opt->len > XPM_RO_SEAL_WHITELIST_MAX)
++			return -EINVAL;
++		count = xpm_sort_dedup_u64_inplace(wl_opt->ownerids,
++						   (__u32)wl_opt->len);
++		if (st->wl_initialized) {
++			if (st->wl_count == count &&
++			    (count == 0 ||
++			     memcmp(st->wl_ownerids, wl_opt->ownerids,
++				    (size_t)count * sizeof(__u64)) == 0))
++				return 0;
++			return -EEXIST;
++		}
++		memset(st->wl_ownerids, 0, sizeof(st->wl_ownerids));
++		if (count > 0)
++			memcpy(st->wl_ownerids, wl_opt->ownerids,
++			       (size_t)count * sizeof(__u64));
++		st->wl_count = count;
++		st->wl_initialized = true;
++		st->configured = true;
++		return 0;
++	}
++	case XPM_RO_SEAL_CMD_CLEAR_WHITELIST:
++		memset(st->wl_ownerids, 0, sizeof(st->wl_ownerids));
++		st->wl_count = 0U;
++		st->wl_initialized = false;
++		st->configured = true;
++		return 0;
++	default:
++		return -EINVAL;
++	}
++}
++
++static inline bool
++xpm_ro_seal_should_enforce(const struct xpm_ro_seal_state *st,
++			   __u32 api_version,
++			   const char owner[XPM_POLICY_OWNERID_MAX],
++			   bool owner_locked)
++{
++	__u64 owner_num = 0;
++
++	if (!st || !st->enforced)
++		return false;
++	if (api_version != 0U && api_version < st->start_api_version)
++		return false;
++	if (st->wl_initialized && owner_locked &&
++	    xpm_parse_ownerid_u64(owner, XPM_POLICY_OWNERID_MAX,
++				  &owner_num) == 0 &&
++	    xpm_ownerid_bsearch(st->wl_ownerids, st->wl_count, owner_num))
++		return false;
++	return true;
++}
++
++#endif
 diff --git a/include/linux/fsverity.h b/include/linux/fsverity.h
-index 5f973d49c..04554b740 100644
+index 5f973d4..6b926ac 100644
 --- a/include/linux/fsverity.h
 +++ b/include/linux/fsverity.h
-@@ -179,6 +179,7 @@ static inline struct fsverity_info *fsverity_get_info(const struct inode *inode)
+@@ -179,6 +179,15 @@ static inline struct fsverity_info *fsverity_get_info(const struct inode *inode)
  /* enable.c */
  
  int fsverity_ioctl_enable(struct file *filp, const void __user *arg);
++#ifdef CONFIG_DIJUN_XPM
 +int fsverity_ioctl_enable_code_sign(struct file *filp, const void __user *arg);
++#else
++static inline int fsverity_ioctl_enable_code_sign(struct file *filp,
++						  const void __user *arg)
++{
++	return -EOPNOTSUPP;
++}
++#endif
  
  /* measure.c */
  
-@@ -224,6 +225,12 @@ static inline int fsverity_ioctl_enable(struct file *filp,
+@@ -224,6 +233,12 @@ static inline int fsverity_ioctl_enable(struct file *filp,
  	return -EOPNOTSUPP;
  }
  
@@ -1415,7 +1862,7 @@ index 5f973d49c..04554b740 100644
  
  static inline int fsverity_ioctl_measure(struct file *filp, void __user *arg)
 diff --git a/include/uapi/linux/fsverity.h b/include/uapi/linux/fsverity.h
-index 15384e22e..f613cf589 100644
+index 15384e2..f613cf5 100644
 --- a/include/uapi/linux/fsverity.h
 +++ b/include/uapi/linux/fsverity.h
 @@ -100,4 +100,36 @@ struct fsverity_read_metadata_arg {
@@ -1456,7 +1903,7 @@ index 15384e22e..f613cf589 100644
 +
  #endif /* _UAPI_LINUX_FSVERITY_H */
 diff --git a/mm/Kconfig b/mm/Kconfig
-index 53c046d00..22458929f 100644
+index 53c046d..2245892 100644
 --- a/mm/Kconfig
 +++ b/mm/Kconfig
 @@ -1452,3 +1452,24 @@ config FIND_NORMAL_PAGE
@@ -1485,7 +1932,7 @@ index 53c046d00..22458929f 100644
 +	  map the exact signed synthetic fixtures pinned by this tree.
 +	  It does not provide a platform trust root or an application ABI.
 diff --git a/mm/Makefile b/mm/Makefile
-index 176c85efb..af82cc91d 100644
+index 176c85e..af82cc9 100644
 --- a/mm/Makefile
 +++ b/mm/Makefile
 @@ -154,3 +154,5 @@ obj-$(CONFIG_SHRINKER_DEBUG) += shrinker_debug.o
@@ -1496,10 +1943,10 @@ index 176c85efb..af82cc91d 100644
 +obj-$(CONFIG_DIJUN_XPM) += dijun_xpm.o
 diff --git a/mm/dijun_xpm.c b/mm/dijun_xpm.c
 new file mode 100644
-index 000000000..6a56b13da
+index 0000000..f42bc3d
 --- /dev/null
 +++ b/mm/dijun_xpm.c
-@@ -0,0 +1,914 @@
+@@ -0,0 +1,1020 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Sealed per-mm XPM protection window, production trust-root and owner
@@ -1511,6 +1958,7 @@ index 000000000..6a56b13da
 +#include <linux/cred.h>
 +#include <linux/crypto.h>
 +#include <linux/dijun_xpm.h>
++#include <linux/dijun_xpm_policy.h>
 +#include <linux/fsverity.h>
 +#include <linux/hash.h>
 +#include <linux/init_task.h>
@@ -1550,6 +1998,8 @@ index 000000000..6a56b13da
 +static_assert(XPM_SET_OWNERID == 0x40587802);
 +static_assert(XPM_JIT_ENABLE == 0x40087803);
 +static_assert(XPM_JIT_DISABLE == 0x40087804);
++static_assert(XPM_SET_JITFORT_WHITELIST == 0x4b487806);
++static_assert(XPM_SET_CLOUD_POLICY == 0x40187807);
 +static_assert(XPM_SET_APP_DIST == 0x40407808);
 +
 +#define XPM_MAX_JIT_STAGE_LEN	SZ_4M
@@ -1581,6 +2031,10 @@ index 000000000..6a56b13da
 +
 +static struct xpm_policy_bucket xpm_policies[XPM_POLICY_BUCKETS];
 +static atomic_t xpm_policy_count = ATOMIC_INIT(0);
++
++static DEFINE_SPINLOCK(xpm_cloud_lock);
++static struct xpm_jitfort_wl_state xpm_jitfort_wl;
++static struct xpm_ro_seal_state xpm_ro_seal;
 +
 +static inline struct xpm_policy_bucket *xpm_bucket_for(const struct mm_struct *mm)
 +{
@@ -1723,12 +2177,22 @@ index 000000000..6a56b13da
 +	if (role != XPM_SIGNED_ANY)
 +		return false;
 +
-+	if (!file_owner || file_owner[0] == '\0' ||
-+	    strcmp(file_owner, "SHARED_LIB_ID") == 0 ||
++	memset(&pol, 0, sizeof(pol));
++	has_pol = xpm_snapshot_policy(mm, &pol);
++
++	if (!file_owner || file_owner[0] == '\0') {
++		bool ro_enf;
++
++		spin_lock(&xpm_cloud_lock);
++		ro_enf = xpm_ro_seal_should_enforce(&xpm_ro_seal, pol.api,
++						    pol.owner,
++						    has_pol && pol.owner_locked);
++		spin_unlock(&xpm_cloud_lock);
++		return !ro_enf;
++	}
++	if (strcmp(file_owner, "SHARED_LIB_ID") == 0 ||
 +	    strcmp(file_owner, "SYSTEM_LIB_ID") == 0)
 +		return true;
-+
-+	has_pol = xpm_snapshot_policy(mm, &pol);
 +	if (!has_pol || !pol.owner_locked)
 +		return false;
 +
@@ -2028,6 +2492,23 @@ index 000000000..6a56b13da
 +			return -EINVAL;
 +	}
 +
++	if (enable) {
++		struct xpm_mm_policy pol;
++		bool has_pol;
++		bool allowed;
++
++		memset(&pol, 0, sizeof(pol));
++		has_pol = xpm_snapshot_policy(mm, &pol);
++
++		spin_lock(&xpm_cloud_lock);
++		allowed = xpm_jitfort_owner_allowed(&xpm_jitfort_wl,
++						    pol.id_type, pol.owner,
++						    has_pol && pol.owner_locked);
++		spin_unlock(&xpm_cloud_lock);
++		if (!allowed)
++			return -EACCES;
++	}
++
 +	if (mmap_write_lock_killable(mm))
 +		return -EINTR;
 +
@@ -2049,12 +2530,80 @@ index 000000000..6a56b13da
 +	return found ? 0 : -ENOENT;
 +}
 +
++static long xpm_ioctl_set_jitfort_whitelist(unsigned long arg)
++{
++	struct xpm_jitfort_whitelist_req *req;
++	int err;
++
++	if (!arg)
++		return -EFAULT;
++	req = memdup_user((const void __user *)arg, sizeof(*req));
++	if (IS_ERR(req))
++		return PTR_ERR(req);
++
++	spin_lock(&xpm_cloud_lock);
++	err = xpm_jitfort_wl_apply(&xpm_jitfort_wl, req);
++	spin_unlock(&xpm_cloud_lock);
++
++	memzero_explicit(req, sizeof(*req));
++	kfree(req);
++	return err;
++}
++
++static long xpm_ioctl_set_cloud_policy(unsigned long arg)
++{
++	struct xpm_cloud_cfg_req cfg;
++	struct xpm_ro_seal_cmd_req ro;
++	struct xpm_ro_seal_whitelist_req *rwl = NULL;
++	int err;
++
++	if (!arg)
++		return -EFAULT;
++	if (copy_from_user(&cfg, (const void __user *)arg, sizeof(cfg)))
++		return -EFAULT;
++
++	err = xpm_validate_cloud_cfg_hdr(&cfg);
++	if (err)
++		return err;
++
++	if (copy_from_user(&ro, u64_to_user_ptr(cfg.cmd_args), sizeof(ro)))
++		return -EFAULT;
++
++	err = xpm_validate_ro_seal_cmd(&cfg, &ro);
++	if (err)
++		goto out_wipe;
++
++	if (ro.cmd_id == XPM_RO_SEAL_CMD_SET_WHITELIST) {
++		rwl = memdup_user(u64_to_user_ptr(ro.__reserved1[0]),
++				  sizeof(*rwl));
++		if (IS_ERR(rwl)) {
++			err = PTR_ERR(rwl);
++			rwl = NULL;
++			goto out_wipe;
++		}
++	}
++
++	spin_lock(&xpm_cloud_lock);
++	err = xpm_ro_seal_apply_cmd(&xpm_ro_seal, &cfg, &ro, rwl);
++	spin_unlock(&xpm_cloud_lock);
++
++out_wipe:
++	if (rwl) {
++		memzero_explicit(rwl, sizeof(*rwl));
++		kfree(rwl);
++	}
++	memzero_explicit(&ro, sizeof(ro));
++	return err;
++}
++
 +static long xpm_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 +{
 +	struct mm_struct *mm = current->mm;
 +
 +	if (cmd != XPM_SET && cmd != XPM_SET_OWNERID &&
 +	    cmd != XPM_JIT_ENABLE && cmd != XPM_JIT_DISABLE &&
++	    cmd != XPM_SET_JITFORT_WHITELIST &&
++	    cmd != XPM_SET_CLOUD_POLICY &&
 +	    cmd != XPM_SET_APP_DIST)
 +		return -ENOTTY;
 +	if (!mm || !authorized())
@@ -2070,6 +2619,10 @@ index 000000000..6a56b13da
 +		return xpm_ioctl_jit_toggle(true, arg);
 +	case XPM_JIT_DISABLE:
 +		return xpm_ioctl_jit_toggle(false, arg);
++	case XPM_SET_JITFORT_WHITELIST:
++		return xpm_ioctl_set_jitfort_whitelist(arg);
++	case XPM_SET_CLOUD_POLICY:
++		return xpm_ioctl_set_cloud_policy(arg);
 +	default:
 +		return -ENOTTY;
 +	}
@@ -2415,7 +2968,7 @@ index 000000000..6a56b13da
 +}
 +late_initcall(dijun_xpm_prewarm_sig_algs);
 diff --git a/mm/madvise.c b/mm/madvise.c
-index d4c72dd92..c499318dd 100644
+index d4c72dd..c499318 100644
 --- a/mm/madvise.c
 +++ b/mm/madvise.c
 @@ -6,6 +6,7 @@
@@ -2437,7 +2990,7 @@ index d4c72dd92..c499318dd 100644
  		return -EPERM;
  
 diff --git a/mm/mmap.c b/mm/mmap.c
-index b4f7ab73d..c61fa2076 100644
+index b4f7ab7..c61fa20 100644
 --- a/mm/mmap.c
 +++ b/mm/mmap.c
 @@ -9,6 +9,7 @@
@@ -2533,7 +3086,7 @@ index b4f7ab73d..c61fa2076 100644
  	vma_iter_free(&vmi);
  	if (!retval) {
 diff --git a/mm/mprotect.c b/mm/mprotect.c
-index d1634d489..baa031231 100644
+index d1634d4..baa0312 100644
 --- a/mm/mprotect.c
 +++ b/mm/mprotect.c
 @@ -9,6 +9,7 @@
@@ -2558,7 +3111,7 @@ index d1634d489..baa031231 100644
  	if (newflags == oldflags) {
  		*pprev = vma;
 diff --git a/mm/vma.c b/mm/vma.c
-index b3372a873..ac09a4462 100644
+index b3372a8..ac09a44 100644
 --- a/mm/vma.c
 +++ b/mm/vma.c
 @@ -4,6 +4,7 @@
@@ -2659,7 +3212,7 @@ index b3372a873..ac09a4462 100644
  	map->pgoff = desc.pgoff;
  	map->file = desc.vm_file;
 diff --git a/security/keys/keyring.c b/security/keys/keyring.c
-index 29246b698..f99f7756a 100644
+index 29246b6..f99f775 100644
 --- a/security/keys/keyring.c
 +++ b/security/keys/keyring.c
 @@ -5,6 +5,7 @@

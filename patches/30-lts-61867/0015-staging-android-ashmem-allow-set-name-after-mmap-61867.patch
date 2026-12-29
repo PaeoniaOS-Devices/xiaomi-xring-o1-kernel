@@ -1,0 +1,86 @@
+From: Hi-Jiajun <Hi-Jiajun@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 15:40:00 +0800
+Subject: [PATCH] staging: android: ashmem: allow ASHMEM_SET_NAME after mmap (6.18.67)
+
+SPDX-License-Identifier: GPL-2.0-only
+
+HarmonyOS libimage_native.z.so PixelMap invokes ASHMEM_SET_NAME
+(0x41007701) after mmap() on /dev/ashmem descriptors. In Linux 6.18.67,
+drivers/staging/android/ashmem.rs rejects ASHMEM_SET_NAME with -EINVAL
+whenever asma.file.is_some(), producing 1,557 set ashmem name failed
+errors on b000041.
+
+Add CONFIG_DIJUN_HMOS_ASHMEM_POST_MMAP_SET_NAME (depends on ASHMEM,
+default n in Kconfig, enabled =y via hmos-opt4-v331.config and locked
+in 6.18-lts-hmos.env). When enabled, Ashmem::set_name() skips the
+post-mmap EINVAL rejection and swaps asma.name under self.inner.lock(),
+dropping the replaced KVec after releasing the mutex.
+
+Safety and ABI invariants:
+- Length/NUL validation stays in UserSliceReader::strcpy_into_buf()
+  against ASHMEM_NAME_LEN (256), truncating overlong strings to 255
+  bytes with trailing NUL and rejecting truncated/unmapped user slices
+  with -EFAULT without mutating asma.name.
+- Concurrent ASHMEM_GET_NAME, show_fdinfo(), and ashmem_area_name()
+  all read asma.name under self.inner.lock() into caller-owned buffers.
+- The backing shmem dentry->d_name retains its creation-time copy from
+  alloc_path_pseudo()/d_alloc_pseudo(), with zero d_name mutation or
+  dangling pointer risk.
+- ASHMEM_SET_SIZE post-mmap immutability, ashmem_memfd_ioctl() semantics,
+  and all exported symbols and struct ABIs remain unchanged (KMI-6
+  Module.symvers zero drift).
+
+Signed-off-by: Hi-Jiajun <Hi-Jiajun@users.noreply.github.com>
+---
+ drivers/staging/android/Kconfig   | 15 +++++++++++++++
+ drivers/staging/android/ashmem.rs |  9 ++++++++-
+ 2 files changed, 23 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/staging/android/Kconfig b/drivers/staging/android/Kconfig
+index b432280..2c81951 100644
+--- a/drivers/staging/android/Kconfig
++++ b/drivers/staging/android/Kconfig
+@@ -9,3 +9,18 @@ config ASHMEM
+ 
+ 	  It is, in theory, a good memory allocator for low-memory devices,
+ 	  because it can discard shared memory units when under memory pressure.
++
++config DIJUN_HMOS_ASHMEM_POST_MMAP_SET_NAME
++	bool "Allow ASHMEM_SET_NAME after mmap for HarmonyOS compatibility"
++	depends on ASHMEM
++	default n
++	help
++	  HarmonyOS libimage_native.z.so PixelMap calls ASHMEM_SET_NAME after
++	  mmap() on /dev/ashmem descriptors, which upstream Rust ashmem rejects
++	  with -EINVAL once the backing shmem file has been created.
++
++	  When enabled, ASHMEM_SET_NAME updates the region name stored inside
++	  Ashmem under the existing inner mutex even after mmap(). The backing
++	  shmem dentry name (copied at mmap time), memfd ioctl behavior,
++	  ASHMEM_SET_SIZE immutability, and all exported kernel ABIs remain
++	  unchanged.
+diff --git a/drivers/staging/android/ashmem.rs b/drivers/staging/android/ashmem.rs
+index bb5afaa..0010966 100644
+--- a/drivers/staging/android/ashmem.rs
++++ b/drivers/staging/android/ashmem.rs
+@@ -332,10 +332,17 @@ impl Ashmem {
+         v.extend_from_slice(name, GFP_KERNEL)?;
+ 
+         let mut asma = self.inner.lock();
++        #[cfg(not(CONFIG_DIJUN_HMOS_ASHMEM_POST_MMAP_SET_NAME))]
+         if asma.file.is_some() {
+             return Err(EINVAL);
+         }
+-        asma.name = Some(v);
++        // Under CONFIG_DIJUN_HMOS_ASHMEM_POST_MMAP_SET_NAME, updating `asma.name`
++        // after mmap() is safe because `ShmemFile::new()` already copied the
++        // creation-time name into the backing shmem dentry. Free the replaced
++        // buffer after dropping `asma` to avoid freeing memory while locked.
++        let old_name = asma.name.replace(v);
++        drop(asma);
++        drop(old_name);
+         Ok(0)
+     }
+ 
+-- 
+2.47.0

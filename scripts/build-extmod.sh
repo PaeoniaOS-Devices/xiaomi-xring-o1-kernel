@@ -7,7 +7,7 @@
 #   2. 按选定基线 .env 参数化锁死 LOCALVERSION、CONFIG_LOCALVERSION_AUTO=n、CONFIG_HZ、
 #      PAHOLE_VERSION 与 KBUILD_GENDWARFKSYMS_STABLE=1，杜绝 "+/-dirty" 导致的 vermagic ENOEXEC；
 #   3. 支持 pure / os4-ultra / hmos-opt4（均自动对齐合并 k1-bbml2-docker-podman.config）
-#      以及 6.18-lts-hmos（6.18.67-4k / KMI=6）等多基线切换；
+#      以及 6.18-lts-hmos（6.18.70-4k / KMI=6）等多基线切换；
 #   4. 产出的每个 .ko 必须通过五重门禁（vermagic 逐字匹配、module_layout CRC 匹配、
 #      .gnu.linkonce.this_module==0x680、ARM64 GOT 重定位==0、abi-gate.py 0 漂移）。
 #
