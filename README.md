@@ -1,27 +1,52 @@
 **English** | [简体中文](README.zh-CN.md)
 
+<div align="center">
+
+<img src="https://raw.githubusercontent.com/PaeoniaOS/.github/main/brand/paeonia-icon.svg" width="68" alt="PaeoniaOS" />
+
 # PaeoniaOS-Devices/xiaomi-xring-o1-kernel
 
-[![CI](https://github.com/PaeoniaOS-Devices/xiaomi-xring-o1-kernel/actions/workflows/ci.yml/badge.svg)](https://github.com/PaeoniaOS-Devices/xiaomi-xring-o1-kernel/actions/workflows/ci.yml) [![Latest Release](https://img.shields.io/github/v/release/PaeoniaOS-Devices/xiaomi-xring-o1-kernel?include_prereleases&label=Release)](https://github.com/PaeoniaOS-Devices/xiaomi-xring-o1-kernel/releases) [![License: GPL-2.0-only](https://img.shields.io/badge/License-GPL--2.0--only-23644C)](LICENSE) [![Docs Portal](https://img.shields.io/badge/Docs-PaeoniaOS_Portal-D62846)](https://paeoniaos.com/devices/xiaomi-dijun)
+Linux 6.18 kernel patch stacks, incremental DTBO overlays, and out-of-tree module sources for Xiaomi XRING O1.
 
-Linux 6.18 kernel patches, incremental DTBO overlays, and custom `.ko` sources for Xiaomi `XRING O1` (`GPL-2.0-only`). Part of [`PaeoniaOS/PaeoniaOS`](https://github.com/PaeoniaOS/PaeoniaOS) ([device docs](https://paeoniaos.com/devices/xiaomi-dijun)).
+[![CI](https://img.shields.io/github/actions/workflow/status/PaeoniaOS-Devices/xiaomi-xring-o1-kernel/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/PaeoniaOS-Devices/xiaomi-xring-o1-kernel/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/PaeoniaOS-Devices/xiaomi-xring-o1-kernel?include_prereleases&style=flat-square&label=Release&color=23644C)](https://github.com/PaeoniaOS-Devices/xiaomi-xring-o1-kernel/releases) [![License: GPL-2.0-only](https://img.shields.io/badge/License-GPL--2.0--only-23644C?style=flat-square)](LICENSE) [![Docs](https://img.shields.io/badge/Docs-PaeoniaOS-D62846?style=flat-square)](https://paeoniaos.com/devices/xiaomi-dijun)
 
-> HarmonyOS & OpenHarmony porting project (not a standalone operating system). No firmware or prebuilt images hosted; see [`LEGAL.md`](https://github.com/PaeoniaOS/.github/blob/main/LEGAL.md).
+[Flagship Hub](https://github.com/PaeoniaOS/PaeoniaOS) | [Docs](https://paeoniaos.com/devices/xiaomi-dijun) | [Device Matrix](https://github.com/PaeoniaOS/devices) | [Contributing](https://github.com/PaeoniaOS/.github/blob/main/CONTRIBUTING.md)
 
-## Contents
+</div>
 
-| Directory | What Is Inside |
+> [!NOTE]
+> PaeoniaOS brings HarmonyOS and OpenHarmony to non-native hardware and is not a standalone operating system. Repositories hold only open-source code, configs, and documentation; no firmware or prebuilt images are hosted. See [`LEGAL.md`](https://github.com/PaeoniaOS/.github/blob/main/LEGAL.md).
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/PaeoniaOS/.github/main/brand/diagrams/porting-2plus2-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/PaeoniaOS/.github/main/brand/diagrams/porting-2plus2-light.svg" />
+    <img src="https://raw.githubusercontent.com/PaeoniaOS/.github/main/brand/diagrams/porting-2plus2-light.svg" width="860" alt="PaeoniaOS 2+2 multi-repository porting layout" />
+  </picture>
+</p>
+
+## Layout
+
+| Directory | Role |
 | :--- | :--- |
-| `patches/20-hmos/` | Required OpenHarmony / HarmonyOS patches: read-only typed IPC v2 dispatch table and `F2FS` `HMFS ioctl` (`0xf5xx`) compat. |
-| `overlays/`, `include/dt-bindings/` | Incremental Type-C peripheral overlay (`hmos-usb-peripheral.dts`), merged onto `Hi-Jiajun/xiaomi-dijun-devicetree` by `make dtboimg-hmos`. |
-| `kmod/` | 3 out-of-tree zero-GOT `.ko` C sources: `dijun_hmos_vip_bridge`, `dijun_rekernel_hmos`, and optional `dijun_pps_smartfv_unlock` (use at your own risk). |
-| `patches/00-upstream-lts/`, `10-xring-opt/` | `6.18.32 -> 6.18.65` backport reference (active stack moved to `6.18.67-4k` under `patches/30-lts-61867/`) and `LZ4P-Ultra` ZRAM/EROFS patches (`build-kernel.sh --profile hmos-opt4`). |
-| `configs/6.18/`, `symvers/` | Kernel config fragments (`hmos-opt4-v331.config`), KMI symbol lists, and plain-text `.symvers` CRC anchors. |
-| `scripts/`, `tools/`, `docs/` | `build-dtbo-hmos.py`, `build-kernel.sh`, `build-extmod.sh`, and 19-module early-boot topology (`docs/hardware-contracts/os4_19mods_topology.json`). |
+| [`patches/`](patches/README.md) | Holds the OpenHarmony and HarmonyOS compatibility patches, LTS series, and ZRAM/EROFS optimizations. |
+| `overlays/`, `include/dt-bindings/` | Supplies incremental Type-C peripheral overlays merged onto the upstream base DeviceTree. |
+| `kmod/` | Contains 3 out-of-tree zero-GOT C kernel modules for VIP scheduling, binder events, and optional charging tweaks. |
+| `configs/6.18/`, `symvers/` | Tracks kernel config fragments, KMI symbol lists, and plain-text `.symvers` CRC baselines. |
+| `scripts/`, `tools/`, `docs/` | Provides DTBO/kernel/extmod build scripts and the early-boot module dependency topology. |
 
-## Build & Verify
+<details>
+<summary>Patch stacks, modules, and topology details</summary>
 
-Base DeviceTree files are kept upstream in [`Hi-Jiajun/xiaomi-dijun-devicetree`](https://github.com/Hi-Jiajun/xiaomi-dijun-devicetree) instead of being duplicated here.
+- **Patch layout**: `patches/20-hmos/` carries the required IPC v2 read-only dispatch table and `F2FS`/`HMFS ioctl` compatibility patches. `patches/00-upstream-lts/` and `patches/10-xring-opt/` retain LTS reference backports and `LZ4P-Ultra` ZRAM/EROFS tuning, while `patches/30-lts-61867/` hosts the active Linux 6.18 LTS series.
+- **Custom modules (`kmod/`)**: `dijun_hmos_vip_bridge`, `dijun_rekernel_hmos`, and optional `dijun_pps_smartfv_unlock` (use at your own risk).
+- **Overlays and configs**: `hmos-usb-peripheral.dts` merges onto [`Hi-Jiajun/xiaomi-dijun-devicetree`](https://github.com/Hi-Jiajun/xiaomi-dijun-devicetree) via `make dtboimg-hmos`. Early-boot 19-module ordering is recorded under `docs/hardware-contracts/os4_19mods_topology.json`.
+
+</details>
+
+## Quick Start
+
+Base DeviceTree files stay upstream in [`Hi-Jiajun/xiaomi-dijun-devicetree`](https://github.com/Hi-Jiajun/xiaomi-dijun-devicetree) instead of being copied here.
 
 ```bash
 git clone https://github.com/Hi-Jiajun/xiaomi-dijun-devicetree.git .devicetree
@@ -34,13 +59,13 @@ make verify
 
 ## Related
 
-- [`PaeoniaOS/PaeoniaOS`](https://github.com/PaeoniaOS/PaeoniaOS) umbrella repo and [`dijun` docs](https://paeoniaos.com/devices/xiaomi-dijun)
-- Base DeviceTree (`OS2`/`OS3`/`OS4`/`custom-6.18`): [`Hi-Jiajun/xiaomi-dijun-devicetree`](https://github.com/Hi-Jiajun/xiaomi-dijun-devicetree)
+- [`PaeoniaOS/PaeoniaOS`](https://github.com/PaeoniaOS/PaeoniaOS) and [`dijun` docs](https://paeoniaos.com/devices/xiaomi-dijun)
+- Base DeviceTree: [`Hi-Jiajun/xiaomi-dijun-devicetree`](https://github.com/Hi-Jiajun/xiaomi-dijun-devicetree)
 - Xiaomi kernel reference (`Android 15 V` / `6.6.30`): [`MiCode/Xiaomi_Kernel_OpenSource` (`dijun-v-oss`)](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/tree/dijun-v-oss)
-- Tooling & userspace: [`PaeoniaOS/gki-sdk`](https://github.com/PaeoniaOS/gki-sdk), [`PaeoniaOS-Devices/xiaomi-xring-o1-bsp`](https://github.com/PaeoniaOS-Devices/xiaomi-xring-o1-bsp), [`PaeoniaOS/devices`](https://github.com/PaeoniaOS/devices)
+- Tooling and userspace: [`PaeoniaOS/gki-sdk`](https://github.com/PaeoniaOS/gki-sdk), [`PaeoniaOS-Devices/xiaomi-xring-o1-bsp`](https://github.com/PaeoniaOS-Devices/xiaomi-xring-o1-bsp), [`PaeoniaOS/devices`](https://github.com/PaeoniaOS/devices)
 - Out-of-tree driver modules: [`Hi-Jiajun/xiaomi-xring-o1-kernel-modules`](https://github.com/Hi-Jiajun/xiaomi-xring-o1-kernel-modules)
 
 ## License
 
 - `GPL-2.0-only` ([`LICENSE`](LICENSE), [`COPYING`](COPYING), [`LICENSES/preferred/GPL-2.0`](LICENSES/preferred/GPL-2.0), [`LICENSES/exceptions/Linux-syscall-note`](LICENSES/exceptions/Linux-syscall-note), [`NOTICE`](NOTICE); helper scripts under [`LICENSE-MIT`](LICENSE-MIT)).
-- Source and config only (no proprietary binaries). Commits require `git commit -s` (DCO 1.1). Unofficial project; see [`LEGAL.md`](https://github.com/PaeoniaOS/.github/blob/main/LEGAL.md) and [`CONTRIBUTING.md`](https://github.com/PaeoniaOS/.github/blob/main/CONTRIBUTING.md).
+- Source code and configuration only; no proprietary binaries. Please sign commits with `git commit -s` (DCO 1.1). Unofficial community project; see [`LEGAL.md`](https://github.com/PaeoniaOS/.github/blob/main/LEGAL.md) and [`CONTRIBUTING.md`](https://github.com/PaeoniaOS/.github/blob/main/CONTRIBUTING.md).

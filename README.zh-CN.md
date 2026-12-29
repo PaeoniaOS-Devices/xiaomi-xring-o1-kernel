@@ -1,27 +1,52 @@
 [English](README.md) | **简体中文**
 
+<div align="center">
+
+<img src="https://raw.githubusercontent.com/PaeoniaOS/.github/main/brand/paeonia-icon.svg" width="68" alt="PaeoniaOS" />
+
 # PaeoniaOS-Devices/xiaomi-xring-o1-kernel
 
-[![CI 状态](https://github.com/PaeoniaOS-Devices/xiaomi-xring-o1-kernel/actions/workflows/ci.yml/badge.svg)](https://github.com/PaeoniaOS-Devices/xiaomi-xring-o1-kernel/actions/workflows/ci.yml) [![最新版本](https://img.shields.io/github/v/release/PaeoniaOS-Devices/xiaomi-xring-o1-kernel?include_prereleases&label=%E7%89%88%E6%9C%AC)](https://github.com/PaeoniaOS-Devices/xiaomi-xring-o1-kernel/releases) [![开源许可证：GPL-2.0-only](https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF%E8%AF%81-GPL--2.0--only-23644C)](LICENSE) [![官方文档站](https://img.shields.io/badge/%E6%96%87%E6%A1%A3-PaeoniaOS_%E4%B8%AD%E6%96%87%E9%97%A8%E6%88%B7-D62846)](https://paeoniaos.com/zh/devices/xiaomi-dijun)
+面向小米玄戒 XRING O1 芯片平台（SoC）的 Linux 6.18 移植补丁、增量 DTBO 叠加层与自定义内核模块源码。
 
-小米玄戒 `XRING O1` 的 Linux 6.18 移植补丁、增量 DTBO 叠加层与自定义 `.ko` 源码（`GPL-2.0-only`）。所属总仓 [`PaeoniaOS/PaeoniaOS`](https://github.com/PaeoniaOS/PaeoniaOS)（[设备文档](https://paeoniaos.com/zh/devices/xiaomi-dijun)）。
+[![CI 状态](https://img.shields.io/github/actions/workflow/status/PaeoniaOS-Devices/xiaomi-xring-o1-kernel/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/PaeoniaOS-Devices/xiaomi-xring-o1-kernel/actions/workflows/ci.yml) [![最新版本](https://img.shields.io/github/v/release/PaeoniaOS-Devices/xiaomi-xring-o1-kernel?include_prereleases&style=flat-square&label=%E7%89%88%E6%9C%AC&color=23644C)](https://github.com/PaeoniaOS-Devices/xiaomi-xring-o1-kernel/releases) [![许可证：GPL-2.0-only](https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF%E8%AF%81-GPL--2.0--only-23644C?style=flat-square)](LICENSE) [![官网文档](https://img.shields.io/badge/%E6%96%87%E6%A1%A3-PaeoniaOS-D62846?style=flat-square)](https://paeoniaos.com/zh/devices/xiaomi-dijun)
 
-> HarmonyOS 与 OpenHarmony 移植项目（并非独立操作系统）。不托管固件或预编译镜像，详见 [`LEGAL.zh-CN.md`](https://github.com/PaeoniaOS/.github/blob/main/LEGAL.zh-CN.md)。
+[总仓入口](https://github.com/PaeoniaOS/PaeoniaOS) | [官网文档](https://paeoniaos.com/zh/devices/xiaomi-dijun) | [机型矩阵](https://github.com/PaeoniaOS/devices) | [参与贡献](https://github.com/PaeoniaOS/.github/blob/main/CONTRIBUTING.zh-CN.md)
 
-## 目录内容
+</div>
 
-| 目录 | 内容 |
+> [!NOTE]
+> PaeoniaOS 并非独立操作系统，只为在非原生硬件上移植 HarmonyOS 与 OpenHarmony 提供开源适配代码与工具。仓库不托管固件或预编译镜像，完整说明见 [`LEGAL.zh-CN.md`](https://github.com/PaeoniaOS/.github/blob/main/LEGAL.zh-CN.md)。
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/PaeoniaOS/.github/main/brand/diagrams/porting-2plus2-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/PaeoniaOS/.github/main/brand/diagrams/porting-2plus2-light.svg" />
+    <img src="https://raw.githubusercontent.com/PaeoniaOS/.github/main/brand/diagrams/porting-2plus2-light.svg" width="860" alt="PaeoniaOS 2+2 双组织移植仓库架构" />
+  </picture>
+</p>
+
+## 目录结构
+
+| 目录 | 职责 |
 | :--- | :--- |
-| `patches/20-hmos/` | 必需的 OpenHarmony / HarmonyOS 补丁：只读类型化 IPC v2 分发表、`F2FS` `HMFS ioctl`（`0xf5xx`）兼容。 |
-| `overlays/`、`include/dt-bindings/` | Type-C 外设增量叠加层（`hmos-usb-peripheral.dts`），由 `make dtboimg-hmos` 合并到 `Hi-Jiajun/xiaomi-dijun-devicetree`。 |
-| `kmod/` | 3 枚树外零 GOT `.ko` 纯 C 源码：`dijun_hmos_vip_bridge`、`dijun_rekernel_hmos` 与可选快充模块 `dijun_pps_smartfv_unlock`（风险自担）。 |
-| `patches/00-upstream-lts/`、`10-xring-opt/` | `6.18.32 -> 6.18.65` 回移参考（主线已迁至 `patches/30-lts-61867/` 的 `6.18.67-4k`）与 `LZ4P-Ultra` ZRAM/EROFS 优化补丁（`build-kernel.sh --profile hmos-opt4`）。 |
-| `configs/6.18/`、`symvers/` | 内核配置片段（`hmos-opt4-v331.config`）、KMI 符号白名单与纯文本 `.symvers` CRC 基线。 |
-| `scripts/`、`tools/`、`docs/` | `build-dtbo-hmos.py`、`build-kernel.sh`、`build-extmod.sh` 与早期 19 模块拓扑（`docs/hardware-contracts/os4_19mods_topology.json`）。 |
+| [`patches/`](patches/README.zh-CN.md) | 存放 OpenHarmony 与 HarmonyOS 兼容补丁、LTS 补丁系列及 ZRAM/EROFS 优化。 |
+| `overlays/`、`include/dt-bindings/` | 提供 Type-C 外设增量设备树叠加层，构建时合并到上游基础设备树。 |
+| `kmod/` | 包含 3 枚树外零 GOT 纯 C 模块源码，用于线程调度桥接、进程状态通知与可选充电调整。 |
+| `configs/6.18/`、`symvers/` | 维护内核配置片段、KMI 符号白名单与纯文本 `.symvers` CRC 校验基线。 |
+| `scripts/`、`tools/`、`docs/` | 收录 DTBO/内核/树外模块构建脚本及早期启动模块依赖拓扑文档。 |
 
-## 构建与校验
+<details>
+<summary>补丁栈、模块清单与拓扑细节</summary>
 
-基础设备树不在本仓重复存放，直接拉取上游 [`Hi-Jiajun/xiaomi-dijun-devicetree`](https://github.com/Hi-Jiajun/xiaomi-dijun-devicetree)：
+- **补丁目录**：`patches/20-hmos/` 包含必需的只读类型化 IPC v2 分发表与 `F2FS`/`HMFS ioctl` 兼容补丁；`patches/00-upstream-lts/` 与 `patches/10-xring-opt/` 保留 LTS 回移参考和 `LZ4P-Ultra` 优化；现役主线补丁系列位于 `patches/30-lts-61867/`。
+- **自定义模块（`kmod/`）**：`dijun_hmos_vip_bridge`、`dijun_rekernel_hmos` 与可选快充模块 `dijun_pps_smartfv_unlock`（风险自担）。
+- **叠加层与拓扑**：`hmos-usb-peripheral.dts` 在执行 `make dtboimg-hmos` 时与 [`Hi-Jiajun/xiaomi-dijun-devicetree`](https://github.com/Hi-Jiajun/xiaomi-dijun-devicetree) 合并；早期 19 模块加载顺序记录在 `docs/hardware-contracts/os4_19mods_topology.json`。
+
+</details>
+
+## 快速构建
+
+基础设备树不在本仓重复存放，构建前直接拉取上游 [`Hi-Jiajun/xiaomi-dijun-devicetree`](https://github.com/Hi-Jiajun/xiaomi-dijun-devicetree)：
 
 ```bash
 git clone https://github.com/Hi-Jiajun/xiaomi-dijun-devicetree.git .devicetree
@@ -35,7 +60,7 @@ make verify
 ## 相关仓库
 
 - 总仓 [`PaeoniaOS/PaeoniaOS`](https://github.com/PaeoniaOS/PaeoniaOS) 与 [`dijun` 文档](https://paeoniaos.com/zh/devices/xiaomi-dijun)
-- 基础设备树（`OS2`/`OS3`/`OS4`/`custom-6.18`）：[`Hi-Jiajun/xiaomi-dijun-devicetree`](https://github.com/Hi-Jiajun/xiaomi-dijun-devicetree)
+- 基础设备树：[`Hi-Jiajun/xiaomi-dijun-devicetree`](https://github.com/Hi-Jiajun/xiaomi-dijun-devicetree)
 - 小米内核参考（`Android 15 V` / `6.6.30`）：[`MiCode/Xiaomi_Kernel_OpenSource`（`dijun-v-oss`）](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/tree/dijun-v-oss)
 - 工具链与用户态：[`PaeoniaOS/gki-sdk`](https://github.com/PaeoniaOS/gki-sdk)、[`PaeoniaOS-Devices/xiaomi-xring-o1-bsp`](https://github.com/PaeoniaOS-Devices/xiaomi-xring-o1-bsp)、[`PaeoniaOS/devices`](https://github.com/PaeoniaOS/devices)
 - 树外开源驱动模块：[`Hi-Jiajun/xiaomi-xring-o1-kernel-modules`](https://github.com/Hi-Jiajun/xiaomi-xring-o1-kernel-modules)
@@ -43,4 +68,4 @@ make verify
 ## 许可
 
 - `GPL-2.0-only`（[`LICENSE`](LICENSE)、[`COPYING`](COPYING)、[`LICENSES/preferred/GPL-2.0`](LICENSES/preferred/GPL-2.0)、[`LICENSES/exceptions/Linux-syscall-note`](LICENSES/exceptions/Linux-syscall-note)、[`NOTICE`](NOTICE)；辅助脚本见 [`LICENSE-MIT`](LICENSE-MIT)）。
-- 仅收源码与配置，不含闭源二进制；提交附 `git commit -s`（DCO 1.1）。非官方项目，详见 [`LEGAL.zh-CN.md`](https://github.com/PaeoniaOS/.github/blob/main/LEGAL.zh-CN.md) 与 [`CONTRIBUTING.zh-CN.md`](https://github.com/PaeoniaOS/.github/blob/main/CONTRIBUTING.zh-CN.md)。
+- 仅收录开源代码与配置，不含闭源二进制；提交请附带 `git commit -s`（DCO 1.1）。非官方社区项目，详见 [`LEGAL.zh-CN.md`](https://github.com/PaeoniaOS/.github/blob/main/LEGAL.zh-CN.md) 与 [`CONTRIBUTING.zh-CN.md`](https://github.com/PaeoniaOS/.github/blob/main/CONTRIBUTING.zh-CN.md)。
