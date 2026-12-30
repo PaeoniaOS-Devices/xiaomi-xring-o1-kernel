@@ -48,7 +48,7 @@ Linux 6.18 kernel patch stacks, incremental DTBO overlays, and out-of-tree modul
 
 Prerequisites: install `device-tree-compiler` (`dtc`) and clone both upstream [`Hi-Jiajun/xiaomi-dijun-devicetree`](https://github.com/Hi-Jiajun/xiaomi-dijun-devicetree) (into `.devicetree`) and [`PaeoniaOS/gki-sdk`](https://github.com/PaeoniaOS/gki-sdk) (into `.gki-sdk`) before running `make dtboimg-hmos` or `make verify`.
 
-CI scope: checks shell/Python syntax, overlay and DTBO merges against upstream `.devicetree` and `.gki-sdk`, and public hygiene; full kernel builds require a local Linux 6.18 source checkout.
+CI scope: checks shell/Python syntax, overlay and DTBO merges against upstream `.devicetree` and `.gki-sdk`, `verify.sh`, and `audit-public-ready.sh --check-history`; full Linux 6.18 kernel compilation, out-of-tree `.ko` builds, and on-device boot validation run outside CI.
 
 ```bash
 # Ubuntu / Debian: sudo apt-get install -y device-tree-compiler
