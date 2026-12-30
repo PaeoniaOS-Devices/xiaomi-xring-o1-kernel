@@ -7,7 +7,7 @@ B=${1:?output}
 out=${2:?kernel object directory}
 jobs=${JOBS:-$(nproc 2>/dev/null || echo 8)}
 module="$out/companion"
-CLANG_BIN=${CLANG_BIN:-$HOME/paeonia-toolchains/llvm/bin}
+CLANG_BIN=${CLANG_BIN:-${PAEONIA_LLVM_ROOT:-/opt/ohos-llvm}/bin}
 PAHOLE_BIN=${PAHOLE:-$(command -v pahole 2>/dev/null || true)}
 if [ -d "$CLANG_BIN" ]; then
     export PATH="$CLANG_BIN:$PATH"

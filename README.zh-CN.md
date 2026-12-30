@@ -48,7 +48,7 @@
 
 前置依赖：请先安装 `device-tree-compiler`（`dtc`），并将上游基础设备树 [`Hi-Jiajun/xiaomi-dijun-devicetree`](https://github.com/Hi-Jiajun/xiaomi-dijun-devicetree)（至 `.devicetree`）与 [`PaeoniaOS/gki-sdk`](https://github.com/PaeoniaOS/gki-sdk)（至 `.gki-sdk`）克隆到当前仓库根目录后再执行 `make dtboimg-hmos` 与 `make verify`。
 
-CI 范围：自动校验脚本语法、结合上游 `.devicetree`/`.gki-sdk` 的叠加层与 DTBO 合并及公开卫生门禁；完整内核与 `.ko` 编译需本地 Linux 6.18 源码树。
+CI 范围：自动校验脚本语法、结合上游 `.devicetree`/`.gki-sdk` 的叠加层与 DTBO 合并、`verify.sh` 及 `audit-public-ready.sh --check-history`；完整 Linux 6.18 内核编译、树外 `.ko` 构建与真机启动验收在 CI 外执行。
 
 ```bash
 # Ubuntu / Debian: sudo apt-get install -y device-tree-compiler

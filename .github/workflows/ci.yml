@@ -1,3 +1,6 @@
+# CI Scope — Verifies: shell/Python syntax, overlay and DTBO merges against upstream .devicetree and .gki-sdk, verify.sh, and audit-public-ready.sh --check-history.
+# CI Scope — Does NOT verify: full Linux 6.18 kernel compilation, out-of-tree .ko builds, or on-device boot validation.
+
 name: xiaomi-xring-o1-kernel Pure-Source & GPL-2.0-only Hygiene Gate
 
 on:
