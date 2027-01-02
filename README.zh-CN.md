@@ -79,4 +79,5 @@ make verify
 ## 许可
 
 - `GPL-2.0-only`（[`LICENSE`](LICENSE)、[`COPYING`](COPYING)、[`LICENSES/preferred/GPL-2.0`](LICENSES/preferred/GPL-2.0)、[`LICENSES/exceptions/Linux-syscall-note`](LICENSES/exceptions/Linux-syscall-note)、[`NOTICE`](NOTICE)；辅助脚本见 [`LICENSE-MIT`](LICENSE-MIT)）。
+- 贡献约定：保持单一 `main` 分支（仅维护面向 HarmonyOS/OpenHarmony 移植的 `XRING O1` Linux 6.18 纯文本设备树、补丁栈与自定义 `.ko` 源码，不镜像厂商 Android 15 内核树），严禁提交任何 `.dtb`/`.dtbo`/`.ko`/`Image`/固件二进制；须签署 DCO 1.1（`git commit -s`）并标注 `SPDX-License-Identifier: GPL-2.0-only`（内核/设备树/补丁/模块）或 `MIT`（辅助脚本），提交 PR 前请配合 [`PaeoniaOS/gki-sdk`](https://github.com/PaeoniaOS/gki-sdk) 跑通 `make verify`。
 合规与 DCO 1.1：[`LEGAL.zh-CN.md`](https://github.com/PaeoniaOS/.github/blob/main/LEGAL.zh-CN.md) | [`CONTRIBUTING.zh-CN.md`](https://github.com/PaeoniaOS/.github/blob/main/CONTRIBUTING.zh-CN.md)。
