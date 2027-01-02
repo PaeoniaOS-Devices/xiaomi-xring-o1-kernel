@@ -79,4 +79,5 @@ make verify
 ## License
 
 - `GPL-2.0-only` ([`LICENSE`](LICENSE), [`COPYING`](COPYING), [`LICENSES/preferred/GPL-2.0`](LICENSES/preferred/GPL-2.0), [`LICENSES/exceptions/Linux-syscall-note`](LICENSES/exceptions/Linux-syscall-note), [`NOTICE`](NOTICE); helper scripts under [`LICENSE-MIT`](LICENSE-MIT)).
+- Contributing notes: single `main` branch for Xiaomi `XRING O1` Linux 6.18 PaeoniaOS porting (never mirror vendor Android 15 kernel trees), zero committed binaries (`.dtb`/`.dtbo`/`.ko`/`Image`/firmware), DCO 1.1 (`git commit -s`) plus `SPDX-License-Identifier: GPL-2.0-only` (kernel/DTS/patches/kmod) or `MIT` (host scripts), and pass `make verify` with [`PaeoniaOS/gki-sdk`](https://github.com/PaeoniaOS/gki-sdk) before opening a PR.
 Legal & DCO 1.1: [`LEGAL.md`](https://github.com/PaeoniaOS/.github/blob/main/LEGAL.md) | [`CONTRIBUTING.md`](https://github.com/PaeoniaOS/.github/blob/main/CONTRIBUTING.md).
